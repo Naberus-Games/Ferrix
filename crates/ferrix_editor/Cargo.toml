@@ -1,0 +1,49 @@
+[package]
+name = "ferrix_editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints.rust]
+# Only the macOS IOSurface FFI module overrides this; runtime crates keep workspace forbid.
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "deny"
+pedantic = "deny"
+
+[dependencies]
+ferrix_core.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+serde.workspace = true
+glam.workspace = true
+ferrix_render.workspace = true
+gpui = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFNumber", "CFString"], optional = true }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVReturn", "objc2-io-surface"], optional = true }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2-core-foundation"], optional = true }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "objc2-io-surface"], optional = true }
+
+[features]
+capture = ["editor", "gpui_platform/test-support", "gpui/test-support", "image/png"]
+editor = [
+    "dep:gpui",
+    "dep:gpui_platform",
+    "dep:image",
+    "dep:objc2",
+    "dep:objc2-core-foundation",
+    "dep:objc2-core-video",
+    "dep:objc2-io-surface",
+    "dep:objc2-metal",
+]
+
+[[bin]]
+name = "ferrix_editor"
+required-features = ["editor"]

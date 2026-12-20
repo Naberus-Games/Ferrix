@@ -1,0 +1,21 @@
+(
+    version: 1,
+    kind: Prefab,
+    entities: [
+        (
+            id: 1,
+            name: Some("Cube"),
+            transform: Some((
+                translation: (0.0, 1.0, 0.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+            components: [
+                (
+                    key: "sandbox.velocity",
+                    value: ((6.0,0.0,0.0)),
+                ),
+            ],
+        ),
+    ],
+)

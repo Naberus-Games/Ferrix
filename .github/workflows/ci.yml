@@ -1,0 +1,45 @@
+name: Rust
+on: [push, pull_request]
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: -Dwarnings
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15, macos-15-intel]
+        rust: [stable, "1.87.0"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
+      - run: cargo +${{ matrix.rust }} test --workspace --locked
+      - run: cargo +${{ matrix.rust }} run --locked -p sandbox
+  quality:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add clippy rustfmt --toolchain stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Verify runtime targets omit editor/gpui dependencies
+        run: |
+          ! cargo tree -p sandbox --locked | grep -iE 'gpui|ferrix_editor'
+          ! cargo tree -p cube --locked | grep -iE 'gpui|ferrix_editor'
+  editor:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add clippy --toolchain stable
+      - run: cargo clippy -p ferrix_editor --all-targets --features editor --locked -- -D warnings
+      - run: cargo test -p ferrix_editor --features editor --locked
+  address-sanitizer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - run: cargo +nightly test -Zbuild-std --workspace --lib --tests --target x86_64-unknown-linux-gnu
+        env:
+          RUSTFLAGS: -Zsanitizer=address

@@ -1,0 +1,21 @@
+(
+    version: 1,
+    kind: Scene,
+    entities: [
+        (
+            id: 1,
+            name: Some("Hero Cube"),
+            transform: Some((
+                translation: (0.0, 1.0, 0.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+            components: [
+                (
+                    key: "showcase.spin",
+                    value: ((0.0,0.75,0.0)),
+                ),
+            ],
+        ),
+    ],
+)

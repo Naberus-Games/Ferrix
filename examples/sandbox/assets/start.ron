@@ -1,0 +1,15 @@
+(
+    version: 1,
+    kind: Scene,
+    entities: [
+        (
+            id: 1,
+            name: Some("Anchor"),
+            transform: Some((
+                translation: (0.0, 0.0, 0.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+        ),
+    ],
+)

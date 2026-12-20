@@ -1,0 +1,25 @@
+(
+    version: 1,
+    kind: Prefab,
+    entities: [
+        (
+            id: 1,
+            name: Some("Orbiter"),
+            transform: Some((
+                translation: (2.8, 0.9, 0.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (0.24, 0.24, 0.24),
+            )),
+            components: [
+                (
+                    key: "showcase.orbit",
+                    value: (radius:2.8,speed:0.9,phase:0.0,height:0.9,bob_amp:0.22),
+                ),
+                (
+                    key: "showcase.spin",
+                    value: ((0.7,1.2,0.35)),
+                ),
+            ],
+        ),
+    ],
+)
