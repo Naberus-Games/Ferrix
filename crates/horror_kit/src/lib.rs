@@ -1,5 +1,4 @@
-//! Isolated horror vertical-slice crate built strictly on `ferrix_core`,
-//! `ferrix_render`, and `ferrix_ui` with zero editor, `gpui`, or MCP symbols.
+//! Horror vertical slice and live scene runtime with no editor, GPUI or MCP dependencies.
 
 pub mod corridor;
 pub mod hud;

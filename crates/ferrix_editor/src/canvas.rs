@@ -2,7 +2,7 @@
 //! constraint-based sizing, margin anchors, undo/redo, and RON/JSON sync.
 use ferrix_ui::{
     Align, Dim, Direction, Edges, Justify, LayoutEngine, LayoutStyle, PaintStyle, Position, Rect,
-    UiNode, UiTree,
+    UiNode, UiTree, Widget,
 };
 use glam::Vec2;
 use std::{fs, path::Path};
@@ -82,7 +82,15 @@ struct DragSession {
     before_tree: UiTree,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Id,
+    Content,
+    Size,
+}
+
 pub struct Canvas {
+    pub draft: Option<(Field, String)>,
     pub tree: UiTree,
     pub engine: LayoutEngine,
     pub selected: Option<String>,
@@ -101,6 +109,7 @@ pub struct Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         let mut canvas = Self {
+            draft: None,
             tree: default_hud_tree(),
             engine: LayoutEngine::new(),
             selected: Some("vitals_card".into()),
@@ -218,6 +227,7 @@ impl Canvas {
     }
 
     pub fn press(&mut self, artboard_pt: Vec2) -> bool {
+        self.draft = None;
         if let Some((id, handle)) = self.hit_handle(artboard_pt) {
             self.selected = Some(id.clone());
             if let Some(solved) = self.engine.find(&id) {
@@ -484,16 +494,74 @@ impl Canvas {
         self.commit_change(before, "Toggled clipping")
     }
 
-    pub fn add_panel(&mut self) -> bool {
+    pub fn field_text(node: &UiNode, field: Field) -> String {
+        match field {
+            Field::Id => node.id.clone(),
+            Field::Size => node.font_size.to_string(),
+            Field::Content => match &node.widget {
+                Widget::Panel => String::new(),
+                Widget::Button(s) | Widget::Label(s) => s.clone(),
+                Widget::Menu(options) => options.join(" | "),
+                Widget::Slider(value) => value.to_string(),
+            },
+        }
+    }
+
+    pub fn finish_field(&mut self) -> bool {
+        let Some((field, input)) = self.draft.take() else {
+            return false;
+        };
+        let Some(id) = &self.selected else {
+            return false;
+        };
         let before = self.tree.clone();
-        let mut id = format!("panel_{}", self.next_id);
+        let Some(node) = find_node_mut(&mut self.tree.root, id) else {
+            return false;
+        };
+        match field {
+            Field::Id => node.id = input.trim().into(),
+            Field::Size => node.font_size = input.parse().unwrap_or(f32::NAN),
+            Field::Content => match &mut node.widget {
+                Widget::Panel => return false,
+                Widget::Button(s) | Widget::Label(s) => s.clone_from(&input),
+                Widget::Menu(options) => {
+                    *options = input.split('|').map(|s| s.trim().to_owned()).collect();
+                }
+                Widget::Slider(value) => *value = input.parse().unwrap_or(f32::NAN),
+            },
+        }
+        let new_id = node.id.clone();
+        if let Err(e) = self.tree.validate() {
+            self.tree = before;
+            self.notice = e.to_string();
+            self.draft = Some((field, input));
+            return false;
+        }
+        self.selected = Some(new_id);
+        self.commit_change(before, "Updated widget")
+    }
+
+    pub fn add_panel(&mut self) -> bool {
+        self.add_widget(Widget::Panel)
+    }
+    pub fn add_widget(&mut self, widget: Widget) -> bool {
+        self.draft = None;
+        let prefix = match widget {
+            Widget::Panel => "panel",
+            Widget::Label(_) => "label",
+            Widget::Button(_) => "button",
+            Widget::Menu(_) => "menu",
+            Widget::Slider(_) => "slider",
+        };
+        let before = self.tree.clone();
+        let mut id = format!("{prefix}_{}", self.next_id);
         while find_node(&self.tree.root, &id).is_some() {
             self.next_id += 1;
-            id = format!("panel_{}", self.next_id);
+            id = format!("{prefix}_{}", self.next_id);
         }
         self.next_id += 1;
         let offset = 24.0 + f32::from((self.next_id % 6) as u8) * 16.0;
-        let panel = UiNode::new(id.clone())
+        let mut panel = UiNode::new(id.clone())
             .with_layout(LayoutStyle {
                 position: Position::Absolute,
                 width: Dim::Px(144.0),
@@ -513,9 +581,16 @@ impl Canvas {
                 radius: 8.0,
                 opacity: 1.0,
             });
+        if matches!(widget, Widget::Label(_)) {
+            panel.style = PaintStyle::default();
+        }
+        panel.widget = widget;
         self.tree.root.children.push(panel);
+        if !self.commit_change(before, "Added UI node") {
+            return false;
+        }
         self.selected = Some(id);
-        self.commit_change(before, "Added panel")
+        true
     }
 
     pub fn delete_selected(&mut self) -> bool {
@@ -564,6 +639,7 @@ impl Canvas {
             return;
         }
         self.drag = None;
+        self.draft = None;
         self.tree = tree;
         if let Some(sel) = &self.selected
             && find_node(&self.tree.root, sel).is_none()
@@ -887,4 +963,25 @@ mod tests {
         cam.fly_move(1.0, 0.0, 0.0, 2.0);
         assert!(cam.eye().distance(eye_before) > 1.9);
     }
+}
+
+#[test]
+fn widget_fields_are_atomic_and_round_trip() {
+    let mut canvas = Canvas::default();
+    assert!(canvas.add_widget(Widget::Menu(vec!["First".into()])));
+    canvas.draft = Some((Field::Content, "Normal | Inverted".into()));
+    assert!(canvas.finish_field());
+    let tree = canvas.tree.clone();
+    assert_eq!(
+        parse_tree(&serde_json::to_string(&tree).unwrap(), true).unwrap(),
+        tree
+    );
+    assert_eq!(parse_tree(&tree.to_ron().unwrap(), false).unwrap(), tree);
+    canvas.draft = Some((Field::Id, tree.root.id.clone()));
+    assert!(!canvas.finish_field());
+    assert_eq!(canvas.tree, tree);
+    assert!(canvas.history(false));
+    assert_ne!(canvas.tree, tree);
+    assert!(canvas.history(true));
+    assert_eq!(canvas.tree, tree);
 }

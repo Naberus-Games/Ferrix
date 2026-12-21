@@ -1,5 +1,6 @@
 //! Ferrix's headless, genre-independent runtime.
 pub mod frame;
+pub mod hierarchy;
 pub mod math;
 pub mod scene;
 mod storage;
@@ -10,6 +11,7 @@ use storage::{Columns, Table, column, values, values_mut};
 
 pub mod prelude {
     pub use crate::frame::{FrameArena, with_frame};
+    pub use crate::hierarchy::{Parent, hierarchy_tree, propagate_transforms};
     pub use crate::math::{Mat4, Quat, Transform, Vec2, Vec3, Vec4};
     pub use crate::scene::{DocumentKind, Name, SceneError, SceneId, SceneRegistry};
     pub use crate::time::{FixedClock, FrameTime};

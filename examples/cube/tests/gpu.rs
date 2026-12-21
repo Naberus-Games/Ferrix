@@ -734,6 +734,23 @@ fn sample_post_upscale_ui() -> ferrix_ui::UiTree {
                 ..LayoutStyle::default()
             })
             .with_children(vec![
+                UiNode::new("label")
+                    .with_widget(ferrix_ui::Widget::Label("LL".into()))
+                    .with_layout(LayoutStyle {
+                        position: Position::Absolute,
+                        inset: Edges {
+                            left: Some(128.),
+                            top: Some(16.),
+                            ..Edges::default()
+                        },
+                        width: Dim::Px(64.),
+                        height: Dim::Px(32.),
+                        ..LayoutStyle::default()
+                    })
+                    .with_style(PaintStyle {
+                        fill: Some([0., 0., 0., 1.]),
+                        ..PaintStyle::default()
+                    }),
                 UiNode::new("panel")
                     .with_layout(LayoutStyle {
                         width: Dim::Px(80.0),
@@ -845,6 +862,15 @@ fn ui_renders_crisp_post_upscale_at_native_resolution() {
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
     };
 
+    let ink = (128..192)
+        .flat_map(|x| (16..48).map(move |y| px(x, y)[0]))
+        .filter(|v| *v > 180)
+        .count();
+    assert!((30..180).contains(&ink), "unexpected glyph coverage {ink}");
+    // The feet of both Ls should be below their stems (top-down atlas).
+    let row_ink = |y| (128..192).filter(|&x| px(x, y)[0] > 128).count();
+    assert!(row_ink(37) > row_ink(28));
+    assert_eq!(px(130, 20), [0, 0, 0, 255]);
     // Panel occupies x: 16..96, y: 16..56.
     // Top border pixel (1px inside top edge) must be pure green (crisp native resolution).
     assert_eq!(px(50, 17), [0, 255, 0, 255]);
@@ -858,4 +884,128 @@ fn ui_renders_crisp_post_upscale_at_native_resolution() {
         "clipped pixel leaked red: {:?}",
         px(110, 35)
     );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+#[allow(clippy::too_many_lines)]
+fn scene_glb_and_shadow_receivers() {
+    use ferrix_render::scene::{
+        PrimitiveShape, SceneEnvironment, SceneLight, SceneObject, SceneRenderer, SceneSpotlight,
+    };
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let (_, device, queue) =
+        pollster::block_on(ferrix_render::adapter::connect(&instance, None)).unwrap();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Shadow receiver"),
+        size: wgpu::Extent3d {
+            width: 128,
+            height: 128,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut renderer = SceneRenderer::new(&device, &queue, format, 64, 64);
+    renderer.resize(&device, 128, 128);
+    let eye = Vec3::Y * 6.;
+    // Top-down camera, looking at the receiver. The blocker never covers the center pixel.
+    let vp = Mat4::from_cols_array(&[
+        0.5, 0., 0., 0., 0., 0., -0.1, 0., 0., -0.5, 0., 0., 0., 0., 0.6, 1.,
+    ]);
+    let mut pixel = |objects: &[SceneObject], lights: &[SceneLight], env| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            renderer.encode(&mut encoder, &queue, &view, objects, lights, env, eye, vp);
+            queue.submit([encoder.finish()]);
+            if !renderer.assets_pending() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let bytes = read(&device, &queue, &texture, 4);
+        let i = (64 * 128 + 64) * 4;
+        [bytes[i], bytes[i + 1], bytes[i + 2]]
+    };
+    let floor = SceneObject {
+        mesh: None,
+        model: Mat4::from_scale(Vec3::splat(4.)),
+        color: [1.; 3],
+        roughness: 1.,
+        emissive: 0.,
+        shape: PrimitiveShape::Plane,
+        selected: false,
+    };
+    let direction = Vec3::new(-0.4, 0.85, 0.55).normalize();
+    let blocker = SceneObject {
+        model: Mat4::from_translation(direction * 1.8),
+        shape: PrimitiveShape::Box,
+        ..floor.clone()
+    };
+    let objects = [floor, blocker];
+    let sun = SceneEnvironment {
+        show_grid: false,
+        ambient_color: [0.; 3],
+        fog_density: 0.,
+        ..SceneEnvironment::default()
+    };
+    let dark = SceneEnvironment {
+        sun_intensity: 0.,
+        ..sun
+    };
+    let point = SceneLight {
+        position: (direction * 4.).to_array(),
+        intensity: 12.,
+        range: 12.,
+        color: [1.; 3],
+    };
+    let spot = SceneSpotlight {
+        position: point.position,
+        direction: (-direction).to_array(),
+        color: point.color,
+        intensity: point.intensity,
+        range: point.range,
+        inner_cos: 0.95,
+        outer_cos: 0.7,
+    };
+    for (env, lights) in [
+        (sun, &[][..]),
+        (dark, std::slice::from_ref(&point)),
+        (
+            SceneEnvironment {
+                spotlight: Some(spot),
+                ..dark
+            },
+            &[],
+        ),
+    ] {
+        let lit = pixel(&objects[..1], lights, env);
+        let shadow = pixel(&objects, lights, env);
+        assert!(
+            lit[0] > shadow[0].saturating_add(60),
+            "{env:?} {lit:?} {shadow:?}"
+        );
+        assert_eq!(shadow, pixel(&objects, lights, env));
+        assert_eq!(lit, pixel(&objects[..1], lights, env));
+    }
+    let triangle = SceneObject {
+        mesh: Some(std::sync::Arc::new(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/pbr_triangle.glb"),
+        )),
+        model: Mat4::IDENTITY,
+        ..objects[0].clone()
+    };
+    let rgb = pixel(&[triangle], &[], sun);
+    assert!(rgb[0] > 100 && rgb[1] < 70 && rgb[2] < 70, "{rgb:?}");
 }

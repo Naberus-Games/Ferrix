@@ -17,6 +17,7 @@ struct ViewportUniform {
 /// Renders directly onto the native-resolution display target with `LoadOp::Load`
 /// after spatial or temporal upscaling so HUD borders and shapes remain crisp.
 pub struct UiRenderer {
+    atlas: Option<(wgpu::Texture, image::RgbaImage)>,
     pipeline: wgpu::RenderPipeline,
     uniforms: [wgpu::Buffer; FRAME_SLOTS],
     groups: [wgpu::BindGroup; FRAME_SLOTS],
@@ -44,21 +45,63 @@ fn instance_layout() -> wgpu::VertexBufferLayout<'static> {
 
 impl UiRenderer {
     /// Create a renderer targeting `format` (typically `Bgra8UnormSrgb` or `Rgba8UnormSrgb`).
+    /// # Panics
+    /// If the bundled font atlas is corrupt.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn new(device: &Device, format: TextureFormat) -> Self {
+        let atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Ferrix MSDF"),
+            size: wgpu::Extent3d {
+                width: 1024,
+                height: 1024,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let shader = device.create_shader_module(wgpu::include_wgsl!("ui.wgsl"));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Ferrix UI viewport layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(16),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Ferrix UI pipeline layout"),
@@ -106,15 +149,31 @@ impl UiRenderer {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Ferrix UI bind group"),
                 layout: &layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms[i].as_entire_binding(),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
             })
         });
         let instances = std::array::from_fn(|_| create_instance_buffer(device, INITIAL_CAPACITY));
 
         Self {
+            atlas: Some((
+                atlas,
+                image::load_from_memory(include_bytes!("../fonts/font.png"))
+                    .expect("embedded MSDF atlas")
+                    .into_rgba8(),
+            )),
             pipeline,
             uniforms,
             groups,
@@ -138,6 +197,18 @@ impl UiRenderer {
         if width == 0 || height == 0 || instances.is_empty() {
             self.count = 0;
             return;
+        }
+        if let Some((atlas, pixels)) = self.atlas.take() {
+            queue.write_texture(
+                atlas.as_image_copy(),
+                &pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4096),
+                    rows_per_image: None,
+                },
+                atlas.size(),
+            );
         }
         self.slot = (self.slot + 1) % FRAME_SLOTS;
         let slot = self.slot;

@@ -268,6 +268,7 @@ impl Editor {
             .child(icon(svg_bytes, theme.muted))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
         row()
@@ -329,6 +330,82 @@ impl Editor {
             .child(self.transport_bar(cx))
             .child(spacer())
             .child(self.play_btn(cx))
+            .child(
+                div()
+                    .id("timeline-toggle")
+                    .cursor_pointer()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(if self.timeline_open {
+                        theme.accent
+                    } else {
+                        theme.border
+                    }))
+                    .bg(rgb(if self.timeline_open {
+                        0x18_28_3e
+                    } else {
+                        theme.panel
+                    }))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(if self.timeline_open {
+                        0xff_ff_ff
+                    } else {
+                        theme.muted
+                    }))
+                    .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
+                    .child("Timeline")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.timeline_open = !this.timeline_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("export-target")
+                    .cursor_pointer()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .bg(rgb(theme.panel))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.muted))
+                    .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
+                    .child(self.export_target.label())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.export_target = this.export_target.next();
+                        this.controls.notice =
+                            format!("Export target: {}", this.export_target.label());
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("export-run")
+                    .cursor_pointer()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgb(0x25_63_eb))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xff_ff_ff))
+                    .hover(|s| s.bg(rgb(0x3b_82_f6)))
+                    .child("Export")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.export_active_project();
+                        cx.notify();
+                    })),
+            )
             .child(
                 self.toolbar_btn("save", FILE)
                     .child("Save")
@@ -659,6 +736,7 @@ impl Editor {
             )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn browser(&self, cx: &mut Context<Self>) -> Div {
         if self.left_tab == super::LeftTab::Assets {
             return self.assets_browser(cx);
@@ -741,13 +819,23 @@ impl Editor {
                     })),
             );
         if self.expanded {
-            for (entity, _) in objects {
-                let name = self.scene.world.get::<Name>(entity).map_or_else(
-                    || gpui::SharedString::new_static("Entity"),
-                    |n| gpui::SharedString::from(n.0.clone()),
-                );
-                scene = scene.child(div().pl(px(14.)).child(self.item(
-                    name,
+            let _ = objects;
+            let tree = ferrix_core::hierarchy::hierarchy_tree(&self.scene.world);
+            for (entity, depth) in tree {
+                let raw_name = self
+                    .scene
+                    .world
+                    .get::<Name>(entity)
+                    .map_or_else(|| "Entity".to_owned(), |n| n.0.clone());
+                let label = if depth > 0 {
+                    gpui::SharedString::from(format!("└ {raw_name}"))
+                } else {
+                    gpui::SharedString::from(raw_name)
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let indent = 14. + (depth.min(6) as f32) * 14.;
+                scene = scene.child(div().pl(px(indent)).child(self.item(
+                    label,
                     Selection::Entity(entity),
                     if self.scene.cube == Some(entity) {
                         CUBE
@@ -993,7 +1081,15 @@ impl Editor {
                 );
             }
             Some(Selection::Entity(id)) => {
-                panel = self.inspect_entity(panel, id, cx);
+                let contents = self.inspect_entity(div().flex().flex_col().flex_none(), id, cx);
+                panel = panel.child(
+                    div()
+                        .id("entity-inspector")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(contents),
+                );
             }
             Some(Selection::Asset(idx)) => {
                 panel = self.inspect_asset(panel, idx, cx);
@@ -1008,7 +1104,14 @@ impl Editor {
             return panel;
         };
         let theme = self.workspace.palette;
-        let source = std::fs::read_to_string(&asset.path).unwrap_or_default();
+        let audio = asset.kind == super::AssetKind::Audio;
+        let source = if audio {
+            String::new()
+        } else if asset.kind == super::AssetKind::Model {
+            String::from("Place a self-contained GLB or drag it into the viewport.")
+        } else {
+            std::fs::read_to_string(&asset.path).unwrap_or_default()
+        };
         let is_script = asset.kind == super::AssetKind::Script;
         panel = panel
             .child(
@@ -1051,27 +1154,29 @@ impl Editor {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        div()
-                            .id("asset-edit-code")
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .px(px(8.))
-                            .py(px(4.))
-                            .bg(rgb(theme.bar))
-                            .border_1()
-                            .border_color(rgb(theme.border))
-                            .text_size(px(11.))
-                            .hover(|s| s.bg(rgb(theme.border)))
-                            .child("Edit")
-                            .on_click(cx.listener({
-                                let path = asset.path.clone();
-                                move |this, _, _, cx| {
-                                    this.open_in_code_editor(&path);
-                                    cx.notify();
-                                }
-                            })),
-                    )
+                    .when(!audio, |r| {
+                        r.child(
+                            div()
+                                .id("asset-edit-code")
+                                .cursor_pointer()
+                                .rounded(px(6.))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .bg(rgb(theme.bar))
+                                .border_1()
+                                .border_color(rgb(theme.border))
+                                .text_size(px(11.))
+                                .hover(|s| s.bg(rgb(theme.border)))
+                                .child("Edit")
+                                .on_click(cx.listener({
+                                    let path = asset.path.clone();
+                                    move |this, _, _, cx| {
+                                        this.open_in_code_editor(&path);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .id("asset-reveal-btn")
@@ -1112,8 +1217,12 @@ impl Editor {
             )
             .child(div().px(px(16.)).child(field(
                 theme,
-                "Size",
-                format!("{} bytes", source.len()),
+                if audio { "Playback" } else { "Size" },
+                if audio {
+                    "3D emitter".into()
+                } else {
+                    format!("{} bytes", source.len())
+                },
             )));
         if !source.is_empty() {
             panel = panel.child(title(theme, "Source")).child(
@@ -1200,10 +1309,471 @@ impl Editor {
             }
         }
         panel
+            .child(self.inspect_hierarchy(id, cx))
             .child(self.inspect_material(id, cx))
+            .child(self.inspect_physics(id, cx))
+            .child(self.inspect_audio(id, cx))
+            .child(self.inspect_nav_agent(id, cx))
+            .child(self.inspect_animation(cx))
             .child(self.inspect_light(id, cx))
             .child(self.inspect_script(id, cx))
             .child(self.inspect_entity_actions(cx))
+    }
+
+    fn inspect_hierarchy(&self, id: ferrix_core::Entity, cx: &mut Context<Self>) -> Div {
+        let theme = self.workspace.palette;
+        let parent_label = self
+            .scene
+            .world
+            .get::<ferrix_core::hierarchy::Parent>(id)
+            .map_or_else(
+                || "Root".to_owned(),
+                |p| {
+                    self.scene
+                        .world
+                        .query::<SceneId>()
+                        .find(|(_, sid)| **sid == p.0)
+                        .and_then(|(pe, _)| self.scene.world.get::<Name>(pe))
+                        .map_or_else(|| format!("#{}", p.0.0), |n| n.0.clone())
+                },
+            );
+        div().flex().flex_col().pt(px(8.)).child(
+            line(theme).justify_between().child("Parent").child(
+                div()
+                    .id("insp-parent")
+                    .cursor_pointer()
+                    .rounded(px(5.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .bg(rgb(theme.bar))
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.text))
+                    .hover(|s| s.bg(rgb(theme.border)))
+                    .child(parent_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cycle_parent(id);
+                        cx.notify();
+                    })),
+            ),
+        )
+    }
+
+    fn inspect_nav_agent(&self, id: ferrix_core::Entity, cx: &mut Context<Self>) -> Div {
+        use crate::editing::NavAction;
+        let theme = self.workspace.palette;
+        let agent = self.scene.world.get::<ferrix_nav::NavAgent>(id).copied();
+        let button = |key: &'static str, text: String, action: NavAction| {
+            div()
+                .id(key)
+                .cursor_pointer()
+                .rounded(px(5.))
+                .px(px(7.))
+                .py(px(4.))
+                .bg(rgb(theme.bar))
+                .text_size(px(11.))
+                .hover(|s| s.bg(rgb(theme.border)))
+                .child(text)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.edit_nav_agent(id, action);
+                    cx.notify();
+                }))
+        };
+        let mut panel = div().flex().flex_col().pt(px(8.)).child(
+            line(theme)
+                .justify_between()
+                .child("NavMesh AI")
+                .child(button(
+                    "nav-toggle",
+                    if agent.is_some() {
+                        "Remove".into()
+                    } else {
+                        "+ NavAgent".into()
+                    },
+                    NavAction::Toggle,
+                )),
+        );
+        if let Some(a) = agent {
+            panel = panel.child(
+                row()
+                    .gap(px(4.))
+                    .px(px(14.))
+                    .pt(px(6.))
+                    .child(button(
+                        "nav-chase",
+                        if a.chase_player { "Chase" } else { "Target" }.into(),
+                        NavAction::Chase,
+                    ))
+                    .child(button(
+                        "nav-speed",
+                        format!("{:.1} m/s", a.speed),
+                        NavAction::Speed,
+                    ))
+                    .child(button(
+                        "nav-stop",
+                        format!("Stop {:.1}m", a.stopping_distance),
+                        NavAction::StopDist,
+                    )),
+            );
+        }
+        panel
+    }
+
+    fn inspect_animation(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.workspace.palette;
+        div().flex().flex_col().pt(px(8.)).child(
+            line(theme).justify_between().child("Animation").child(
+                row()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("insp-anim-key")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(4.))
+                            .bg(rgb(theme.bar))
+                            .text_size(px(11.))
+                            .hover(|s| s.bg(rgb(theme.border)))
+                            .child("+ Key")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.timeline_open = true;
+                                this.anim_capture_selected_key();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("insp-anim-open")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(4.))
+                            .bg(rgb(theme.bar))
+                            .text_size(px(11.))
+                            .hover(|s| s.bg(rgb(theme.border)))
+                            .child(if self.timeline_open {
+                                "Hide"
+                            } else {
+                                "Timeline"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.timeline_open = !this.timeline_open;
+                                cx.notify();
+                            })),
+                    ),
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn timeline_dock(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.workspace.palette;
+        let clip = self
+            .active_anim_entity()
+            .and_then(|e| self.scene.world.get::<ferrix_anim::AnimationPlayer>(e))
+            .map(|p| p.clip.clone())
+            .unwrap_or_default();
+        let dur = clip.duration.max(0.1);
+        let pct = (self.timeline_time / dur).clamp(0.0, 1.0);
+
+        let ctl = |id: &'static str, label: &'static str, active: bool| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .rounded(px(5.))
+                .px(px(8.))
+                .py(px(3.))
+                .bg(rgb(if active { theme.accent } else { theme.bar }))
+                .text_size(px(11.))
+                .text_color(rgb(if active { 0xff_ff_ff } else { theme.text }))
+                .hover(|s| s.bg(rgb(theme.border)))
+                .child(label)
+        };
+
+        let mut scrub_steps = row().flex_1().gap(px(2.)).items_center();
+        for step in 0usize..=16 {
+            #[allow(clippy::cast_precision_loss)]
+            let t = dur * (step as f32 / 16.0);
+            let near = (self.timeline_time - t).abs() <= dur / 32.0;
+            scrub_steps = scrub_steps.child(
+                div()
+                    .id(("tl-tick", step))
+                    .flex_1()
+                    .h(px(14.))
+                    .cursor_pointer()
+                    .rounded(px(3.))
+                    .bg(rgb(if near { theme.accent } else { theme.bar }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.timeline_playing = false;
+                        this.anim_scrub(t);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut tracks_el = div().flex().flex_col().gap(px(3.)).px(px(12.)).pb(px(6.));
+        if clip.tracks.is_empty() {
+            tracks_el =
+                tracks_el.child(div().text_size(px(11.)).text_color(rgb(theme.muted)).child(
+                    "No keyframes yet — select an entity and click + Key to author a track.",
+                ));
+        } else {
+            for (ti, track) in clip.tracks.iter().take(4).enumerate() {
+                tracks_el = tracks_el.child(
+                    row()
+                        .id(("tl-track", ti))
+                        .gap(px(8.))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.text))
+                        .child(format!(
+                            "#{} · {} ({} keys)",
+                            track.target.0,
+                            track.property.label(),
+                            track.keyframes.len()
+                        )),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .bg(rgb(theme.panel))
+            .border_t_1()
+            .border_color(rgb(theme.border))
+            .child(
+                row()
+                    .h(px(34.))
+                    .px(px(12.))
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text))
+                            .child(format!("Timeline · {}", clip.name)),
+                    )
+                    .child(
+                        ctl(
+                            "tl-play",
+                            if self.timeline_playing {
+                                "Pause"
+                            } else {
+                                "Play"
+                            },
+                            self.timeline_playing,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.anim_toggle_play();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        ctl("tl-stop", "Stop", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.anim_stop();
+                            cx.notify();
+                        })),
+                    )
+                    .child(ctl("tl-loop", "Loop", clip.looping).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.anim_toggle_loop();
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        ctl("tl-key", "+ Key", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.anim_capture_selected_key();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme.muted))
+                            .child(format!(
+                                "{:.2}s / {:.2}s ({:.0}%)",
+                                self.timeline_time,
+                                dur,
+                                pct * 100.0
+                            )),
+                    )
+                    .child(scrub_steps),
+            )
+            .child(tracks_el)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn inspect_audio(&self, id: ferrix_core::Entity, cx: &mut Context<Self>) -> Div {
+        use crate::editing::AudioAction;
+        use ferrix_audio::{Emitter, ReverbZone};
+        let theme = self.workspace.palette;
+        let clip = self.scene.world.get::<Emitter>(id);
+        let zone = self.scene.world.get::<ReverbZone>(id);
+        let button = |key: &'static str, label: String, action: AudioAction| {
+            div()
+                .id(key)
+                .cursor_pointer()
+                .rounded(px(5.))
+                .px(px(7.))
+                .py(px(4.))
+                .bg(rgb(theme.bar))
+                .text_size(px(11.))
+                .hover(|s| s.bg(rgb(theme.border)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.edit_audio(id, action);
+                    cx.notify();
+                }))
+        };
+        let mut panel = div().flex().flex_col().pt(px(8.)).child(
+            line(theme)
+                .justify_between()
+                .child("Spatial audio")
+                .child(button(
+                    "audio-file",
+                    if clip.is_some() {
+                        "Next clip"
+                    } else {
+                        "+ Clip"
+                    }
+                    .into(),
+                    AudioAction::File,
+                )),
+        );
+        if let Some(c) = clip {
+            panel = panel
+                .child(
+                    div()
+                        .px(px(14.))
+                        .pt(px(6.))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.muted))
+                        .child(c.file.display().to_string()),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .px(px(14.))
+                        .pt(px(6.))
+                        .child(button(
+                            "audio-auto",
+                            if c.autoplay { "Autoplay" } else { "Script" }.into(),
+                            AudioAction::Autoplay,
+                        ))
+                        .child(button(
+                            "audio-loop",
+                            if c.looping { "Loop" } else { "Once" }.into(),
+                            AudioAction::Loop,
+                        ))
+                        .child(button("audio-remove", "Remove".into(), AudioAction::Remove)),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .px(px(14.))
+                        .pt(px(6.))
+                        .child(button(
+                            "audio-volume",
+                            format!("{:.0} dB", c.volume_db),
+                            AudioAction::Volume,
+                        ))
+                        .child(button(
+                            "audio-range",
+                            format!("{:.0} m range", c.range),
+                            AudioAction::Range,
+                        )),
+                );
+        }
+        panel.child(
+            row()
+                .gap(px(4.))
+                .px(px(14.))
+                .pt(px(6.))
+                .child(button(
+                    "reverb-toggle",
+                    if zone.is_some() {
+                        "Remove zone"
+                    } else {
+                        "+ Reverb zone"
+                    }
+                    .into(),
+                    AudioAction::Zone,
+                ))
+                .when_some(zone, |s, z| {
+                    s.child(button(
+                        "reverb-mix",
+                        format!("{:.0}% wet", z.mix * 100.),
+                        AudioAction::Mix,
+                    ))
+                }),
+        )
+    }
+
+    fn inspect_physics(&self, id: ferrix_core::Entity, cx: &mut Context<Self>) -> Div {
+        use crate::physics::Action;
+        use ferrix_physics::{Body, Joint, Motion};
+        let theme = self.workspace.palette;
+        let body = self.scene.world.get::<Body>(id);
+        let joint = self.scene.world.get::<Joint>(id);
+        let button = |key: &'static str, text: String, action: Action| {
+            div()
+                .id(key)
+                .cursor_pointer()
+                .rounded(px(5.))
+                .px(px(7.))
+                .py(px(4.))
+                .bg(rgb(theme.bar))
+                .text_size(px(11.))
+                .hover(|s| s.bg(rgb(theme.border)))
+                .child(text)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match this.scene.edit_physics(id, action) {
+                        Ok(()) => {
+                            this.controls.notice = "Physics updated".into();
+                            this.auto_save_scene();
+                        }
+                        Err(msg) => this.controls.notice = msg.into(),
+                    }
+                    cx.notify();
+                }))
+        };
+        let mut panel = div().flex().flex_col().pt(px(8.)).child(
+            line(theme).justify_between().child("Physics").child(button(
+                "motion",
+                body.map_or_else(|| "Auto".into(), |b| format!("{:?}", b.motion)),
+                Action::Motion,
+            )),
+        );
+        if let Some(b) = body.filter(|b| b.motion != Motion::Disabled) {
+            panel = panel.child(
+                row()
+                    .px(px(14.))
+                    .pt(px(6.))
+                    .gap(px(5.))
+                    .child(button("collider", format!("{:?}", b.shape), Action::Shape))
+                    .child(button(
+                        "sensor",
+                        if b.sensor { "Trigger" } else { "Solid" }.into(),
+                        Action::Sensor,
+                    )),
+            );
+            panel = panel.child(
+                row()
+                    .px(px(14.))
+                    .pt(px(6.))
+                    .gap(px(5.))
+                    .child(button(
+                        "joint-target",
+                        joint.map_or_else(|| "+ Joint".into(), |j| format!("Target {}", j.target)),
+                        Action::Target,
+                    ))
+                    .when_some(joint, |s, j| {
+                        s.child(button("joint-kind", format!("{:?}", j.kind), Action::Kind))
+                    }),
+            );
+        }
+        panel
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1225,9 +1795,10 @@ impl Editor {
             .get::<super::Visual>(id)
             .copied()
             .unwrap_or_default();
+        let mesh = self.scene.world.get::<ferrix_render::scene::MeshAsset>(id);
         let mut shapes = row().gap(px(4.)).px(px(14.)).pt(px(6.));
         for (i, shape) in super::MeshShape::ALL.into_iter().enumerate() {
-            let active = vis.shape == shape;
+            let active = mesh.is_none() && vis.shape == shape;
             shapes = shapes.child(
                 div()
                     .id(("insp-shape", i))
@@ -1274,6 +1845,9 @@ impl Editor {
             .flex()
             .flex_col()
             .child(line(theme).child(icon(CUBE, theme.muted)).child("Material"))
+            .when_some(mesh, |s, m| {
+                s.child(line(theme).child(m.file.display().to_string()))
+            })
             .child(shapes)
             .child(swatches)
             .child(
@@ -1876,6 +2450,7 @@ impl Editor {
             .child(self.viewport.adapter.clone())
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn layout(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut body = div()
             .flex()
@@ -1968,6 +2543,10 @@ impl Editor {
             }))
             .when(self.workspace.layout.toolbar, |s| s.child(self.toolbar(cx)))
             .child(body)
+            .when(
+                self.timeline_open && !self.canvas_mode && !self.code_mode,
+                |s| s.child(self.timeline_dock(cx)),
+            )
             .when(self.workspace.layout.status, |s| s.child(status))
             .when_some(self.context_menu.as_ref(), |s, menu| {
                 s.child(self.context_menu_overlay(menu, cx))

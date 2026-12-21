@@ -3,6 +3,9 @@
 Ferrix is a Rust game engine with a headless runtime, a native wgpu demo and an
 opt-in GPUI editor.
 
+Linux workspace and Play Mode builds require ALSA development headers and
+`pkg-config` for CPAL. On Ubuntu install `libasound2-dev pkg-config`.
+
 ## Open the editor
 
 ```sh
@@ -908,8 +911,8 @@ Godot-style scripting into a single live authoring workflow:
     project's exact `.ferrix/sandbox.ron` scene and `.ferrix/hud.ron` UI Canvas
     using the same `SceneRenderer` and post-upscale `ferrix_ui` compositor.
   - Grounded 120 Hz player controller with gravity, Spacebar jump, sprint
-    stamina, walk/sprint head-bob, per-axis solid AABB wall/pillar/floor
-    collision (no flying or clipping), immediate mouse look, and `F` focused
+    stamina, walk/sprint head-bob, an upright Rapier capsule, immediate mouse
+    look, and `F` focused
     flashlight cone.
   - Live 1-second hot reload for `.ferrix/sandbox.ron`, `.ferrix/hud.ron`, and
     attached `.fx` scripts while Play Mode is running.
@@ -951,6 +954,255 @@ cargo test --locked -p ferrix_script
 cargo run --release --locked -p ferrix_hub --features hub --bin ferrix_hub
 ```
 
+## M6.2 · GLB scenes, PBR materials and shadows
+
+Put a self-contained `.glb` in your project's `assets/` directory. In **Assets**,
+drag it into the 3D viewport or select **Place**. The inspector shows the file
+and lets you tint the material. Choosing a built-in shape replaces the mesh.
+Duplicate preserves the reference. **Play** reads the same project-relative
+component from `.ferrix/sandbox.ron`. For example, an entity can include
+`(key: "ferrix.mesh", value: (file: "assets/room.glb"))` in its components.
+The optional `ferrix.visual` color and roughness multiply the imported values.
+
+The loader traverses the default scene, bakes node transforms, and uploads
+indexed or non-indexed triangles, strips and fans on a background thread.
+It uses UV0 and embedded PNG/JPEG images. Base color is sRGB. Normal,
+occlusion (R), roughness (G) and metallic (B) are linear. Shared ORM images
+can serve both glTF texture slots. The current path is static and opaque,
+with repeat sampling. Animation, alpha modes, external files and compressed
+geometry are outside this path. The renderer caches each file for its lifetime.
+A primitive appears during loading and stays visible on error. Check stderr
+for details and reopen the project after replacing a file.
+
+The studio sun covers a 48 m square centered near the camera. Horror projects
+preview the player flashlight. Up to eight point lights each use six faces.
+The renderer caches 512 × 512 depth layers, refreshes them when projections or
+casters change and filters depth comparisons in the lighting pass. The grid
+doesn't cast shadows. Use a plane or a mesh as a shadow receiver.
+
+The GPU test uses [a textured triangle](examples/cube/assets/pbr_triangle.glb)
+and checks occlusion and recovery for each light type after resize.
+
+```sh
+cargo test --release --locked -p cube --test gpu scene_glb_and_shadow_receivers -- --ignored
+cargo run --release --locked -p ferrix_editor --features editor -- --smoke-test
+cargo run --release --locked -p horror_kit -- --scene .ferrix/sandbox.ron --smoke-test
+```
+
+### M6.2 local performance check
+
+Apple M5 Pro, macOS Metal, release `horror_kit --scene .ferrix/sandbox.ron
+--bench-frames`, 1920 × 1280 native, AutoVsync, 120 warm-up frames and 600
+measured frames. The scene contained the anchor and cube with studio lighting.
+The baseline measured 120.0 FPS, 57.0 FPS 1% low and 17.352 ms p99.
+The final run measured 120.2 FPS, 58.6 FPS 1% low and 16.873 ms p99.
+These short display-synchronized runs check pacing. They do not measure
+the cost of a large GLB, eight moving lights or sustained thermal load.
+
+## M6.3 · 3D physics in Play Mode
+
+Try the [physics scene](examples/physics/.ferrix/sandbox.ron). The orange
+ball uses a downward ray to control its glow and a collision callback to
+bounce. The blue plate lights up on trigger entry and dims on exit. A ball
+joint suspends the pendulum from its pivot.
+
+```sh
+cargo run --release --locked -p horror_kit -- --scene examples/physics/.ferrix/sandbox.ron
+cargo run --release --locked -p ferrix_editor --features editor -- --project examples/physics
+```
+
+### Authoring
+
+In the entity inspector, click **Physics → Auto** to cycle through Fixed,
+Dynamic, Kinematic, Disabled and back to Auto. Pick the collider shape and
+switch **Solid** to **Trigger** to detect overlaps without blocking motion.
+Scale sets the full dimensions in metres. Boxes follow entity rotation.
+Spheres use the smallest dimension. Cylinders and capsules run along local Y.
+Planes are 1 cm thick. GLBs use these same primitive proxies.
+
+Give two entities explicit bodies, including at least one dynamic body for
+visible motion. **+ Joint** starts a ball joint at their midpoint. Click the
+target to cycle through eligible scene IDs and then detach. Click the joint
+type to cycle Ball, HingeY and Fixed. Each source has one outgoing joint.
+For precise anchors, density, friction, restitution or initial velocity,
+edit the entity's RON components. Anchors use local metres, independent of scale.
+
+```ron
+(key: "ferrix.body", value: (motion: Dynamic, shape: Capsule, density: 2.0,
+    friction: 0.5, restitution: 0.1, velocity: (1.0, 0.0, 0.0))),
+(key: "ferrix.joint", value: (target: 4, kind: Ball,
+    anchor: (0.0, 0.85, 0.0), target_anchor: (0.0, 0.0, 0.0))),
+```
+
+Auto follows the visual shape, using fixed bodies for scenery and kinematic
+bodies for scripted objects. Spawn markers, lights and pickups have no
+automatic body. The player uses a rotation-locked capsule, with gravity
+of 19.6 m/s² and a ground plane at Y = 0. Play Mode rebuilds the solver on a
+valid scene save, resetting dynamic objects to authored poses and velocities.
+An invalid joint or body leaves the running simulation intact.
+
+### Scripting
+
+At 120 Hz, scripts receive contact transitions from the previous step,
+then `_process(node, dt)` and `_physics_process(node, dt)` run before the
+next integration. Return `node` from each callback. Set `node.vel_x`,
+`node.vel_y` or `node.vel_z` in m/s for a dynamic body. Move a kinematic
+body by writing its transform. The renderer runs independently.
+
+- `_on_collision_enter(node, other)` and `_on_collision_exit(node, other)`
+  report solid contact transitions.
+- `_on_trigger_enter(node, other)` and `_on_trigger_exit(node, other)`
+  report sensor transitions. Both participants can receive callbacks.
+- `other` is a decimal scene ID string, `"ground"` or `"player"`.
+  `node.scene_id` is also a string to preserve all 64 bits.
+- `node.raycast(x, y, z, range)` casts from the node along a world-space
+  direction, skipping sensors and the caller. Check `hit` before reading
+  `id`, `distance`, `nx`, `ny` and `nz` on the returned map.
+
+See [bounce.fx](examples/physics/scripts/bounce.fx) and
+[plate.fx](examples/physics/scripts/plate.fx). Run the headless checks with
+`cargo test --locked -p ferrix_physics --features simulation` and
+`cargo test --locked -p horror_kit scene_play`.
+
+### M6.3 local pacing check
+
+On an Apple M5 Pro with Metal, release `horror_kit --scene` at native
+1920 × 1280 with AutoVsync measured 600 frames after 120 warm-up frames.
+The M6.2 sandbox run recorded 120.2 FPS, 58.6 FPS 1% low and 16.873 ms p99.
+The same sandbox with Rapier recorded 120.0 FPS, 58.2 FPS 1% low and
+16.966 ms p99. The physics demo recorded 120.0 FPS, 58.2 FPS 1% low and
+16.872 ms p99. These short, synchronized measurements don't isolate solver
+time or establish sustained performance on other hardware.
+
+## M6.4 · Spatial audio in Play Mode
+
+Run the [physics and audio demo](examples/physics/.ferrix/sandbox.ron).
+Turn toward the pivot on the left to hear its looping hum. The bouncing
+ball plays a chime on each landing. Walk toward the ball to enter the
+reverb zone. Walking and sprinting have different footstep rhythms.
+
+```sh
+cargo run --release --locked -p horror_kit -- --scene examples/physics/.ferrix/sandbox.ron
+cargo run --release --locked -p ferrix_editor --features editor -- --project examples/physics
+```
+
+In **Assets**, place a WAV, Ogg Vorbis, MP3 or FLAC file in the viewport.
+A green marker represents an audio-only entity in the editor. These markers
+have no automatic collider and are hidden in Play Mode. To use an existing
+entity, expand the audio folder in Assets, select the entity, and click
+**Spatial audio → + Clip**. **Next clip** cycles through visible audio files.
+Use the inspector to select autoplay or script control, once or loop,
+volume in dB and range in metres. Press **Play** to listen.
+
+**+ Reverb zone** uses the entity's position, rotation and full scale as a
+box. The strongest overlapping zone controls the listener's wet mix, fading
+inside the boundary. For precise values, use these scene components on
+the relevant entities.
+
+```ron
+(key: "ferrix.audio", value: (file: "assets/strike.wav", volume_db: -8.0,
+    range: 35.0, autoplay: false, looping: false)),
+(key: "ferrix.reverb", value: (mix: 0.42, fade: 0.75)),
+```
+
+Use `node.play_audio()` to start or restart the attached clip and
+`node.stop_audio()` to fade it out. Return `node` from the callback.
+See [bounce.fx](examples/physics/scripts/bounce.fx) for a collision example.
+
+The playback worker decodes project-local clips into memory once per scene
+load and shares samples across emitters. The first 64 emitters in scene ID
+order each have one voice. Scene reload restarts autoplay. Use short clips
+and loops. Missing files are logged and skipped. If device initialization
+fails, gameplay continues silently. Pass `--mute` to skip device setup.
+The headless mixer tests run with
+`cargo test --locked -p ferrix_audio --features playback`.
+
+### M6.4 local pacing check
+
+Apple M5 Pro, macOS Metal, release physics demo at native 1920 × 1280,
+AutoVsync, 120 warm-up frames and 600 measured frames per run.
+With Kira and two emitters enabled, the demo averaged 119.8 FPS with
+a 58.0 FPS 1% low and 16.851 ms p99. With `--mute`, it averaged 120.0 FPS
+with a 58.1 FPS 1% low and 17.122 ms p99. These short runs measure frame
+pacing. Audio latency and sustained thermal performance remain unmeasured.
+
+## M6.5 · Interactive HUD and TrueType text
+
+Run the sample with a free cursor. Click **Flashlight**, drag **Look sensitivity**
+or choose **Inverted Y**. Click outside the controls to capture the mouse and
+press Tab to release it. Escape dismisses an open menu or releases capture
+before exiting.
+
+```sh
+cargo run --release --locked -p horror_kit -- --scene examples/physics/.ferrix/sandbox.ron --upscale
+```
+
+In the editor's **UI** tab, add a label, button, slider or menu from the
+inspector. Click a field to edit it. Cmd/Ctrl+A clears the draft, Enter applies
+it and Escape cancels. Separate menu choices with `|`. Changes support undo,
+redo and project-local RON/JSON sync. The Canvas previews using GPUI text.
+Play Mode uses the baked Inter atlas, so glyph metrics may differ slightly.
+
+| RON widget | Play Mode binding |
+| --- | --- |
+| `Label("Look sensitivity")` | Single centered line clipped to its bounds |
+| `Button("Flashlight")` | ID `flashlight` toggles the light on release inside |
+| `Slider(0.5)` | ID `sensitivity` maps 0–1 to 0.25–1.75× mouse gain |
+| `Menu(["Normal Y", "Inverted Y"])` | ID `vertical_look` inverts pitch at index 1 |
+
+Other hosts can pass physical pointer events to `UiState::pointer` and handle
+`UiAction` by node ID. Use `LayoutEngine::solve_with_state` for geometry changes
+and `repaint` after a batch of dirty input. Reset state on tree replacement.
+Legacy panels need no new fields. The default `font_size` is 16 logical pixels.
+
+The wgpu 31 HUD pass draws multi-channel signed distance field (MSDF) glyphs
+alongside vector shapes at display resolution. The published glyphon 0.12
+targets wgpu 30, so this path uses Ferrix's existing instance buffer and WGSL.
+The bundled Inter Regular atlas covers printable Latin-1 with pair kerning.
+Unsupported characters use `?`. Complex shaping and runtime font loading are
+outside this implementation. Rebuild the checked-in atlas with a current
+stable toolchain and a licensed TrueType file. The original face comes from
+`cosmic-text` 0.14.2, under the SIL OFL in `crates/ferrix_ui/fonts/Inter-LICENSE`.
+
+```sh
+cargo install fontdf --version 0.1.0 --locked --features cli
+python3 tools/bake_ui_font.py /path/to/Inter-Regular.ttf
+cargo test --locked -p ferrix_ui
+cargo test --release --locked -p cube --test gpu -- --ignored ui_renders_crisp_post_upscale_at_native_resolution
+```
+
+### M6.5 local pacing check
+
+Apple M5 Pro, macOS Metal, release `cube --upscale --ui --bench-frames`,
+1280 × 854 cubic to 1920 × 1280, AutoVsync, queue depth 2, 120 warm-up and
+600 measured frames per run. The badge changed from a bar to an Online label.
+
+| Badge | Average FPS | 1% low FPS | p99 frame time |
+| --- | ---: | ---: | ---: |
+| Bar | 119.5 | 55.5 | 17.267 ms |
+| MSDF label | 120.0 | 59.1 | 16.543 ms |
+
+A separate instrumented run averaged 0.537 ms CPU encode and submit,
+0.132 ms GPU forward and 2.305 ms GPU upscale. The profiler does not isolate
+HUD time. These short synchronized runs cannot establish a speedup or
+sustained thermal performance.
+
+## M6.6 · Scene hierarchy, animation timeline, gamepads, NavMesh AI and export packaging
+
+M6.6 completes the desktop/mobile gameplay authoring loop across core, runtime, CLI and editor:
+
+- **Scene Hierarchy (`ferrix_core::hierarchy`)**: persistent `Parent(SceneId)` (`"ferrix.parent"`) links with cycle prevention, world-preserving reparenting, depth-indented editor hierarchy trees and propagated world transforms in both the 3D viewport and Play Mode.
+- **Animation Timeline (`crates/ferrix_anim`)**: RON-serialized `AnimationPlayer` (`"ferrix.anim"`) with multi-track `Step`, `Linear` and `EaseInOut` keyframes for translation, Euler rotation, scale, emissive and light intensity. Toggle **Timeline** in the editor toolbar to scrub, loop, preview and capture keyframes (`+ Key`), or drive playback on the 120 Hz clock and from `.fx` scripts (`node.play_anim()`, `node.stop_anim()`).
+- **Gamepads (`crates/ferrix_input`)**: `gilrs`-backed controller polling (gated behind the `gamepad` feature) with smooth radial deadzones, customizable button mappings and Play Mode integration (left stick move, right stick look with HUD sensitivity/invert-Y, South jump, Left Thumb/Trigger sprint, North/Right Bumper flashlight, West interact, Start pause).
+- **NavMesh AI (`crates/ferrix_nav`)**: headless 2.5D navigation grid baking from scene floors and obstacles, deterministic A* pathfinding with diagonal corner-cut prevention and line-of-sight string-pulling, `NavAgent` (`"ferrix.nav_agent"`) steering on the 120 Hz clock, editor inspector controls and `.fx` script hooks (`node.nav_set_target(x, y, z)`, `node.nav_stop()`).
+- **Desktop & Mobile Export Packaging (`ferrix_hub::export`)**: one-click **Export** button + target selector in the editor toolbar and `ferrix export` CLI subcommand producing deterministic `macos-app`, `linux-bundle`, `windows-bundle`, `ios-bundle` and `android-bundle` packages with sorted SHA-256 `export_manifest.ron` files while strictly excluding raw `.blend` and editor/MCP files.
+
+```sh
+cargo test --locked -p ferrix_core -p ferrix_anim -p ferrix_input -p ferrix_nav -p ferrix_hub -p horror_kit
+cargo test --locked -p ferrix_input --features gamepad
+cargo run --locked -p ferrix_hub --bin ferrix -- export --project examples/physics --target macos-app --out /tmp/ferrix-export
+```
+
 ## Roadmap
 
 M0.1 covers workspace tooling and CI. M0.2 covers the initial ECS. M0.3 adds
@@ -978,12 +1230,18 @@ M5.2 adds `ferrix_hub` with the headless `ferrix` CLI and opt-in GPUI desktop la
 M5.3 adds the standalone `horror_kit` vertical slice (120 Hz ECS simulation, atmospheric fog, dynamic flashlight frustum, and post-upscale `ferrix_ui` HUD with zero editor/MCP symbols).
 M6.1 adds the lit GGX PBR `SceneRenderer` with spotlights and wet-concrete procedural detail, 1:1 live `--scene` + `.ferrix/hud.ron` Play Mode with grounded AABB FPS collision, `ferrix_script` Godot-style `.fx` scripting + LSP, collapsible `res://` asset tree, and the built-in multi-tab VS Code/Godot-style Code Editor with inline autocomplete.
 
+M6.2 adds static GLB meshes, embedded PBR textures and cached directional, spot and point shadows to the editor and Play Mode.
+
+M6.3 adds Rapier 3D bodies, an upright player capsule, raycasts, sensor volumes, joints, editor controls and fixed-step script callbacks.
+
+M6.4 adds Kira spatial emitters, listener reverb zones, movement-driven footsteps and script playback controls.
+
+M6.5 adds baked TrueType MSDF text, buttons, sliders and dropdown menus to the UI Canvas and Play Mode.
+
+M6.6 adds parent-child scene hierarchy propagation, the keyframe Animation Timeline, `gilrs` gamepad mapping, headless NavMesh AI pathfinding and one-click desktop/mobile export packaging.
+
 ### Next Planned Milestones (Godot / Unreal / Unity Feature Parity)
-- **M6.2 — 3D Assets, PBR Textures & Real-Time Shadows**: arbitrary `.glb` mesh and albedo/normal/ORM texture loading plus real-time directional/spot/point shadow maps inside the Editor and Play Mode.
-- **M6.3 — Full 3D Physics (`rapier3d`)**: rigid bodies, capsules, raycasts, trigger volumes, joints, and physics callbacks exposed to `.fx` scripts.
-- **M6.4 — 3D Spatial Audio (`kira`)**: spatialized 3D sound emitters, ambient reverb zones, footsteps, and script-triggered audio playback.
-- **M6.5 — TrueType/MSDF Fonts (`glyphon`) & Interactive UI**: crisp text labels, buttons, sliders, and menus in `ferrix_ui` and the UI Canvas.
-- **M6.6 — Scene Hierarchy, Animation Timeline, Gamepads (`gilrs`), NavMesh AI & Export Packaging**: parent-child transforms, editor animation/cutscene sequencer, controller mapping, pathfinding, and one-click desktop/mobile export bundles.
+- **M7 — Advanced Figma-Style UI, `ferrix_bmesh` In-Engine Modeling & Wasmtime Plugins**: component variants, half-edge mesh modifiers, node-based PBR materials, `.usda` interchange, and sandboxed WebAssembly editor/runtime plugins.
 
 - [Architecture and design specification](docs/architecture.pdf)
 - [Engine and editor implementation plan](docs/implementation-plan.pdf)

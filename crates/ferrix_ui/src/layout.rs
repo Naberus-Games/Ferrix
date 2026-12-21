@@ -34,7 +34,12 @@ impl Rect {
     /// True if `(px, py)` lies inside the rectangle.
     #[must_use]
     pub fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
+        self.width > 0.
+            && self.height > 0.
+            && px >= self.x
+            && px < self.x + self.width
+            && py >= self.y
+            && py < self.y + self.height
     }
 }
 
@@ -44,6 +49,10 @@ pub struct SolvedNode {
     pub id: String,
     pub bounds: Rect,
     pub clip: Rect,
+    pub widget: crate::Widget,
+    pub(crate) font_px: f32,
+    pub(crate) opacity: f32,
+    pub(crate) background: Option<QuadInstance>,
 }
 
 /// GPU-ready instanced rounded-rectangle descriptor in physical pixel coordinates.
@@ -56,9 +65,9 @@ pub struct QuadInstance {
     pub clip: [f32; 4],
     /// Linear RGBA fill color (alpha premultiplied by node opacity).
     pub fill: [f32; 4],
-    /// Linear RGBA border color (alpha premultiplied by node opacity).
+    /// Linear RGBA border color, or glyph UV bounds.
     pub border_color: [f32; 4],
-    /// `[corner_radius_px, border_width_px, 0.0, 0.0]` in physical pixels.
+    /// `[corner_radius_px, border_width_px, glyph_range_px, 0.0]` in physical pixels.
     pub metrics: [f32; 4],
 }
 
@@ -93,6 +102,28 @@ impl LayoutEngine {
         width: u32,
         height: u32,
         scale_factor: f32,
+    ) -> Result<(), UiError> {
+        self.solve_with_state(
+            tree,
+            width,
+            height,
+            scale_factor,
+            &crate::UiState::default(),
+        )
+    }
+
+    /// Solve while preserving live control values across geometry changes.
+    /// # Errors
+    /// Returns the validation error of an invalid tree.
+    /// # Panics
+    /// Only on an internal Taffy invariant violation.
+    pub fn solve_with_state(
+        &mut self,
+        tree: &UiTree,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        state: &crate::UiState,
     ) -> Result<(), UiError> {
         tree.validate()?;
         self.taffy.clear();
@@ -134,9 +165,15 @@ impl LayoutEngine {
             1.0,
             viewport,
             &mut self.solved,
-            &mut self.instances,
         );
+        self.repaint(state);
         Ok(())
+    }
+
+    /// Refresh widget visuals without recomputing geometry.
+    pub fn repaint(&mut self, state: &crate::UiState) {
+        self.instances.clear();
+        state.paint(&self.solved, &mut self.instances);
     }
 
     /// All solved nodes in pre-order (paint order).
@@ -321,7 +358,6 @@ fn collect(
     parent_opacity: f32,
     clip: Rect,
     solved: &mut Vec<SolvedNode>,
-    instances: &mut Vec<QuadInstance>,
 ) {
     let layout = taffy.layout(id).expect("solved layout");
     let logical_x = parent_x + layout.location.x;
@@ -333,11 +369,15 @@ fn collect(
         height: (layout.size.height * scale).round(),
     };
     let effective_opacity = (parent_opacity * node.style.opacity).clamp(0.0, 1.0);
-    solved.push(SolvedNode {
+    let mut item = SolvedNode {
+        widget: node.widget.clone(),
+        font_px: node.font_size * scale,
+        opacity: effective_opacity,
+        background: None,
         id: node.id.clone(),
         bounds,
         clip,
-    });
+    };
 
     let visible = bounds.intersect(clip);
     let fill = to_linear_rgba(node.style.fill, effective_opacity);
@@ -347,7 +387,7 @@ fn collect(
     if has_paint && visible.width > 0.0 && visible.height > 0.0 {
         let max_radius = 0.5 * bounds.width.min(bounds.height);
         let radius = (node.style.radius * scale).clamp(0.0, max_radius);
-        instances.push(QuadInstance {
+        item.background = Some(QuadInstance {
             rect: [bounds.x, bounds.y, bounds.width, bounds.height],
             clip: [clip.x, clip.y, clip.x + clip.width, clip.y + clip.height],
             fill,
@@ -356,6 +396,7 @@ fn collect(
         });
     }
 
+    solved.push(item);
     let child_clip = if node.layout.clip { visible } else { clip };
     let child_ids = taffy.children(id).expect("taffy children");
     for (child_id, child_node) in child_ids.into_iter().zip(&node.children) {
@@ -369,7 +410,6 @@ fn collect(
             effective_opacity,
             child_clip,
             solved,
-            instances,
         );
     }
 }

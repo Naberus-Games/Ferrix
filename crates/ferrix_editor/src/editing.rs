@@ -4,6 +4,7 @@ use super::{
 };
 use crate::transform::{Change, Constraint, Edit, Input, Screen, Space, Tool, gizmo_axes};
 use ferrix_core::prelude::DocumentKind;
+use ferrix_render::scene::MeshAsset;
 use glam::{Vec2, Vec3};
 use gpui::{KeyDownEvent, Pixels, Point, Window};
 use std::path::Path;
@@ -11,8 +12,16 @@ use std::path::Path;
 impl Scene {
     pub fn registry() -> Result<SceneRegistry, String> {
         let mut registry = SceneRegistry::default();
+        ferrix_core::hierarchy::register(&mut registry).map_err(|e| e.to_string())?;
+        ferrix_anim::register(&mut registry)?;
+        ferrix_nav::register(&mut registry)?;
+        ferrix_physics::register(&mut registry)?;
+        ferrix_audio::register(&mut registry)?;
         registry
             .register::<Velocity>("sandbox.velocity")
+            .map_err(|e| e.to_string())?;
+        registry
+            .register::<ferrix_render::scene::MeshAsset>("ferrix.mesh")
             .map_err(|e| e.to_string())?;
         registry
             .register::<Visual>("ferrix.visual")
@@ -26,7 +35,8 @@ impl Scene {
         Ok(registry)
     }
     pub fn open(path: &Path) -> Result<Self, String> {
-        let world = Self::registry()?.load(path).map_err(|e| e.to_string())?;
+        let mut world = Self::registry()?.load(path).map_err(|e| e.to_string())?;
+        MeshAsset::resolve_world(&mut world, path);
         let cube = world
             .query::<SceneId>()
             .find(|(_, id)| **id == SceneId(2))
@@ -127,7 +137,275 @@ impl Controls {
         Some(id)
     }
 }
+#[derive(Clone, Copy)]
+pub enum NavAction {
+    Toggle,
+    Chase,
+    Speed,
+    StopDist,
+}
+
+#[derive(Clone, Copy)]
+pub enum AudioAction {
+    File,
+    Autoplay,
+    Loop,
+    Remove,
+    Volume,
+    Range,
+    Zone,
+    Mix,
+}
 impl Editor {
+    pub fn edit_audio(&mut self, id: ferrix_core::Entity, action: AudioAction) {
+        use ferrix_audio::{Emitter, ReverbZone};
+        let world = &mut self.scene.world;
+        match action {
+            AudioAction::File => {
+                let mut files = self
+                    .assets
+                    .iter()
+                    .filter(|a| a.kind == super::AssetKind::Audio)
+                    .filter_map(|a| a.path.strip_prefix(&self.project_root).ok());
+                let Some(first) = files.next() else {
+                    self.controls.notice =
+                        "Expand a folder with WAV, OGG, FLAC or MP3 files in Assets".into();
+                    return;
+                };
+                let mut clip = world.get::<Emitter>(id).cloned().unwrap_or_default();
+                let mut next = first;
+                let mut previous = first;
+                for path in files {
+                    if previous == clip.file {
+                        next = path;
+                        break;
+                    }
+                    previous = path;
+                }
+                next.clone_into(&mut clip.file);
+                world.insert(id, clip);
+            }
+            AudioAction::Remove => {
+                world.remove::<Emitter>(id);
+            }
+            AudioAction::Zone => {
+                if world.remove::<ReverbZone>(id).is_none() {
+                    world.insert(id, ReverbZone::default());
+                }
+            }
+            AudioAction::Mix => {
+                if let Some(z) = world.get_mut::<ReverbZone>(id) {
+                    z.mix = if z.mix >= 0.75 { 0.15 } else { z.mix + 0.1 };
+                }
+            }
+            _ => {
+                if let Some(c) = world.get_mut::<Emitter>(id) {
+                    match action {
+                        AudioAction::Autoplay => c.autoplay = !c.autoplay,
+                        AudioAction::Loop => c.looping = !c.looping,
+                        AudioAction::Range => {
+                            c.range = if c.range >= 50. { 5. } else { c.range + 5. }
+                        }
+                        AudioAction::Volume => {
+                            c.volume_db = if c.volume_db >= 0. {
+                                -36.
+                            } else {
+                                (c.volume_db + 3.).min(0.)
+                            }
+                        }
+                        _ => return,
+                    }
+                }
+            }
+        }
+        self.controls.notice = "Audio updated".into();
+        self.auto_save_scene();
+    }
+
+    pub fn cycle_parent(&mut self, id: ferrix_core::Entity) {
+        use ferrix_core::hierarchy::{Parent, set_parent_preserving_world, would_create_cycle};
+        let Some(&child_sid) = self.scene.world.get::<SceneId>(id) else {
+            return;
+        };
+        let current = self.scene.world.get::<Parent>(id).map(|p| p.0);
+        let mut candidates: Vec<Option<SceneId>> = vec![None];
+        let mut ids: Vec<SceneId> = self
+            .scene
+            .world
+            .query::<SceneId>()
+            .map(|(_, &sid)| sid)
+            .filter(|&sid| {
+                sid != child_sid && !would_create_cycle(&self.scene.world, child_sid, sid)
+            })
+            .collect();
+        ids.sort_unstable();
+        candidates.extend(ids.into_iter().map(Some));
+        let pos = candidates.iter().position(|c| *c == current).unwrap_or(0);
+        let next = candidates[(pos + 1) % candidates.len()];
+        if set_parent_preserving_world(&mut self.scene.world, id, next) {
+            self.controls.notice = match next {
+                Some(pid) => format!("Parented to #{}", pid.0),
+                None => "Moved to Root".into(),
+            };
+            self.auto_save_scene();
+        }
+    }
+
+    pub fn edit_nav_agent(&mut self, id: ferrix_core::Entity, action: NavAction) {
+        use ferrix_nav::NavAgent;
+        let world = &mut self.scene.world;
+        match action {
+            NavAction::Toggle => {
+                if world.remove::<NavAgent>(id).is_none() {
+                    world.insert(id, NavAgent::default());
+                }
+            }
+            NavAction::Chase => {
+                if let Some(a) = world.get_mut::<NavAgent>(id) {
+                    a.chase_player = !a.chase_player;
+                }
+            }
+            NavAction::Speed => {
+                if let Some(a) = world.get_mut::<NavAgent>(id) {
+                    a.speed = if a.speed >= 6.0 { 1.5 } else { a.speed + 0.5 };
+                }
+            }
+            NavAction::StopDist => {
+                if let Some(a) = world.get_mut::<NavAgent>(id) {
+                    a.stopping_distance = if a.stopping_distance >= 3.0 {
+                        0.5
+                    } else {
+                        a.stopping_distance + 0.5
+                    };
+                }
+            }
+        }
+        self.controls.notice = "NavAgent updated".into();
+        self.auto_save_scene();
+    }
+
+    pub fn active_anim_entity(&self) -> Option<ferrix_core::Entity> {
+        if let Some(Selection::Entity(id)) = self.selection
+            && self
+                .scene
+                .world
+                .get::<ferrix_anim::AnimationPlayer>(id)
+                .is_some()
+        {
+            return Some(id);
+        }
+        let mut players: Vec<_> = self
+            .scene
+            .world
+            .query::<ferrix_anim::AnimationPlayer>()
+            .filter_map(|(e, _)| Some((self.scene.world.get::<SceneId>(e)?.0, e)))
+            .collect();
+        players.sort_unstable_by_key(|(sid, _)| *sid);
+        players.first().map(|(_, e)| *e)
+    }
+
+    pub fn anim_capture_selected_key(&mut self) {
+        let Some(Selection::Entity(target_e)) = self.selection else {
+            self.controls.notice = "Select an entity to keyframe".into();
+            return;
+        };
+        let Some(&target_sid) = self.scene.world.get::<SceneId>(target_e) else {
+            return;
+        };
+        let Some(&tf) = self.scene.world.get::<Transform>(target_e) else {
+            return;
+        };
+        let host = self.active_anim_entity().unwrap_or(target_e);
+        if self
+            .scene
+            .world
+            .get::<ferrix_anim::AnimationPlayer>(host)
+            .is_none()
+        {
+            self.scene
+                .world
+                .insert(host, ferrix_anim::AnimationPlayer::default());
+        }
+        let t = self.timeline_time;
+        if let Some(player) = self
+            .scene
+            .world
+            .get_mut::<ferrix_anim::AnimationPlayer>(host)
+        {
+            player.clip.capture_transform(target_sid, t, tf);
+        }
+        self.controls.notice = format!("Keyframed #{0} at {t:.2}s", target_sid.0);
+        self.auto_save_scene();
+    }
+
+    pub fn anim_scrub(&mut self, time: f32) {
+        self.timeline_time = time.max(0.0);
+        if let Some(host) = self.active_anim_entity()
+            && let Some(clip) = self
+                .scene
+                .world
+                .get::<ferrix_anim::AnimationPlayer>(host)
+                .map(|p| p.clip.clone())
+        {
+            self.timeline_time = self.timeline_time.min(clip.duration.max(0.1));
+            ferrix_anim::apply_clip(&mut self.scene.world, &clip, self.timeline_time);
+        }
+    }
+
+    pub fn anim_toggle_play(&mut self) {
+        self.timeline_playing = !self.timeline_playing;
+        self.timeline_last_tick = self.timeline_playing.then(std::time::Instant::now);
+    }
+
+    pub fn anim_stop(&mut self) {
+        self.timeline_playing = false;
+        self.timeline_last_tick = None;
+        self.anim_scrub(0.0);
+    }
+
+    pub fn anim_toggle_loop(&mut self) {
+        if let Some(host) = self.active_anim_entity()
+            && let Some(player) = self
+                .scene
+                .world
+                .get_mut::<ferrix_anim::AnimationPlayer>(host)
+        {
+            player.clip.looping = !player.clip.looping;
+            self.auto_save_scene();
+        }
+    }
+
+    pub fn export_active_project(&mut self) {
+        self.save();
+        let binary_candidate = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("horror_kit")))
+            .filter(|p| p.is_file());
+        let opts = ferrix_hub::ExportOptions {
+            project_dir: self.project_root.clone(),
+            output_dir: self.project_root.join("exports"),
+            target: self.export_target,
+            app_name: self.project_name.to_string(),
+            bundle_id: String::new(),
+            version: "0.1.0".into(),
+            runtime_binary: binary_candidate,
+        };
+        match ferrix_hub::export_project(&opts) {
+            Ok(report) => {
+                self.controls.notice = format!(
+                    "Exported {} ({} files, {} KB) -> {}",
+                    report.target.label(),
+                    report.file_count,
+                    report.total_bytes / 1024,
+                    report.bundle_root.display()
+                );
+            }
+            Err(err) => {
+                self.controls.notice = format!("Export failed: {err}");
+            }
+        }
+    }
+
     pub fn selected(&self) -> Option<Transform> {
         let Some(Selection::Entity(id)) = self.selection else {
             return None;
@@ -356,6 +634,7 @@ impl Editor {
             .get::<Visual>(id)
             .copied()
             .unwrap_or_default();
+        self.scene.world.remove::<MeshAsset>(id);
         vis.shape = shape;
         self.scene.world.insert(id, vis);
         self.auto_save_scene();
@@ -614,6 +893,41 @@ impl Editor {
             self.scene
                 .world
                 .spawn((SceneId(next_id), Name(format!("{base_name} Copy")), tf));
+        if let Some(clip) = self
+            .scene
+            .world
+            .get::<ferrix_audio::Emitter>(source)
+            .cloned()
+        {
+            self.scene.world.insert(copy, clip);
+        }
+        if let Some(zone) = self
+            .scene
+            .world
+            .get::<ferrix_audio::ReverbZone>(source)
+            .copied()
+        {
+            self.scene.world.insert(copy, zone);
+        }
+        if let Some(body) = self
+            .scene
+            .world
+            .get::<ferrix_physics::Body>(source)
+            .copied()
+        {
+            self.scene.world.insert(copy, body);
+        }
+        if let Some(joint) = self
+            .scene
+            .world
+            .get::<ferrix_physics::Joint>(source)
+            .copied()
+        {
+            self.scene.world.insert(copy, joint);
+        }
+        if let Some(mesh) = self.scene.world.get::<MeshAsset>(source).cloned() {
+            self.scene.world.insert(copy, mesh);
+        }
         if let Some(v) = vis {
             self.scene.world.insert(copy, v);
         }
@@ -766,6 +1080,40 @@ impl Editor {
             Name(display_name.clone()),
             Transform::from_xyz(pos.x, pos.y, pos.z),
         ));
+        if asset.kind == super::AssetKind::Audio {
+            let file = asset
+                .path
+                .strip_prefix(&self.project_root)
+                .unwrap_or(&asset.path)
+                .to_owned();
+            self.scene.world.insert(
+                entity,
+                ferrix_audio::Emitter {
+                    file,
+                    ..ferrix_audio::Emitter::default()
+                },
+            );
+        }
+        if asset.kind == super::AssetKind::Model
+            && asset.name.to_ascii_lowercase().ends_with(".glb")
+        {
+            let file = asset
+                .path
+                .strip_prefix(&self.project_root)
+                .unwrap_or(&asset.path)
+                .to_owned();
+            self.scene
+                .world
+                .insert(entity, MeshAsset::new(&self.project_root, file));
+            self.scene.world.insert(
+                entity,
+                Visual {
+                    color: [1.; 3],
+                    roughness: 1.,
+                    ..Visual::default()
+                },
+            );
+        }
         if self.scene.cube.is_none() {
             self.scene.cube = Some(entity);
         }
@@ -804,6 +1152,7 @@ impl Editor {
         let Some(Selection::Entity(target)) = self.selection else {
             return false;
         };
+        self.scene.detach_joints(target);
         if self.scene.world.despawn(target) {
             if self.scene.cube == Some(target) {
                 self.scene.cube = self.scene.first_entity();
@@ -1068,6 +1417,39 @@ impl Editor {
         }
     }
 
+    fn canvas_input(&mut self, event: &KeyDownEvent, command: bool) -> bool {
+        let stroke = &event.keystroke;
+        let key = stroke.key.as_str();
+        let shift = stroke.modifiers.shift;
+        if let Some((_, draft)) = &mut self.canvas.draft {
+            match key {
+                "escape" => self.canvas.draft = None,
+                "return" | "enter" => {
+                    if self.canvas.finish_field() {
+                        self.auto_save_hud();
+                    }
+                }
+                "backspace" => {
+                    draft.pop();
+                }
+                "a" if command => draft.clear(),
+                "space" => draft.push(' '),
+                _ if !command => {
+                    if let Some(text) = &stroke.key_char {
+                        draft.extend(text.chars().filter(|c| !c.is_control()));
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        let changed = self.canvas_key(key, command, shift);
+        if changed && key != "s" {
+            self.auto_save_hud();
+        }
+        changed
+    }
+
     pub fn key(&mut self, event: &KeyDownEvent, window: &Window) -> bool {
         let stroke = &event.keystroke;
         let key = stroke.key.as_str();
@@ -1083,7 +1465,7 @@ impl Editor {
             return self.code_editor.handle_key(event);
         }
         if self.canvas_mode {
-            return self.canvas_key(key, command, shift);
+            return self.canvas_input(event, command);
         }
         if key == "f2" && self.controls.edit.is_none() {
             self.start_rename_selected();
@@ -1325,6 +1707,29 @@ mod tests {
                 .translation
                 .abs_diff_eq(Vec3::Y, 0.0001)
         );
+    }
+
+    #[test]
+    fn mesh_reference_survives_move_to_another_project() {
+        let mut scene = Scene::load().unwrap();
+        let file = std::path::PathBuf::from("assets/room.glb");
+        scene.world.insert(
+            scene.cube.unwrap(),
+            MeshAsset::new(Path::new("old"), file.clone()),
+        );
+        let root = std::env::temp_dir().join(format!("ferrix-mesh-{}", std::process::id()));
+        let path = root.join(".ferrix/sandbox.ron");
+        scene.save_to(&path).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let loaded = Scene::open(&path).unwrap();
+        let mesh = loaded.world.get::<MeshAsset>(loaded.cube.unwrap()).unwrap();
+        assert_eq!(mesh.file, file);
+        assert_eq!(*mesh.path, root.join(file));
+        loaded.save_to(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_dir(root.join(".ferrix"));
+        let _ = std::fs::remove_dir(root);
     }
 
     #[test]

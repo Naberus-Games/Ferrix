@@ -6,6 +6,9 @@ struct Viewport {
 @group(0) @binding(0)
 var<uniform> viewport: Viewport;
 
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var linear_sampler: sampler;
+
 struct Instance {
     @location(0) rect: vec4f,
     @location(1) clip: vec4f,
@@ -65,6 +68,16 @@ fn sdf_rounded_box(p: vec2f, half_size: vec2f, radius: f32) -> f32 {
 fn fragment(in: VertexOut) -> @location(0) vec4f {
     if in.pos.x < in.clip.x || in.pos.y < in.clip.y || in.pos.x > in.clip.z || in.pos.y > in.clip.w {
         discard;
+    }
+
+    if in.metrics.z > 0.0 {
+        let t = (in.pos - in.rect.xy) / in.rect.zw;
+        if any(t < vec2f(0.0)) || any(t > vec2f(1.0)) { discard; }
+        let uv = mix(in.border_color.xy, in.border_color.zw, t);
+        let s = textureSampleLevel(atlas, linear_sampler, uv, 0.0).rgb;
+        let median = max(min(s.r, s.g), min(max(s.r, s.g), s.b));
+        let coverage = clamp((median - 0.5) * in.metrics.z + 0.5, 0.0, 1.0);
+        return vec4f(in.fill.rgb, in.fill.a * coverage);
     }
 
     let half_size = 0.5 * in.rect.zw;

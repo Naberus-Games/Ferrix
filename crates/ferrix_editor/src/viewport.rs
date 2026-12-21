@@ -83,7 +83,7 @@ pub struct Viewport {
     tx: SyncSender<(Request, Option<Box<ferrix_render::CubeProgram>>)>,
     pub device: wgpu::Device,
     pub replacement: Option<Box<ferrix_render::CubeProgram>>,
-    rx: Receiver<Result<DeliveredFrame, String>>,
+    rx: Receiver<Result<(DeliveredFrame, bool), String>>,
     pending: bool,
     last: Option<Request>,
     pub mode: TransportMode,
@@ -125,7 +125,8 @@ impl Viewport {
                         .as_ref()
                         .is_none_or(|t| t.dimensions() != (width, height))
                     {
-                        match RenderTarget::new(&device, mode, width, height, target.take()) {
+                        match RenderTarget::new(&device, &queue, mode, width, height, target.take())
+                        {
                             Ok(new_target) => target = Some(new_target),
                             Err(err) => {
                                 let _ = frames.send(Err(err));
@@ -140,15 +141,15 @@ impl Viewport {
                         }
                         let vp = camera.matrix(width as f32 / height as f32);
                         if frames
-                            .send(t.render(
-                                &device,
-                                &queue,
-                                &objects,
-                                &lights,
-                                env,
-                                camera.eye(),
-                                vp,
-                            ))
+                            .send(
+                                t.render(&device, &queue, &objects, &lights, env, camera.eye(), vp)
+                                    .map(|frame| {
+                                        (
+                                            frame,
+                                            !t.custom_shader && t.scene_renderer.assets_pending(),
+                                        )
+                                    }),
+                            )
                             .is_err()
                         {
                             break;
@@ -182,7 +183,11 @@ impl Viewport {
         let frame = match self.rx.try_recv() {
             Ok(result) => {
                 self.pending = false;
-                Some(result?)
+                let (frame, loading) = result?;
+                if loading {
+                    self.last = None;
+                }
+                Some(frame)
             }
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => return Err("Viewport worker stopped".into()),

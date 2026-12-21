@@ -1,5 +1,8 @@
 //! Multi-primitive PBR-lit scene renderer with dynamic point lights and fog.
+mod assets;
+mod shadows;
 use crate::{DEPTH, FRAME_SLOTS, MAX_SCENE_ENTITIES, SAMPLES};
+pub use assets::MeshAsset;
 use bytemuck::{Pod, Zeroable};
 use ferrix_core::prelude::{Mat4, Vec3};
 use wgpu::{Device, TextureFormat, TextureView};
@@ -18,8 +21,9 @@ pub enum PrimitiveShape {
 }
 
 /// One renderable object in a multi-entity scene.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SceneObject {
+    pub mesh: Option<std::sync::Arc<std::path::PathBuf>>,
     pub model: Mat4,
     pub color: [f32; 3],
     pub roughness: f32,
@@ -47,6 +51,23 @@ pub struct SceneSpotlight {
     pub range: f32,
     pub inner_cos: f32,
     pub outer_cos: f32,
+}
+
+impl SceneSpotlight {
+    /// Shared handheld light for the horror viewport and player.
+    #[must_use]
+    pub fn flashlight(eye: Vec3, direction: Vec3, battery: f32) -> Self {
+        let right = direction.cross(Vec3::Y).normalize_or_zero();
+        Self {
+            position: (eye + right * 0.14 - Vec3::Y * 0.12 + direction * 0.08).to_array(),
+            direction: direction.to_array(),
+            color: [1., 0.95, 0.86],
+            intensity: 10.5 * (0.35 + 0.65 * battery),
+            range: 24.,
+            inner_cos: 11.5_f32.to_radians().cos(),
+            outer_cos: 23.0_f32.to_radians().cos(),
+        }
+    }
 }
 
 /// Per-frame environment and atmospheric fog settings.
@@ -78,6 +99,7 @@ impl Default for SceneEnvironment {
 struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
+    uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -100,6 +122,7 @@ struct FrameUniforms {
     spot_outer_pad: [f32; 4],
     light_count: [u32; 4],
     lights: [GpuLight; MAX_SCENE_LIGHTS],
+    shadows: [[f32; 16]; shadows::LAYERS],
 }
 
 #[repr(C)]
@@ -152,6 +175,9 @@ impl Targets {
 
 /// Multi-primitive lit scene renderer with reusable GPU buffers and zero per-frame allocations.
 pub struct SceneRenderer {
+    point_origins: [Vec3; MAX_SCENE_LIGHTS],
+    assets: assets::Assets,
+    shadows: shadows::Shadows,
     pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -161,8 +187,8 @@ pub struct SceneRenderer {
     object_buffers: [wgpu::Buffer; FRAME_SLOTS],
     object_groups: [wgpu::BindGroup; FRAME_SLOTS],
     stride: u32,
-    slot: std::cell::Cell<usize>,
-    staging: std::cell::RefCell<Vec<u8>>,
+    slot: usize,
+    staging: Vec<u8>,
     format: TextureFormat,
     targets: Targets,
     color_store: wgpu::StoreOp,
@@ -174,7 +200,13 @@ impl SceneRenderer {
     /// Panics if the freshly created mapped primitive buffers cannot be mapped.
     #[allow(clippy::too_many_lines)]
     #[must_use]
-    pub fn new(device: &Device, format: TextureFormat, width: u32, height: u32) -> Self {
+    pub fn new(
+        device: &Device,
+        queue: &wgpu::Queue,
+        format: TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let (vertices, indices, meshes) = build_primitives();
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Scene primitive vertices"),
@@ -246,17 +278,30 @@ impl SceneRenderer {
             }],
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Scene pipeline layout"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&object_layout)],
-            immediate_size: 0,
-        });
-
         let vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
         };
+
+        let assets = assets::Assets::new(device, queue);
+        let shadows = shadows::Shadows::new(
+            device,
+            &frame_layout,
+            &object_layout,
+            &shader,
+            &vertex_layout,
+        );
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Scene pipeline layout"),
+            bind_group_layouts: &[
+                Some(&frame_layout),
+                Some(&object_layout),
+                Some(&assets.layout),
+                Some(&shadows.layout),
+            ],
+            immediate_size: 0,
+        });
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Ferrix lit scene"),
@@ -337,6 +382,9 @@ impl SceneRenderer {
         });
 
         Self {
+            point_origins: [Vec3::ZERO; MAX_SCENE_LIGHTS],
+            assets,
+            shadows,
             pipeline,
             vertex_buffer,
             index_buffer,
@@ -346,8 +394,8 @@ impl SceneRenderer {
             object_buffers,
             object_groups,
             stride,
-            slot: std::cell::Cell::new(0),
-            staging: std::cell::RefCell::new(Vec::new()),
+            slot: 0,
+            staging: Vec::new(),
             format,
             targets: Targets::new(device, format, width, height),
             color_store: if device.adapter_info().name.starts_with("ANGLE (") {
@@ -356,6 +404,12 @@ impl SceneRenderer {
                 wgpu::StoreOp::Discard
             },
         }
+    }
+
+    /// Request another frame while background GLB uploads are outstanding.
+    #[must_use]
+    pub fn assets_pending(&self) -> bool {
+        self.assets.pending != 0
     }
 
     /// Resize MSAA color and depth targets when the viewport dimensions change.
@@ -368,7 +422,7 @@ impl SceneRenderer {
     /// Encode a lit multi-primitive scene pass into `encoder`.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn encode(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         target: &TextureView,
@@ -378,9 +432,26 @@ impl SceneRenderer {
         camera_pos: Vec3,
         view_projection: Mat4,
     ) {
-        let slot = self.slot.get();
-        self.slot.set((slot + 1) % FRAME_SLOTS);
+        let slot = self.slot;
+        self.slot = (slot + 1) % FRAME_SLOTS;
 
+        let objects = &objects[..objects.len().min(MAX_SCENE_ENTITIES)];
+        let changed = self.assets.update(objects)
+            || self.shadows.casters.len() != objects.len()
+            || self.shadows.casters.iter().zip(objects).any(|(old, new)| {
+                old.model != new.model
+                    || old.shape != new.shape
+                    || old.mesh != new.mesh
+                    || (old.emissive > 0.) != (new.emissive > 0.)
+            });
+        if changed {
+            self.shadows.casters.clear();
+            self.shadows.casters.extend_from_slice(objects);
+        }
+        let matrices = shadows::matrices(env, lights, camera_pos);
+        for (origin, light) in self.point_origins.iter_mut().zip(lights) {
+            *origin = light.position.into();
+        }
         let mut gpu_lights = [GpuLight::zeroed(); MAX_SCENE_LIGHTS];
         let light_count = lights.len().min(MAX_SCENE_LIGHTS);
         for (dst, src) in gpu_lights.iter_mut().zip(lights.iter().take(light_count)) {
@@ -430,6 +501,7 @@ impl SceneRenderer {
             spot_outer_pad,
             light_count: [light_count as u32, 0, 0, 0],
             lights: gpu_lights,
+            shadows: matrices.map(|m| m.to_cols_array()),
         };
         queue.write_buffer(
             &self.frame_buffers[slot],
@@ -438,12 +510,12 @@ impl SceneRenderer {
         );
 
         let stride = self.stride as usize;
-        let obj_count = objects.len().min(MAX_SCENE_ENTITIES);
+        let obj_count = objects.len();
         let total_draws = obj_count + usize::from(env.show_grid);
         let obj_struct_size = std::mem::size_of::<ObjectUniforms>();
 
         if total_draws > 0 {
-            let mut staging = self.staging.borrow_mut();
+            let staging = &mut self.staging;
             staging.resize(total_draws * stride, 0);
             let mut draw_idx = 0usize;
             if env.show_grid {
@@ -458,7 +530,7 @@ impl SceneRenderer {
                 staging[off..off + obj_struct_size].copy_from_slice(bytemuck::bytes_of(&u));
                 draw_idx += 1;
             }
-            for obj in objects.iter().take(obj_count) {
+            for obj in objects {
                 let normal_mat = obj.model.inverse().transpose();
                 let u = ObjectUniforms {
                     model: obj.model.to_cols_array(),
@@ -477,6 +549,36 @@ impl SceneRenderer {
             );
         }
 
+        for (i, matrix) in matrices.iter().enumerate() {
+            if *matrix == Mat4::ZERO || (!changed && *matrix == self.shadows.previous[i]) {
+                continue;
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Scene shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadows.layers[i],
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.shadows.pipeline);
+            pass.set_bind_group(0, &self.frame_groups[slot], &[]);
+            self.draw(
+                &mut pass,
+                objects,
+                slot,
+                usize::from(env.show_grid),
+                Some(i),
+            );
+        }
+        self.shadows.previous = matrices;
         let clear = wgpu::Color {
             r: f64::from(env.fog_color[0]),
             g: f64::from(env.fog_color[1]),
@@ -509,6 +611,8 @@ impl SceneRenderer {
 
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.frame_groups[slot], &[]);
+        pass.set_bind_group(2, &self.assets.default, &[]);
+        pass.set_bind_group(3, &self.shadows.group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
 
@@ -523,7 +627,53 @@ impl SceneRenderer {
             );
             draw_idx += 1;
         }
-        for obj in objects.iter().take(obj_count) {
+        self.draw(&mut pass, objects, slot, draw_idx, None);
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        objects: &[SceneObject],
+        slot: usize,
+        start: usize,
+        shadow: Option<usize>,
+    ) {
+        let instance = shadow.unwrap_or(0) as u32;
+        let mut primitive = false;
+        for (idx, obj) in objects.iter().enumerate() {
+            // A light's own visible bulb must not block all six faces.
+            if shadow.is_some_and(|i| i >= 2)
+                && obj.emissive > 0.0
+                && obj.model.w_axis.truncate() == self.point_origins[(instance as usize - 2) / 6]
+            {
+                continue;
+            }
+            pass.set_bind_group(
+                1,
+                &self.object_groups[slot],
+                &[(start + idx) as u32 * self.stride],
+            );
+            if let Some(parts) = obj.mesh.as_ref().and_then(|key| self.assets.get(key)) {
+                primitive = false;
+                for part in parts {
+                    if shadow.is_none() {
+                        pass.set_bind_group(2, &part.material, &[]);
+                    }
+                    pass.set_vertex_buffer(0, part.vertices.slice(..));
+                    pass.set_index_buffer(part.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..part.count, 0, instance..instance + 1);
+                }
+                continue;
+            }
+            if !primitive {
+                if shadow.is_none() {
+                    pass.set_bind_group(2, &self.assets.default, &[]);
+                }
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                primitive = true;
+            }
             let mesh_idx = match obj.shape {
                 PrimitiveShape::Box => 0,
                 PrimitiveShape::Plane => 1,
@@ -531,15 +681,11 @@ impl SceneRenderer {
                 PrimitiveShape::Sphere => 3,
             };
             let range = self.meshes[mesh_idx];
-            #[allow(clippy::cast_possible_truncation)]
-            let dyn_offset = (draw_idx * stride) as u32;
-            pass.set_bind_group(1, &self.object_groups[slot], &[dyn_offset]);
             pass.draw_indexed(
                 range.index_start..range.index_start + range.index_count,
                 0,
-                0..1,
+                instance..instance + 1,
             );
-            draw_idx += 1;
         }
     }
 }
@@ -549,6 +695,7 @@ fn push_quad(verts: &mut Vec<Vertex>, indices: &mut Vec<u16>, p: [[f32; 3]; 4], 
     let base = verts.len() as u16;
     for pos in p {
         verts.push(Vertex {
+            uv: [0.; 2],
             position: pos,
             normal,
         });
@@ -631,10 +778,12 @@ fn build_primitives() -> (Vec<Vertex>, Vec<u16>, [MeshRange; 5]) {
         let angle = (i as f32 / segs as f32) * std::f32::consts::TAU;
         let (s, c) = angle.sin_cos();
         verts.push(Vertex {
+            uv: [0.; 2],
             position: [c * h, -h, s * h],
             normal: [c, 0.0, s],
         });
         verts.push(Vertex {
+            uv: [0.; 2],
             position: [c * h, h, s * h],
             normal: [c, 0.0, s],
         });
@@ -648,6 +797,7 @@ fn build_primitives() -> (Vec<Vertex>, Vec<u16>, [MeshRange; 5]) {
     }
     let top_center = verts.len() as u16;
     verts.push(Vertex {
+        uv: [0.; 2],
         position: [0.0, h, 0.0],
         normal: [0.0, 1.0, 0.0],
     });
@@ -655,6 +805,7 @@ fn build_primitives() -> (Vec<Vertex>, Vec<u16>, [MeshRange; 5]) {
         let angle = (i as f32 / segs as f32) * std::f32::consts::TAU;
         let (s, c) = angle.sin_cos();
         verts.push(Vertex {
+            uv: [0.; 2],
             position: [c * h, h, s * h],
             normal: [0.0, 1.0, 0.0],
         });
@@ -664,6 +815,7 @@ fn build_primitives() -> (Vec<Vertex>, Vec<u16>, [MeshRange; 5]) {
     }
     let bot_center = verts.len() as u16;
     verts.push(Vertex {
+        uv: [0.; 2],
         position: [0.0, -h, 0.0],
         normal: [0.0, -1.0, 0.0],
     });
@@ -671,6 +823,7 @@ fn build_primitives() -> (Vec<Vertex>, Vec<u16>, [MeshRange; 5]) {
         let angle = (i as f32 / segs as f32) * std::f32::consts::TAU;
         let (s, c) = angle.sin_cos();
         verts.push(Vertex {
+            uv: [0.; 2],
             position: [c * h, -h, s * h],
             normal: [0.0, -1.0, 0.0],
         });
@@ -700,6 +853,7 @@ fn build_primitives() -> (Vec<Vertex>, Vec<u16>, [MeshRange; 5]) {
             let ny = cp;
             let nz = sp * st;
             verts.push(Vertex {
+                uv: [0.; 2],
                 position: [nx * h, ny * h, nz * h],
                 normal: [nx, ny, nz],
             });
@@ -737,4 +891,53 @@ fn build_primitives() -> (Vec<Vertex>, Vec<u16>, [MeshRange; 5]) {
         indices,
         [box_range, plane_range, cyl_range, sph_range, grid_range],
     )
+}
+
+fn texture_binding(depth: bool) -> wgpu::BindingType {
+    wgpu::BindingType::Texture {
+        sample_type: if depth {
+            wgpu::TextureSampleType::Depth
+        } else {
+            wgpu::TextureSampleType::Float { filterable: true }
+        },
+        view_dimension: if depth {
+            wgpu::TextureViewDimension::D2Array
+        } else {
+            wgpu::TextureViewDimension::D2
+        },
+        multisampled: false,
+    }
+}
+fn layout(device: &Device, types: &[wgpu::BindingType]) -> wgpu::BindGroupLayout {
+    let entries: Vec<_> = (0..)
+        .zip(types)
+        .map(|(binding, &ty)| wgpu::BindGroupLayoutEntry {
+            binding,
+            ty,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            count: None,
+        })
+        .collect();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &entries,
+    })
+}
+fn group(
+    device: &Device,
+    layout: &wgpu::BindGroupLayout,
+    resources: &[wgpu::BindingResource<'_>],
+) -> wgpu::BindGroup {
+    let entries: Vec<_> = (0..)
+        .zip(resources)
+        .map(|(binding, r)| wgpu::BindGroupEntry {
+            binding,
+            resource: r.clone(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &entries,
+    })
 }

@@ -1,8 +1,8 @@
 //! `ferrix` CLI for project creation, discovery, engine version pinning, and sparse asset sync.
 use ferrix_hub::{
-    ProjectTemplate, create_project, detect_blender_addon, detect_gh_auth, discover_projects,
-    pin_engine_version, project::DEFAULT_ENGINE_VERSION, pull_project_scene, summarize_cache,
-    verify_project_assets,
+    ExportOptions, ExportTarget, ProjectTemplate, create_project, detect_blender_addon,
+    detect_gh_auth, discover_projects, export_project, pin_engine_version,
+    project::DEFAULT_ENGINE_VERSION, pull_project_scene, summarize_cache, verify_project_assets,
 };
 use ferrix_storage::AssetCache;
 use std::{env, path::PathBuf};
@@ -15,6 +15,7 @@ fn usage() -> &'static str {
      ferrix assets pull --project <dir> --scene <scene_id|*> [--cache <dir>]\n  \
      ferrix assets verify --project <dir> [--scene <scene_id>]\n  \
      ferrix cache status [--cache <dir>]\n  \
+     ferrix export --project <dir> [--target macos-app|linux-bundle|windows-bundle|ios-bundle|android-bundle] [--out <dir>] [--name <app>] [--bundle-id <id>] [--binary <path>]\n  \
      ferrix auth status\n  \
      ferrix blender status"
 }
@@ -75,6 +76,46 @@ fn cmd_assets(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let project_dir = PathBuf::from(flag(args, "--project").ok_or("missing --project")?);
+    let target = flag(args, "--target").map_or(Ok(ExportTarget::host_default()), |raw| {
+        ExportTarget::parse(&raw).ok_or_else(|| {
+            format!(
+                "unknown target {raw:?} (use macos-app|linux-bundle|windows-bundle|ios-bundle|android-bundle)"
+            )
+        })
+    })?;
+    let app_name = flag(args, "--name").unwrap_or_else(|| {
+        project_dir
+            .file_name()
+            .map_or_else(|| "FerrixGame".into(), |s| s.to_string_lossy().into_owned())
+    });
+    let output_dir = flag(args, "--out").map_or_else(|| project_dir.join("exports"), PathBuf::from);
+    let bundle_id = flag(args, "--bundle-id").unwrap_or_default();
+    let version = flag(args, "--version").unwrap_or_else(|| "0.1.0".into());
+    let runtime_binary = flag(args, "--binary").map(PathBuf::from);
+    let report = export_project(&ExportOptions {
+        project_dir,
+        output_dir,
+        target,
+        app_name,
+        bundle_id,
+        version,
+        runtime_binary,
+    })?;
+    println!(
+        "Exported {} bundle to {} ({} files, {} B, {} excluded, binary={}, sha256={})",
+        report.target.label(),
+        report.bundle_root.display(),
+        report.file_count,
+        report.total_bytes,
+        report.excluded_count,
+        report.included_binary,
+        &report.manifest_sha256[..12]
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -112,6 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Some("assets") => cmd_assets(&args),
+        Some("export") => cmd_export(&args),
         Some("cache") => {
             let cache =
                 flag(&args, "--cache").map_or_else(AssetCache::default_user_cache, AssetCache::new);

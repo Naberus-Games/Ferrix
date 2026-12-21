@@ -14,6 +14,7 @@ struct FrameUniforms {
     spot_outer_pad: vec4f,
     light_count: vec4u,
     lights: array<Light, 8>,
+    shadows: array<mat4x4f, 50>,
 }
 
 struct ObjectUniforms {
@@ -29,13 +30,49 @@ struct ObjectUniforms {
 struct VertexIn {
     @location(0) position: vec3f,
     @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
 }
 
 struct Varyings {
     @builtin(position) clip: vec4f,
     @location(0) world_pos: vec3f,
     @location(1) world_normal: vec3f,
-    @location(2) local_pos: vec3f,
+    @location(2) uv: vec2f,
+}
+
+struct Material {
+    base_enabled: vec4f,
+    factors: vec4f,
+}
+@group(2) @binding(0) var linear_sampler: sampler;
+@group(2) @binding(1) var base_map: texture_2d<f32>;
+@group(2) @binding(2) var normal_map: texture_2d<f32>;
+@group(2) @binding(3) var mr_map: texture_2d<f32>;
+@group(2) @binding(4) var ao_map: texture_2d<f32>;
+@group(2) @binding(5) var<uniform> material: Material;
+@group(3) @binding(0) var shadow_maps: texture_depth_2d_array;
+@group(3) @binding(1) var shadow_sampler: sampler_comparison;
+
+@vertex
+fn vs_shadow(v: VertexIn, @builtin(instance_index) layer: u32) -> @builtin(position) vec4f {
+    return frame.shadows[layer] * (obj.model * vec4f(v.position, 1.0));
+}
+
+fn visibility(layer: u32, world: vec3f) -> f32 {
+    let clip = frame.shadows[layer] * vec4f(world, 1.0);
+    if clip.w <= 0.0 { return 1.0; }
+    let p = clip.xyz / clip.w;
+    if any(abs(p.xy) > vec2f(1.0)) || p.z < 0.0 || p.z > 1.0 { return 1.0; }
+    let uv = p.xy * vec2f(0.5, -0.5) + 0.5;
+    return textureSampleCompareLevel(shadow_maps, shadow_sampler, uv, i32(layer), p.z - 0.00002);
+}
+
+// Match the +/- X, Y, Z projection order in shadows.rs.
+fn point_face(d: vec3f) -> u32 {
+    let a = abs(d);
+    if a.x >= max(a.y, a.z) { return select(0u, 1u, d.x < 0.0); }
+    if a.y >= a.z { return select(2u, 3u, d.y < 0.0); }
+    return select(4u, 5u, d.z < 0.0);
 }
 
 const PI: f32 = 3.14159265;
@@ -122,7 +159,7 @@ fn vs_main(v: VertexIn) -> Varyings {
         frame.view_projection * vec4f(world, 1.0),
         world,
         normal,
-        v.position,
+        v.uv,
     );
 }
 
@@ -151,7 +188,25 @@ fn fs_main(v: Varyings) -> @location(0) vec4f {
     // Procedural photorealistic concrete / wet-floor / wall seam micro-detail.
     let emissive = obj.emissive_flags.x;
     let sun_strength = frame.ambient_color.w;
-    if emissive < 0.1 {
+    var ao = 1.0;
+    if material.base_enabled.w > 0.5 {
+        albedo *= material.base_enabled.rgb * textureSample(base_map, linear_sampler, v.uv).rgb;
+        let mr = textureSample(mr_map, linear_sampler, v.uv).gb * material.factors.xy;
+        roughness = clamp(mr.x * obj.color_roughness.w, 0.045, 1.0);
+        metallic = mr.y;
+        ao = mix(1.0, textureSample(ao_map, linear_sampler, v.uv).r, material.factors.w);
+        let mapped_n = textureSample(normal_map, linear_sampler, v.uv).xyz * 2.0 - 1.0;
+        let dx = dpdx(v.world_pos);
+        let dy = dpdy(v.world_pos);
+        let du = dpdx(v.uv);
+        let dv = dpdy(v.uv);
+        let det = du.x * dv.y - du.y * dv.x;
+        if abs(det) > 1e-12 && material.factors.z != 0.0 {
+            let t = normalize((dx * dv.y - dy * du.y) * sign(det));
+            let b = normalize((dy * du.x - dx * dv.x) * sign(det));
+            n = normalize(base_n * mapped_n.z + (t * mapped_n.x + b * mapped_n.y) * material.factors.z);
+        }
+    } else if emissive < 0.1 {
         let fine = fbm3(v.world_pos * 3.8);
         let macro_n = fbm3(v.world_pos * 0.65 + vec3f(4.2, 1.7, 9.1));
 
@@ -190,10 +245,10 @@ fn fs_main(v: Varyings) -> @location(0) vec4f {
     // Ambient + optional studio key sun (0.0 in dark indoor horror scenes).
     let key_dir = normalize(vec3f(-0.4, 0.85, 0.55));
     let hemi = 0.5 + 0.5 * n.y;
-    var lit = albedo * frame.ambient_color.xyz * mix(0.45, 1.1, hemi);
+    var lit = ao * albedo * frame.ambient_color.xyz * mix(0.45, 1.1, hemi);
     if sun_strength > 0.001 {
         lit = lit + eval_ggx(n, view_dir, key_dir, albedo, roughness, metallic)
-            * vec3f(1.1, 1.15, 1.25) * sun_strength;
+            * vec3f(1.1, 1.15, 1.25) * sun_strength * visibility(0u, v.world_pos);
     }
 
     // Focused realistic flashlight spotlight (dual-ring lens + hotspot + inverse-square falloff).
@@ -219,7 +274,7 @@ fn fs_main(v: Varyings) -> @location(0) vec4f {
                 let brdf = eval_ggx(n, view_dir, ldir, albedo, roughness, metallic);
                 // Subtle warm-to-cool shift from beam core to edge.
                 let beam_tint = mix(vec3f(0.86, 0.90, 1.0), frame.spot_color_intensity.xyz, core);
-                lit = lit + brdf * beam_tint * beam;
+                lit = lit + brdf * beam_tint * beam * visibility(1u, v.world_pos);
             }
         }
     }
@@ -237,7 +292,8 @@ fn fs_main(v: Varyings) -> @location(0) vec4f {
             let smooth_falloff = clamp(1.0 - ratio * ratio, 0.0, 1.0);
             let atten = (smooth_falloff * smooth_falloff) / (0.5 + 0.42 * dist * dist);
             let radiance = light.color_intensity.xyz * light.color_intensity.w * atten;
-            lit = lit + eval_ggx(n, view_dir, ldir, albedo, roughness, metallic) * radiance;
+            lit = lit + eval_ggx(n, view_dir, ldir, albedo, roughness, metallic) * radiance
+                * visibility(2u + 6u * i + point_face(-to_light), v.world_pos);
         }
     }
 

@@ -131,6 +131,9 @@ fn meter(track_id: &str, fill_id: &str, percent: f32, color: [f32; 4]) -> UiNode
 
 /// Reusable post-upscale HUD compositor for `horror_kit`.
 pub struct HorrorHud {
+    state: ferrix_ui::UiState,
+    look: [f32; 2],
+    live_meters: bool,
     engine: LayoutEngine,
     renderer: UiRenderer,
     custom_path: Option<PathBuf>,
@@ -156,6 +159,9 @@ impl HorrorHud {
         custom_path: Option<PathBuf>,
     ) -> Self {
         let mut hud = Self {
+            state: ferrix_ui::UiState::default(),
+            look: [1.; 2],
+            live_meters: true,
             engine: LayoutEngine::new(),
             renderer: UiRenderer::new(device, format),
             custom_path,
@@ -167,6 +173,30 @@ impl HorrorHud {
         };
         hud.poll_custom_hud(true);
         hud
+    }
+
+    /// Route a physical pointer event to the live HUD before camera handling.
+    pub fn pointer(
+        &mut self,
+        event: ferrix_ui::Pointer,
+    ) -> (bool, Option<ferrix_ui::UiAction<'_>>) {
+        let result = self.state.pointer(&self.engine, event);
+        match result.1 {
+            Some(ferrix_ui::UiAction::Changed("sensitivity", value)) => {
+                self.look[0] = 0.25 + 1.5 * value;
+            }
+            Some(ferrix_ui::UiAction::Selected("vertical_look", index)) => {
+                self.look[1] = if index == 1 { -1. } else { 1. }
+            }
+            _ => {}
+        }
+        result
+    }
+
+    /// Current look multiplier and vertical direction.
+    #[must_use]
+    pub fn look(&self) -> [f32; 2] {
+        self.look
     }
 
     fn poll_custom_hud(&mut self, force: bool) {
@@ -182,11 +212,15 @@ impl HorrorHud {
             self.custom_mtime = mtime;
             if let Ok(src) = std::fs::read_to_string(path) {
                 if let Ok(tree) = UiTree::from_ron(&src) {
+                    self.live_meters = has_meter(&tree.root);
+                    self.look = [initial_sensitivity(&tree.root).unwrap_or(1.), 1.];
                     self.custom_tree = Some(tree);
                     self.custom_rev = self.custom_rev.wrapping_add(1);
                 }
             } else {
                 self.custom_tree = None;
+                self.live_meters = true;
+                self.look = [1.; 2];
                 self.custom_rev = self.custom_rev.wrapping_add(1);
             }
         }
@@ -206,7 +240,12 @@ impl HorrorHud {
         scale_factor: f64,
         snap: FrameSnapshot,
     ) {
+        let rev = self.custom_rev;
         self.poll_custom_hud(false);
+        if rev != self.custom_rev {
+            self.state = ferrix_ui::UiState::default();
+        }
+        let dirty = self.state.take_dirty();
         let [width, height] = size;
         let scale = scale_factor as f32;
         let bat_q = (snap.battery.clamp(0.0, 1.0) * 100.0).round() as u8;
@@ -215,27 +254,52 @@ impl HorrorHud {
             width,
             height,
             scale.to_bits(),
-            bat_q,
-            sta_q,
-            snap.can_interact,
+            if self.live_meters { bat_q } else { 0 },
+            if self.live_meters { sta_q } else { 0 },
+            self.custom_tree.is_none() && snap.can_interact,
             self.custom_rev,
         );
         if self.last_key != Some(key) {
-            let tree = if let Some(custom) = &self.custom_tree {
-                let mut live = custom.clone();
-                bind_live_vitals(&mut live.root, f32::from(bat_q), f32::from(sta_q));
-                live
+            let built_in;
+            let tree = if let Some(custom) = &mut self.custom_tree {
+                if self.live_meters {
+                    bind_live_vitals(&mut custom.root, f32::from(bat_q), f32::from(sta_q));
+                }
+                &*custom
             } else {
-                build_hud_tree(snap)
+                built_in = build_hud_tree(snap);
+                &built_in
             };
-            if self.engine.solve(&tree, width, height, scale).is_ok() {
+            if self
+                .engine
+                .solve_with_state(tree, width, height, scale, &self.state)
+                .is_ok()
+            {
                 self.renderer
                     .prepare(gpu.0, gpu.1, width, height, self.engine.instances());
             }
             self.last_key = Some(key);
+        } else if dirty {
+            self.engine.repaint(&self.state);
+            self.renderer
+                .prepare(gpu.0, gpu.1, width, height, self.engine.instances());
         }
         self.renderer.encode(encoder, target);
     }
+}
+
+fn initial_sensitivity(node: &UiNode) -> Option<f32> {
+    if let ("sensitivity", ferrix_ui::Widget::Slider(value)) = (node.id.as_str(), &node.widget) {
+        return Some(0.25 + value * 1.5);
+    }
+    node.children.iter().find_map(initial_sensitivity)
+}
+
+fn has_meter(node: &UiNode) -> bool {
+    matches!(
+        node.id.as_str(),
+        "health_fill" | "battery_fill" | "stamina_fill"
+    ) || node.children.iter().any(has_meter)
 }
 
 fn bind_live_vitals(node: &mut UiNode, battery_pct: f32, stamina_pct: f32) {

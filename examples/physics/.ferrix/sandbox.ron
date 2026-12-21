@@ -1,0 +1,55 @@
+(
+    version: 1,
+    kind: Scene,
+    entities: [
+        (
+            id: 1, name: Some("Landing pad"),
+            transform: Some((translation: (0.0, 0.05, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (7.0, 0.1, 6.0))),
+            components: [
+                (key: "ferrix.body", value: (motion: Fixed)),
+                (key: "ferrix.visual", value: (shape: Box, color: (0.32, 0.38, 0.42), roughness: 0.8, emissive: 0.0)),
+            ],
+        ),
+        (
+            id: 2, name: Some("Bouncing ball"),
+            transform: Some((translation: (0.0, 2.3, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.6, 0.6, 0.6))),
+            components: [
+                (key: "ferrix.body", value: (motion: Dynamic, shape: Sphere)),
+                (key: "ferrix.audio", value: (file: "assets/strike.wav", autoplay: false, volume_db: -8.0, range: 35.0)),
+                (key: "ferrix.visual", value: (shape: Sphere, color: (0.95, 0.28, 0.04), roughness: 0.35, emissive: 0.0)),
+                (key: "ferrix.script", value: (kind: Custom, speed: 0.0, amplitude: 0.0, file: "scripts/bounce.fx")),
+            ],
+        ),
+        (
+            id: 3, name: Some("Sensor plate"),
+            transform: Some((translation: (0.0, 0.18, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.3, 0.04, 1.3))),
+            components: [
+                (key: "ferrix.body", value: (sensor: true)),
+                (key: "ferrix.visual", value: (shape: Box, color: (0.04, 0.54, 0.8), roughness: 0.3, emissive: 0.0)),
+                (key: "ferrix.script", value: (kind: Custom, speed: 0.0, amplitude: 0.0, file: "scripts/plate.fx")),
+            ],
+        ),
+        (
+            id: 4, name: Some("Pivot"),
+            transform: Some((translation: (-1.8, 2.5, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.3, 0.3, 0.3))),
+            components: [
+                (key: "ferrix.body", value: (motion: Fixed)),
+                (key: "ferrix.visual", value: (shape: Box, color: (0.22, 0.62, 0.88), roughness: 0.42, emissive: 0.0)),
+                (key: "ferrix.audio", value: (file: "assets/hum.wav", looping: true, volume_db: -14.0, range: 26.0)),
+            ],
+        ),
+        (
+            id: 5, name: Some("Pendulum"),
+            transform: Some((translation: (-1.8, 1.65, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.24, 1.7, 0.24))),
+            components: [
+                (key: "ferrix.body", value: (motion: Dynamic, shape: Capsule, velocity: (3.0, 0.0, 0.0))),
+                (key: "ferrix.joint", value: (kind: Ball, target: 4, anchor: (0.0, 0.85, 0.0))),
+            ],
+        ),
+        (
+            id: 6, name: Some("Reverb area"),
+            transform: Some((translation: (0.0, 2.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (8.0, 5.0, 7.0))),
+            components: [(key: "ferrix.reverb", value: (mix: 0.42, fade: 0.75))],
+        ),
+    ],
+)

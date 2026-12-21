@@ -121,15 +121,11 @@ fn demo_tree() -> UiTree {
                                         ..PaintStyle::default()
                                     }),
                                 UiNode::new("status_bar")
+                                    .with_widget(ferrix_ui::Widget::Label("Online".into()))
                                     .with_layout(LayoutStyle {
                                         flex_grow: 1.0,
-                                        height: Dim::Px(6.0),
+                                        height: Dim::Px(22.0),
                                         ..LayoutStyle::default()
-                                    })
-                                    .with_style(PaintStyle {
-                                        fill: Some([0.82, 0.86, 0.92, 0.85]),
-                                        radius: 3.0,
-                                        ..PaintStyle::default()
                                     }),
                             ]),
                     ]),

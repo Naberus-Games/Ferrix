@@ -19,6 +19,11 @@ ron = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 toml = { version = "0.8", optional = true }
 ferrix_core.workspace = true
+ferrix_anim.workspace = true
+ferrix_audio.workspace = true
+ferrix_hub = { path = "../ferrix_hub" }
+ferrix_nav.workspace = true
+ferrix_physics.workspace = true
 ferrix_script.workspace = true
 ferrix_ui.workspace = true
 wgpu.workspace = true

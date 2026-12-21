@@ -13,6 +13,8 @@ pub const MAX_ID_BYTES: usize = 128;
 /// Validation or serialization error for a declarative UI tree.
 #[derive(Debug, Error)]
 pub enum UiError {
+    #[error("invalid widget on {0:?}")]
+    InvalidWidget(String),
     #[error("UI tree exceeds maximum node count of {MAX_NODES}")]
     TooManyNodes,
     #[error("UI tree exceeds maximum nesting depth of {MAX_DEPTH}")]
@@ -205,7 +207,16 @@ pub struct UiNode {
     pub id: String,
     pub layout: LayoutStyle,
     pub style: PaintStyle,
+    #[serde(skip_serializing_if = "crate::Widget::is_panel")]
+    pub widget: crate::Widget,
+    #[serde(skip_serializing_if = "default_size")]
+    pub font_size: f32,
     pub children: Vec<UiNode>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde predicate signature
+fn default_size(size: &f32) -> bool {
+    size.to_bits() == 16f32.to_bits()
 }
 
 impl Default for UiNode {
@@ -214,6 +225,8 @@ impl Default for UiNode {
             id: "node".into(),
             layout: LayoutStyle::default(),
             style: PaintStyle::default(),
+            widget: crate::Widget::Panel,
+            font_size: 16.,
             children: Vec::new(),
         }
     }
@@ -227,6 +240,12 @@ impl UiNode {
             id: id.into(),
             ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub fn with_widget(mut self, widget: crate::Widget) -> Self {
+        self.widget = widget;
+        self
     }
 
     /// Builder helper to set layout properties.
@@ -330,6 +349,9 @@ fn validate_node(
         id: node.id.clone(),
         field,
     };
+    if !node.widget.valid() || !(1.0..=512.0).contains(&node.font_size) {
+        return Err(UiError::InvalidWidget(node.id.clone()));
+    }
     let l = &node.layout;
     if !l.width.is_valid() {
         return Err(bad("width"));

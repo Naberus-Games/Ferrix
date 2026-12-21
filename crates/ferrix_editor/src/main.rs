@@ -4,6 +4,7 @@ mod canvas_ui;
 mod code_editor;
 mod editing;
 mod gizmo;
+mod physics;
 mod surface;
 mod transform;
 mod ui;
@@ -208,6 +209,7 @@ pub enum AssetKind {
     Scene,
     Script,
     Model,
+    Audio,
     Shader,
     Other,
 }
@@ -359,6 +361,11 @@ struct Editor {
     drag: Option<Point<Pixels>>,
     playing: Option<Instant>,
     angle: f32,
+    timeline_open: bool,
+    timeline_time: f32,
+    timeline_playing: bool,
+    timeline_last_tick: Option<Instant>,
+    export_target: ferrix_hub::ExportTarget,
     panels: bool,
     left: f32,
     right: f32,
@@ -548,7 +555,8 @@ impl Editor {
             let editor = cx.entity().downgrade();
             window.on_next_frame(move |window, cx| {
                 // Exercise UE5 W/E/R tool switching, modal cancel, direct gizmo edits, undo/redo.
-                for key in ["e", "r", "w", "g", "x", "1", "escape"] {
+                // Keep the transient move inside the center pixel probe until Escape.
+                for key in ["e", "r", "w", "g", "x", "0", ".", "1", "escape"] {
                     window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
                 }
                 let _ = editor.update(cx, |this, _| {
@@ -759,24 +767,56 @@ impl Editor {
                 (w, h)
             }
         };
-        let spin = self.rotation();
+        // Keep the smoke probe on the illuminated face regardless of pipeline startup time.
+        let spin = match &self.smoke {
+            Some(smoke) if self.playing.is_some() => {
+                f32::from(u16::try_from(smoke.frames).unwrap_or_default()) * 0.01
+            }
+            _ => self.rotation(),
+        };
         let active_entity = match self.selection {
             Some(Selection::Entity(id)) if self.scene.world.get::<Transform>(id).is_some() => {
                 Some(id)
             }
             _ => self.scene.first_entity(),
         };
+        if self.timeline_playing {
+            let now = Instant::now();
+            let dt = self
+                .timeline_last_tick
+                .map_or(0.0, |prev| {
+                    now.saturating_duration_since(prev).as_secs_f32()
+                })
+                .min(0.1);
+            self.timeline_last_tick = Some(now);
+            if let Some(host) = self.active_anim_entity()
+                && let Some(clip) = self
+                    .scene
+                    .world
+                    .get::<ferrix_anim::AnimationPlayer>(host)
+                    .map(|p| p.clip.clone())
+            {
+                let next = self.timeline_time + dt;
+                let dur = clip.duration.max(0.1);
+                if clip.looping {
+                    self.timeline_time = next.rem_euclid(dur);
+                } else if next >= dur {
+                    self.timeline_time = dur;
+                    self.timeline_playing = false;
+                } else {
+                    self.timeline_time = next;
+                }
+                ferrix_anim::apply_clip(&mut self.scene.world, &clip, self.timeline_time);
+            } else {
+                self.timeline_playing = false;
+            }
+        }
+        let world_tfs = ferrix_core::hierarchy::propagate_transforms(&self.scene.world);
         let mut ordered: Vec<_> = self
             .scene
             .world
             .query::<SceneId>()
-            .filter_map(|(id, sid)| {
-                self.scene
-                    .world
-                    .get::<Transform>(id)
-                    .copied()
-                    .map(|t| (id, sid.0, t))
-            })
+            .filter_map(|(id, sid)| world_tfs.get(&id).copied().map(|t| (id, sid.0, t)))
             .collect();
         ordered.sort_by_key(|(_, sid, _)| *sid);
         let mut model_tf = Transform::IDENTITY;
@@ -798,41 +838,51 @@ impl Editor {
                     intensity: l.intensity,
                 });
             }
+            let mesh = self
+                .scene
+                .world
+                .get::<ferrix_render::scene::MeshAsset>(id)
+                .map(|a| a.path.clone());
             let visual = self.scene.world.get::<Visual>(id).copied();
-            if let Some(vis) = visual {
-                objects.push(ferrix_render::scene::SceneObject {
-                    model: m.matrix(),
-                    color: vis.color,
-                    roughness: vis.roughness,
-                    emissive: vis.emissive,
-                    shape: vis.shape.to_primitive(),
-                    selected: Some(id) == active_entity && self.playing.is_none(),
-                });
-            } else if let Some(l) = light {
-                let bulb = Transform {
-                    translation: m.translation,
-                    rotation: Quat::IDENTITY,
-                    scale: Vec3::splat(0.28),
-                };
-                objects.push(ferrix_render::scene::SceneObject {
-                    model: bulb.matrix(),
+            let mut vis = visual.unwrap_or_default();
+            if visual.is_none()
+                && mesh.is_none()
+                && light.is_none()
+                && (self.scene.world.get::<ferrix_audio::Emitter>(id).is_some()
+                    || self
+                        .scene
+                        .world
+                        .get::<ferrix_audio::ReverbZone>(id)
+                        .is_some())
+            {
+                m.scale = Vec3::splat(0.24);
+                vis.shape = MeshShape::Sphere;
+                vis.color = [0.18, 0.88, 0.55];
+                vis.emissive = 0.65;
+            }
+            if visual.is_none() && mesh.is_some() {
+                vis.color = [1.; 3];
+                vis.roughness = 1.;
+            }
+            if let Some(l) = light.filter(|_| visual.is_none() && mesh.is_none()) {
+                m.scale = Vec3::splat(0.28);
+                m.rotation = Quat::IDENTITY;
+                vis = Visual {
+                    shape: MeshShape::Sphere,
                     color: l.color,
                     roughness: 0.2,
                     emissive: 2.2,
-                    shape: ferrix_render::scene::PrimitiveShape::Sphere,
-                    selected: Some(id) == active_entity && self.playing.is_none(),
-                });
-            } else {
-                let def = Visual::default();
-                objects.push(ferrix_render::scene::SceneObject {
-                    model: m.matrix(),
-                    color: def.color,
-                    roughness: def.roughness,
-                    emissive: def.emissive,
-                    shape: def.shape.to_primitive(),
-                    selected: Some(id) == active_entity && self.playing.is_none(),
-                });
+                };
             }
+            objects.push(ferrix_render::scene::SceneObject {
+                mesh,
+                model: m.matrix(),
+                color: vis.color,
+                roughness: vis.roughness,
+                emissive: vis.emissive,
+                shape: vis.shape.to_primitive(),
+                selected: Some(id) == active_entity && self.playing.is_none(),
+            });
         }
         let horror_mood = self.project_template == ProjectTemplateKind::HorrorSlice;
         let env = if horror_mood {
@@ -842,7 +892,11 @@ impl Editor {
                 ambient_color: [0.025, 0.030, 0.042],
                 sun_intensity: 0.0,
                 show_grid: false,
-                spotlight: None,
+                spotlight: Some(ferrix_render::scene::SceneSpotlight::flashlight(
+                    self.camera.eye(),
+                    (self.camera.center - self.camera.eye()).normalize_or_zero(),
+                    1.,
+                )),
             }
         } else {
             ferrix_render::scene::SceneEnvironment::default()
@@ -865,7 +919,7 @@ impl Editor {
                 if self.smoke_settle(&request, model_tf, window, cx) {
                     return;
                 }
-                if pending || flying || self.playing.is_some() {
+                if pending || flying || self.playing.is_some() || self.timeline_playing {
                     window.request_animation_frame();
                 }
             }
@@ -968,6 +1022,11 @@ fn scan_tree_rec(dir: &Path, expanded: &HashSet<PathBuf>, depth: usize, out: &mu
                     AssetKind::Scene
                 } else if ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf") {
                     AssetKind::Model
+                } else if ["wav", "ogg", "mp3", "flac"]
+                    .iter()
+                    .any(|e| ext.eq_ignore_ascii_case(e))
+                {
+                    AssetKind::Audio
                 } else if ext.eq_ignore_ascii_case("wgsl") {
                     AssetKind::Shader
                 } else {
@@ -1056,7 +1115,12 @@ impl Editor {
             .ok()
             .and_then(|m| m.modified().ok());
         let in_editor_play = init.start_play && init.project_template == ProjectTemplateKind::Empty;
-        let initial_camera = if init.project_template == ProjectTemplateKind::HorrorSlice {
+        let initial_camera = if init.smoke {
+            Camera {
+                yaw: -0.95,
+                ..Camera::default()
+            }
+        } else if init.project_template == ProjectTemplateKind::HorrorSlice {
             Camera {
                 yaw: 0.14,
                 center: Vec3::new(0.0, 1.4, -7.5),
@@ -1106,6 +1170,11 @@ impl Editor {
             drag: None,
             playing: (auto || in_editor_play).then(Instant::now),
             angle: 0.0,
+            timeline_open: false,
+            timeline_time: 0.0,
+            timeline_playing: false,
+            timeline_last_tick: None,
+            export_target: ferrix_hub::ExportTarget::host_default(),
             panels: true,
             left: 222.,
             right: 260.,

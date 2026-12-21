@@ -4,10 +4,15 @@
 
 pub mod auth;
 pub mod blender;
+pub mod export;
 pub mod project;
 
 pub use auth::{AuthStatus, detect_gh_auth};
 pub use blender::{BlenderAddonStatus, detect_blender_addon, install_blender_addon};
+pub use export::{
+    ExportError, ExportFileEntry, ExportManifest, ExportOptions, ExportReport, ExportTarget,
+    export_project, is_excluded_path,
+};
 pub use project::{
     CacheSummary, DiscoveredProject, HubError, ProjectManifest, ProjectTemplate, create_project,
     delete_project, discover_projects, pin_engine_version, pull_project_scene, rename_project,

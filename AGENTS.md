@@ -195,6 +195,46 @@ design targets. Report which devices and backends you actually tested.
   inline ghost autocomplete, per-tab undo/redo, revert, and find). Keep
   `ferrix_script` headless, Rust 1.87+ compatible, and `unsafe_code = "forbid"`.
 
+- M6.2 adds `ferrix.mesh` project-relative static GLB references, embedded
+  PBR maps and real-time shadows in the editor and Play Mode. Keep decoding
+  and uploads on the asset worker. Refresh idle viewports until loads settle.
+  Match WGSL shadow layers to the sun, flashlight and six faces per point light
+  in +X, -X, +Y, -Y, +Z, -Z order. Run the `scene_glb_and_shadow_receivers`
+  GPU test, editor smoke and a `horror_kit --scene` resize smoke with a GLB.
+
+- M6.3 adds headless `ferrix_physics`. Keep Rapier behind `simulation` and
+  register `ferrix.body` and `ferrix.joint` in both scene hosts. Resolve
+  joints by stable scene ID. Validate replacement solvers before swapping.
+  Keep capsule control, dynamics and script hooks on the 120 Hz clock.
+  Run `cargo test -p ferrix_physics --features simulation`, the scene play
+  tests, and the release resize smoke with
+  `--scene examples/physics/.ferrix/sandbox.ron --upscale --smoke-test`.
+
+- M6.4 adds `ferrix_audio` with `ferrix.audio` emitters and `ferrix.reverb`
+  zones. Keep Kira and CPAL behind the playback feature and device setup,
+  decoding and mixer commands off the simulation and render threads.
+  Preserve silent fallback, stable scene ID ordering and grounded footsteps.
+  Run `cargo test --locked -p ferrix_audio --features playback` and the
+  physics demo smoke check with audio and with `--mute`. Distinguish offline
+  sample tests from actual device playback.
+
+- M6.5 adds MSDF text and pointer widgets to `ferrix_ui`, Canvas and Play Mode.
+  Keep atlas generation offline, update metrics and texture together with
+  `tools/bake_ui_font.py`, and preserve the font license. Keep glyphs in the
+  native HUD pass. Repaint input changes without solving layout. Test clipped
+  hits, capture cancellation, menu ordering, RON/JSON round trips and the M4.3
+  GPU checks. Smoke-test the physics sample HUD and editor.
+
+- M6.6 adds parent-child scene hierarchy (`ferrix_core::hierarchy`, `"ferrix.parent"`),
+  keyframe animation timeline (`crates/ferrix_anim`, `"ferrix.anim"`), `gilrs`-backed
+  gamepad input mapping (`crates/ferrix_input` behind `gamepad`), headless NavMesh
+  baking/A* pathfinding/string-pulling (`crates/ferrix_nav`, `"ferrix.nav_agent"`),
+  and desktop/mobile export packaging (`ferrix_hub::export`, `ferrix export`, and
+  one-click editor Export). Keep `ferrix_anim`, `ferrix_input` (default), and
+  `ferrix_nav` headless, Rust 1.87+ compatible, `unsafe_code = "forbid"`, and
+  free of `gpui`, editor, hub, and MCP dependencies. Exclude raw `.blend` and
+  editor-only files from export bundles and verify deterministic SHA-256 manifests.
+
 Keep `ferrix_core` genre-independent and usable headlessly. Keep rendering,
 editor dependencies, platform UI and game logic outside the core. The PDFs in
 `docs/` describe the target architecture. Keep this guide and `README.md`

@@ -9,6 +9,12 @@ use rhai::{AST, CustomType, Engine, EvalAltResult, Scope, TypeBuilder};
 /// Live mutable node handle exposed to Godot-style `.fx` scripts as `node`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScriptNode {
+    pub scene_id: u64,
+    pub velocity: [f32; 3],
+    pub audio_request: Option<bool>,
+    pub anim_request: Option<bool>,
+    pub nav_target: Option<[f32; 3]>,
+    pub nav_stop: bool,
     pub pos_x: f32,
     pub pos_y: f32,
     pub pos_z: f32,
@@ -29,6 +35,12 @@ pub struct ScriptNode {
 impl Default for ScriptNode {
     fn default() -> Self {
         Self {
+            scene_id: 0,
+            velocity: [0.; 3],
+            audio_request: None,
+            anim_request: None,
+            nav_target: None,
+            nav_stop: false,
             pos_x: 0.0,
             pos_y: 0.0,
             pos_z: 0.0,
@@ -52,6 +64,34 @@ impl CustomType for ScriptNode {
     fn build(mut builder: TypeBuilder<Self>) {
         builder
             .with_name("Node")
+            .with_fn("play_audio", |n: &mut Self| n.audio_request = Some(true))
+            .with_fn("stop_audio", |n: &mut Self| n.audio_request = Some(false))
+            .with_fn("play_anim", |n: &mut Self| n.anim_request = Some(true))
+            .with_fn("stop_anim", |n: &mut Self| n.anim_request = Some(false))
+            .with_fn("nav_set_target", |n: &mut Self, x: f32, y: f32, z: f32| {
+                n.nav_target = Some([x, y, z]);
+                n.nav_stop = false;
+            })
+            .with_fn("nav_stop", |n: &mut Self| {
+                n.nav_stop = true;
+                n.nav_target = None;
+            })
+            .with_get("scene_id", |n: &mut Self| n.scene_id.to_string())
+            .with_get_set(
+                "vel_x",
+                |n: &mut Self| n.velocity[0],
+                |n: &mut Self, v: f32| n.velocity[0] = v,
+            )
+            .with_get_set(
+                "vel_y",
+                |n: &mut Self| n.velocity[1],
+                |n: &mut Self, v: f32| n.velocity[1] = v,
+            )
+            .with_get_set(
+                "vel_z",
+                |n: &mut Self| n.velocity[2],
+                |n: &mut Self, v: f32| n.velocity[2] = v,
+            )
             .with_get_set(
                 "pos_x",
                 |n: &mut Self| n.pos_x,
@@ -121,12 +161,35 @@ impl CustomType for ScriptNode {
     }
 }
 
+/// Physics hook names are resolved once per script compilation.
+#[derive(Clone, Copy, Debug)]
+pub enum Hook {
+    CollisionEnter,
+    CollisionExit,
+    TriggerEnter,
+    TriggerExit,
+}
+const HOOKS: [&str; 4] = [
+    "_on_collision_enter",
+    "_on_collision_exit",
+    "_on_trigger_enter",
+    "_on_trigger_exit",
+];
+
+pub struct RayHit {
+    pub id: String,
+    pub distance: f32,
+    pub normal: [f32; 3],
+}
+
 /// Pre-compiled `.fx` script AST ready for zero-parse 120 Hz execution.
 #[derive(Clone, Debug)]
 pub struct CompiledScript {
     ast: AST,
     has_ready: bool,
     has_process: bool,
+    physics: bool,
+    hooks: [bool; 4],
 }
 
 /// Shared Rhai scripting VM configured with Ferrix node types and math helpers.
@@ -156,6 +219,75 @@ impl ScriptVm {
         Self { engine }
     }
 
+    /// Bind the host query without introducing a dependency on a particular solver.
+    pub fn bind_raycast(
+        &mut self,
+        query: impl Fn(&ScriptNode, [f32; 3], f32) -> Option<RayHit> + 'static,
+    ) {
+        self.engine.register_fn(
+            "raycast",
+            move |node: &mut ScriptNode, x: f32, y: f32, z: f32, range: f32| {
+                let mut map = rhai::Map::new();
+                let hit = query(node, [x, y, z], range);
+                map.insert("hit".into(), hit.is_some().into());
+                if let Some(h) = hit {
+                    map.insert("id".into(), h.id.into());
+                    map.insert("distance".into(), h.distance.into());
+                    for (name, v) in ["nx", "ny", "nz"].into_iter().zip(h.normal) {
+                        map.insert(name.into(), v.into());
+                    }
+                }
+                map
+            },
+        );
+    }
+
+    /// Invoke the fixed-step physics hook before integration.
+    /// # Errors
+    /// Returns the Rhai runtime diagnostic on failure.
+    pub fn call_physics(
+        &self,
+        script: &CompiledScript,
+        node: &mut ScriptNode,
+        dt: f32,
+    ) -> Result<(), String> {
+        if script.physics {
+            *node = self
+                .engine
+                .call_fn(
+                    &mut Scope::new(),
+                    &script.ast,
+                    "_physics_process",
+                    (node.clone(), dt),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    /// Deliver one contact or trigger transition.
+    /// # Errors
+    /// Returns the Rhai runtime diagnostic on failure.
+    pub fn call_event(
+        &self,
+        script: &CompiledScript,
+        node: &mut ScriptNode,
+        hook: Hook,
+        other: impl FnOnce() -> String,
+    ) -> Result<(), String> {
+        if script.hooks[hook as usize] {
+            *node = self
+                .engine
+                .call_fn(
+                    &mut Scope::new(),
+                    &script.ast,
+                    HOOKS[hook as usize],
+                    (node.clone(), other()),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Compile a `.fx` script source string into an executable [`CompiledScript`].
     /// # Errors
     /// Returns the human-readable Rhai parse diagnostic on syntax errors.
@@ -163,10 +295,14 @@ impl ScriptVm {
         let ast = self.engine.compile(source).map_err(|e| e.to_string())?;
         let has_ready = ast.iter_functions().any(|f| f.name == "_ready");
         let has_process = ast.iter_functions().any(|f| f.name == "_process");
+        let physics = ast.iter_functions().any(|f| f.name == "_physics_process");
+        let hooks = HOOKS.map(|name| ast.iter_functions().any(|f| f.name == name));
         Ok(CompiledScript {
             ast,
             has_ready,
             has_process,
+            physics,
+            hooks,
         })
     }
 
@@ -247,6 +383,18 @@ pub fn default_script_template(entity_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_methods_work_from_contact_and_lifecycle_hooks() {
+        let vm = ScriptVm::new();
+        let script=vm.compile("fn _on_collision_enter(node, other) {node.play_audio();node} fn _process(node,dt){node.stop_audio();node}").unwrap();
+        let mut node = ScriptNode::default();
+        vm.call_event(&script, &mut node, Hook::CollisionEnter, || "1".into())
+            .unwrap();
+        assert_eq!(node.audio_request, Some(true));
+        vm.call_process(&script, &mut node, 0.01).unwrap();
+        assert_eq!(node.audio_request, Some(false));
+    }
 
     #[test]
     fn compiles_and_runs_ready_and_process() {

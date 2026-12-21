@@ -1,0 +1,17 @@
+[package]
+name = "ferrix_physics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+ferrix_core.workspace = true
+rapier3d = { version = "0.26.1", optional = true }
+
+[features]
+simulation = ["dep:rapier3d"]

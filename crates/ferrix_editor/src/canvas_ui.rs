@@ -1,9 +1,9 @@
 //! GPUI rendering and inspector controls for the Figma-style UI Canvas.
 use crate::{
     Editor,
-    canvas::{AnchorH, AnchorV, Handle, SizeAxis},
+    canvas::{AnchorH, AnchorV, Canvas, Field, Handle, SizeAxis},
 };
-use ferrix_ui::{Dim, UiNode};
+use ferrix_ui::{Dim, UiNode, Widget};
 use glam::Vec2;
 use gpui::{
     Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
@@ -149,6 +149,50 @@ impl Editor {
         artboard
     }
 
+    fn widget_preview(el: Div, node: &UiNode, width: f32, zoom: f32) -> Div {
+        let el = el
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_color(rgba(rgba_u32([1.; 4], node.style.opacity)))
+            .text_size(px(node.font_size * zoom));
+        match &node.widget {
+            Widget::Panel => el,
+            Widget::Button(s) | Widget::Label(s) => el.child(s.clone()),
+            Widget::Menu(items) => el.child(items[0].clone()),
+            Widget::Slider(v) => {
+                let h = node.font_size * zoom * 0.25;
+                let d = h * 3.;
+                el.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(h))
+                        .rounded(px(h))
+                        .bg(rgb(0x7c_89_95))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(width * zoom * v))
+                                .rounded(px(h))
+                                .bg(rgb(0x68_df_d3)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px((width * zoom - d) * v))
+                                .top(px(-h))
+                                .size(px(d))
+                                .rounded(px(d))
+                                .bg(rgb(0xff_ff_ff)),
+                        ),
+                )
+            }
+        }
+    }
+
     pub fn canvas_view(&self, cx: &mut Context<Self>) -> Div {
         let origin = self.canvas_origin();
         let zoom = self.canvas.zoom;
@@ -192,7 +236,7 @@ impl Editor {
                     .border(px((node.style.border_width * zoom).max(1.0)))
                     .border_color(rgba(rgba_u32(border, node.style.opacity)));
             }
-            artboard = artboard.child(el);
+            artboard = artboard.child(Self::widget_preview(el, node, b.width, zoom));
         }
 
         if let Some(sel_id) = self.canvas.selected.as_deref()
@@ -527,6 +571,76 @@ impl Editor {
             )
     }
 
+    fn widget_palette(&self, cx: &mut Context<Self>) -> Div {
+        let mut bar = div().flex().flex_wrap().gap(px(4.)).p(px(8.));
+        for (id, name, widget) in [
+            ("new-label", "+ Label", Widget::Label("Label".into())),
+            ("new-button", "+ Button", Widget::Button("Button".into())),
+            ("new-slider", "+ Slider", Widget::Slider(0.5)),
+            (
+                "new-menu",
+                "+ Menu",
+                Widget::Menu(vec!["First".into(), "Second".into()]),
+            ),
+        ] {
+            bar = bar.child(self.inspector_btn(id, name, false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.canvas.add_widget(widget.clone());
+                    this.auto_save_hud();
+                    cx.notify();
+                },
+            )));
+        }
+        bar
+    }
+
+    fn widget_fields(&self, node: &UiNode, cx: &mut Context<Self>) -> Div {
+        let label = match node.widget {
+            Widget::Panel => "",
+            Widget::Slider(_) => "Value 0–1",
+            Widget::Menu(_) => "Items (|)",
+            _ => "Text",
+        };
+        let mut fields = div().flex().flex_col().gap(px(4.));
+        for (id, caption, field) in [
+            ("widget-id", "ID", Field::Id),
+            ("widget-value", label, Field::Content),
+            ("widget-size", "Font px", Field::Size),
+        ] {
+            if caption.is_empty()
+                || (field == Field::Size
+                    && matches!(node.widget, Widget::Panel | Widget::Slider(_)))
+            {
+                continue;
+            }
+            let value = Canvas::field_text(node, field);
+            let active = self.canvas.draft.as_ref().filter(|(f, _)| *f == field);
+            let display = active.map_or_else(|| value.clone(), |(_, s)| format!("{s}▏"));
+            fields = fields.child(
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .p(px(5.))
+                    .text_size(px(12.))
+                    .bg(rgb(0x0b_0d_11))
+                    .text_color(rgb(if active.is_some() {
+                        self.workspace.palette.accent
+                    } else {
+                        0xe0_e6_f1
+                    }))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(format!("{caption}    {display}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.canvas.draft = Some((field, value.clone()));
+                        cx.notify();
+                    })),
+            );
+        }
+        fields
+    }
+
     pub fn canvas_inspector(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
         let panel = div()
@@ -551,7 +665,8 @@ impl Editor {
                     .border_color(rgb(theme.border))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("UI Canvas Inspector"),
-            );
+            )
+            .child(self.widget_palette(cx));
 
         let Some(node) = self.canvas.selected_node() else {
             return panel.child(
@@ -565,18 +680,16 @@ impl Editor {
             return panel;
         };
 
-        let id = node.id.clone();
         panel.child(
             div()
+                .id("widget-inspector")
+                .overflow_y_scroll()
+                .min_h_0()
                 .p(px(14.))
                 .flex()
                 .flex_col()
                 .gap(px(10.))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("Node: {id}")),
-                )
+                .child(self.widget_fields(node, cx))
                 .child(
                     div()
                         .text_size(px(12.))
@@ -586,7 +699,7 @@ impl Editor {
                             rect.x, rect.y, rect.width, rect.height
                         )),
                 )
-                .child(self.anchor_rows(&id, cx))
+                .child(self.anchor_rows(&node.id, cx))
                 .child(self.sizing_rows(node, cx)),
         )
     }

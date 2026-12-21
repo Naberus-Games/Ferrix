@@ -58,7 +58,84 @@ pub struct DocumentSymbol {
     pub line: usize,
 }
 
-const NODE_MEMBERS: [(&str, &str, CompletionKind, &str, &str); 18] = [
+const NODE_MEMBERS: [(&str, &str, CompletionKind, &str, &str); 29] = [
+    (
+        "play_audio",
+        "play_audio()",
+        CompletionKind::Method,
+        "fn()",
+        "Start or restart this entity's spatial audio clip.",
+    ),
+    (
+        "play_anim",
+        "play_anim()",
+        CompletionKind::Method,
+        "fn()",
+        "Start or resume this entity's AnimationPlayer clip.",
+    ),
+    (
+        "stop_anim",
+        "stop_anim()",
+        CompletionKind::Method,
+        "fn()",
+        "Pause this entity's AnimationPlayer clip.",
+    ),
+    (
+        "nav_set_target",
+        "nav_set_target(x, y, z)",
+        CompletionKind::Method,
+        "fn(f32, f32, f32)",
+        "Set a world-space NavMesh destination for this entity's NavAgent.",
+    ),
+    (
+        "nav_stop",
+        "nav_stop()",
+        CompletionKind::Method,
+        "fn()",
+        "Stop this entity's NavAgent navigation.",
+    ),
+    (
+        "stop_audio",
+        "stop_audio()",
+        CompletionKind::Method,
+        "fn()",
+        "Fade out this entity's spatial audio clip.",
+    ),
+    (
+        "scene_id",
+        "scene_id",
+        CompletionKind::Property,
+        "string (ro)",
+        "Stable decimal scene ID.",
+    ),
+    (
+        "raycast",
+        "raycast(",
+        CompletionKind::Method,
+        "fn(x, y, z, range) -> map",
+        "Cast from this node in world space. Check hit before reading id, distance or nx, ny, nz.",
+    ),
+    (
+        "vel_x",
+        "vel_x",
+        CompletionKind::Property,
+        "f32",
+        "Dynamic velocity on X in m/s.",
+    ),
+    (
+        "vel_y",
+        "vel_y",
+        CompletionKind::Property,
+        "f32",
+        "Dynamic velocity on Y in m/s.",
+    ),
+    (
+        "vel_z",
+        "vel_z",
+        CompletionKind::Property,
+        "f32",
+        "Dynamic velocity on Z in m/s.",
+    ),
     (
         "pos_x",
         "pos_x",
@@ -187,7 +264,42 @@ const NODE_MEMBERS: [(&str, &str, CompletionKind, &str, &str); 18] = [
     ),
 ];
 
-const GLOBAL_ITEMS: [(&str, &str, CompletionKind, &str, &str); 13] = [
+const GLOBAL_ITEMS: [(&str, &str, CompletionKind, &str, &str); 18] = [
+    (
+        "_physics_process",
+        "fn _physics_process(node, dt) {\n    node\n}",
+        CompletionKind::Hook,
+        "(node, dt) -> Node",
+        "Runs before each physics step.",
+    ),
+    (
+        "_on_collision_enter",
+        "fn _on_collision_enter(node, other) {\n    node\n}",
+        CompletionKind::Hook,
+        "(node, other: string) -> Node",
+        "Receives the other scene ID, player or ground.",
+    ),
+    (
+        "_on_collision_exit",
+        "fn _on_collision_exit(node, other) {\n    node\n}",
+        CompletionKind::Hook,
+        "(node, other: string) -> Node",
+        "Receives the other scene ID, player or ground.",
+    ),
+    (
+        "_on_trigger_enter",
+        "fn _on_trigger_enter(node, other) {\n    node\n}",
+        CompletionKind::Hook,
+        "(node, other: string) -> Node",
+        "Receives the other scene ID, player or ground.",
+    ),
+    (
+        "_on_trigger_exit",
+        "fn _on_trigger_exit(node, other) {\n    node\n}",
+        CompletionKind::Hook,
+        "(node, other: string) -> Node",
+        "Receives the other scene ID, player or ground.",
+    ),
     (
         "_ready",
         "fn _ready(node) {\n    node\n}",

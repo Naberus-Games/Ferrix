@@ -3,6 +3,7 @@ use ferrix_render::{
     scene::SceneRenderer,
     upscale::{self, UpscalerBackend, UpscalerConfig, UpscalerInputs},
 };
+use ferrix_ui::{Pointer, UiAction};
 use horror_kit::{
     corridor::CorridorRenderer,
     hud::HorrorHud,
@@ -41,9 +42,12 @@ struct SliceApp {
     corridor: CorridorRenderer,
     scene_renderer: Option<SceneRenderer>,
     live_scene: Option<LiveScene>,
+    corridor_audio: Option<ferrix_audio::SceneAudio>,
     scaler: Option<Box<dyn UpscalerBackend>>,
     hud: HorrorHud,
     sim: HorrorWorld,
+    gamepad: ferrix_input::GamepadHost,
+    gamepad_mapping: ferrix_input::GamepadMapping,
     keys: HashSet<KeyCode>,
     mouse: MouseMode,
     last_cursor: Option<(f64, f64)>,
@@ -126,7 +130,7 @@ impl SliceApp {
             .map(|d| d.join("hud.ron"));
         let (scene_renderer, live_scene) = if let Some(path) = scene_path {
             let live = LiveScene::load(&path, horror_mood)?;
-            let sr = SceneRenderer::new(&device, config.format, w, h);
+            let sr = SceneRenderer::new(&device, &queue, config.format, w, h);
             (Some(sr), Some(live))
         } else {
             (None, None)
@@ -145,6 +149,9 @@ impl SliceApp {
             scaler,
             hud,
             sim: HorrorWorld::new(),
+            gamepad: ferrix_input::GamepadHost::new(),
+            gamepad_mapping: ferrix_input::GamepadMapping::default(),
+            corridor_audio: None,
             keys: HashSet::new(),
             mouse: MouseMode::Free,
             last_cursor: None,
@@ -156,7 +163,36 @@ impl SliceApp {
         })
     }
 
+    fn left_button(&mut self, state: ElementState) {
+        if self.mouse == MouseMode::Free
+            && self.hud_input(if state == ElementState::Pressed {
+                Pointer::Down
+            } else {
+                Pointer::Up
+            })
+        {
+            return;
+        }
+        if state == ElementState::Pressed {
+            if self.mouse != MouseMode::Captured {
+                self.set_mouse_capture(true);
+            }
+        } else if self.mouse == MouseMode::Dragging {
+            self.mouse = MouseMode::Free;
+            self.last_cursor = None;
+        }
+    }
+
+    fn hud_input(&mut self, event: Pointer) -> bool {
+        let (consumed, action) = self.hud.pointer(event);
+        if let Some(UiAction::Click("flashlight")) = action {
+            self.pending_toggle_flash = true;
+        }
+        consumed
+    }
+
     fn set_mouse_capture(&mut self, captured: bool) {
+        self.hud_input(Pointer::Cancel);
         self.last_cursor = None;
         if captured {
             let grabbed = self.window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
@@ -184,7 +220,7 @@ impl SliceApp {
                     self.set_mouse_capture(false);
                     return false;
                 }
-                return true;
+                return !self.hud_input(Pointer::Cancel);
             }
             if !repeat {
                 match code {
@@ -203,8 +239,10 @@ impl SliceApp {
 
     fn apply_mouse_delta(&mut self, dx: f64, dy: f64) {
         const SENSITIVITY: f32 = 0.0028;
+        let [multiplier, vertical_sign] = self.hud.look();
+        let gain = SENSITIVITY * multiplier;
         #[allow(clippy::cast_possible_truncation)]
-        let (dyaw, dpitch) = (dx as f32 * SENSITIVITY, dy as f32 * SENSITIVITY);
+        let (dyaw, dpitch) = (dx as f32 * gain, dy as f32 * gain * vertical_sign);
         if let Some(live) = &mut self.live_scene {
             live.apply_look(dyaw, dpitch);
         } else {
@@ -237,39 +275,55 @@ impl SliceApp {
         Ok(())
     }
 
-    fn sample_input(&mut self, automated: bool) -> InputState {
+    fn sample_input(&mut self, automated: bool) -> (InputState, bool) {
         if automated {
-            return InputState {
-                forward: 0.4,
-                turn_x: 0.25,
-                ..InputState::default()
-            };
+            return (
+                InputState {
+                    forward: 0.4,
+                    turn_x: 0.25,
+                    ..InputState::default()
+                },
+                false,
+            );
         }
+        let [look_mult, vertical_sign] = self.hud.look();
+        self.gamepad_mapping.invert_y = vertical_sign < 0.0;
+        let pad = self.gamepad.poll(&self.gamepad_mapping);
+        if pad.was_just_pressed(ferrix_input::GamepadAction::Pause)
+            && self.mouse == MouseMode::Captured
+        {
+            self.set_mouse_capture(false);
+        }
+
         let axis = |pos: KeyCode, neg: KeyCode| {
             f32::from(u8::from(self.keys.contains(&pos)))
                 - f32::from(u8::from(self.keys.contains(&neg)))
         };
         let input = InputState {
-            forward: axis(KeyCode::KeyW, KeyCode::KeyS),
-            right: axis(KeyCode::KeyD, KeyCode::KeyA),
-            turn_x: axis(KeyCode::ArrowRight, KeyCode::ArrowLeft),
-            turn_y: axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
+            forward: (axis(KeyCode::KeyW, KeyCode::KeyS) + pad.move_vec[1]).clamp(-1.0, 1.0),
+            right: (axis(KeyCode::KeyD, KeyCode::KeyA) + pad.move_vec[0]).clamp(-1.0, 1.0),
+            turn_x: axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) + pad.look_vec[0] * look_mult,
+            turn_y: axis(KeyCode::ArrowUp, KeyCode::ArrowDown) + pad.look_vec[1] * look_mult,
             sprint: self.keys.contains(&KeyCode::ShiftLeft)
-                || self.keys.contains(&KeyCode::ShiftRight),
-            toggle_flashlight: self.pending_toggle_flash,
-            interact: self.pending_interact,
+                || self.keys.contains(&KeyCode::ShiftRight)
+                || pad.is_held(ferrix_input::GamepadAction::Sprint),
+            toggle_flashlight: self.pending_toggle_flash
+                || pad.was_just_pressed(ferrix_input::GamepadAction::Flashlight),
+            interact: self.pending_interact
+                || pad.was_just_pressed(ferrix_input::GamepadAction::Interact),
         };
+        let jump =
+            self.keys.contains(&KeyCode::Space) || pad.is_held(ferrix_input::GamepadAction::Jump);
         self.pending_toggle_flash = false;
         self.pending_interact = false;
-        input
+        (input, jump)
     }
 
     fn redraw(&mut self, automated: bool) -> Result<()> {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_frame);
         self.last_frame = now;
-        let input = self.sample_input(automated);
-        let jump = self.keys.contains(&KeyCode::Space);
+        let (input, jump) = self.sample_input(automated);
         let mut snap = if let Some(live) = &mut self.live_scene {
             live.advance(
                 dt,
@@ -288,7 +342,13 @@ impl SliceApp {
             s
         } else {
             self.sim.advance(dt, input);
-            self.sim.snapshot()
+            let snapshot = self.sim.snapshot();
+            if let Some(audio) = &mut self.corridor_audio {
+                audio.movement(snapshot.eye, true, input.sprint);
+                let rotation = glam::Quat::from_rotation_arc(glam::Vec3::NEG_Z, snapshot.forward);
+                audio.sync(&self.sim.world, snapshot.eye, rotation, |_| false);
+            }
+            snapshot
         };
         let _ = &mut snap;
 
@@ -317,7 +377,7 @@ impl SliceApp {
             .map_or([self.config.width, self.config.height], |s| {
                 s.config().input
             });
-        if let (Some(live), Some(sr)) = (&mut self.live_scene, &self.scene_renderer) {
+        if let (Some(live), Some(sr)) = (&mut self.live_scene, &mut self.scene_renderer) {
             live.encode(sr, &mut encoder, &self.queue, color, rw, rh);
         } else {
             self.corridor.encode(&mut encoder, &self.queue, color, snap);
@@ -358,6 +418,10 @@ enum RunMode {
     Bench,
 }
 
+enum AudioMode {
+    Device,
+    Muted,
+}
 struct Host {
     app: Option<SliceApp>,
     error: Option<Box<dyn Error>>,
@@ -366,6 +430,7 @@ struct Host {
     upscale: bool,
     scene_path: Option<PathBuf>,
     horror_mood: bool,
+    audio: AudioMode,
     bench_prev: Option<Instant>,
     bench_samples: Vec<f64>,
 }
@@ -382,7 +447,17 @@ impl ApplicationHandler for Host {
             self.scene_path.clone(),
             self.horror_mood,
         )) {
-            Ok(app) => {
+            Ok(mut app) => {
+                if matches!(self.audio, AudioMode::Device) {
+                    if let Some(live) = &mut app.live_scene {
+                        live.enable_audio();
+                    } else {
+                        app.corridor_audio = ferrix_audio::SceneAudio::new(
+                            &app.sim.world,
+                            std::path::Path::new("."),
+                        );
+                    }
+                }
                 app.window.request_redraw();
                 self.app = Some(app);
             }
@@ -415,16 +490,13 @@ impl ApplicationHandler for Host {
                 button: MouseButton::Left,
                 ..
             } if self.mode == RunMode::Interactive => {
-                if state == ElementState::Pressed {
-                    if app.mouse != MouseMode::Captured {
-                        app.set_mouse_capture(true);
-                    }
-                } else if app.mouse == MouseMode::Dragging {
-                    app.mouse = MouseMode::Free;
-                    app.last_cursor = None;
-                }
+                app.left_button(state);
             }
             WindowEvent::CursorMoved { position, .. } if self.mode == RunMode::Interactive => {
+                if app.mouse == MouseMode::Free {
+                    #[allow(clippy::cast_possible_truncation)]
+                    app.hud_input(Pointer::Move(position.x as f32, position.y as f32));
+                }
                 if app.mouse == MouseMode::Dragging {
                     if let Some((lx, ly)) = app.last_cursor {
                         app.apply_mouse_delta(position.x - lx, position.y - ly);
@@ -524,6 +596,11 @@ fn main() -> Result<()> {
         upscale: args.iter().any(|a| a == "--upscale"),
         scene_path,
         horror_mood,
+        audio: if args.iter().any(|a| a == "--mute") {
+            AudioMode::Muted
+        } else {
+            AudioMode::Device
+        },
         bench_prev: None,
         bench_samples: Vec::new(),
     };

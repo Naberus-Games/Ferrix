@@ -47,6 +47,52 @@ impl Transform {
         self.rotation * (self.scale * vector)
     }
 
+    /// Compose a parent transform with a local child transform (`parent * child`).
+    #[must_use]
+    pub fn mul_transform(self, child: Self) -> Self {
+        let translation = self.transform_point(child.translation);
+        let rotation = (self.rotation * child.rotation).normalize();
+        let scale = self.scale * child.scale;
+        Self {
+            translation,
+            rotation,
+            scale,
+        }
+    }
+
+    /// Convert a desired `world` transform into local space relative to `parent_world`.
+    /// Near-zero parent scale axes are clamped to avoid non-finite values.
+    #[must_use]
+    pub fn local_from_world(parent_world: Self, world: Self) -> Self {
+        let inv_rot = parent_world.rotation.conjugate();
+        let safe_inv_scale = Vec3::new(
+            if parent_world.scale.x.abs() > 1e-6 {
+                1.0 / parent_world.scale.x
+            } else {
+                0.0
+            },
+            if parent_world.scale.y.abs() > 1e-6 {
+                1.0 / parent_world.scale.y
+            } else {
+                0.0
+            },
+            if parent_world.scale.z.abs() > 1e-6 {
+                1.0 / parent_world.scale.z
+            } else {
+                0.0
+            },
+        );
+        let delta = world.translation - parent_world.translation;
+        let translation = (inv_rot * delta) * safe_inv_scale;
+        let rotation = (inv_rot * world.rotation).normalize();
+        let scale = world.scale * safe_inv_scale;
+        Self {
+            translation,
+            rotation,
+            scale,
+        }
+    }
+
     /// Transform four independent points in parallel, one per SIMD lane.
     #[must_use]
     pub fn transform_points4(self, points: [Vec3; 4]) -> [Vec3; 4] {

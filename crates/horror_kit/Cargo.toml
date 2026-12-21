@@ -8,6 +8,11 @@ publish.workspace = true
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"] }
 ferrix_core.workspace = true
+ferrix_anim.workspace = true
+ferrix_audio = { workspace = true, features = ["playback"] }
+ferrix_input = { workspace = true, features = ["gamepad"] }
+ferrix_nav.workspace = true
+ferrix_physics = { workspace = true, features = ["simulation"] }
 ferrix_render.workspace = true
 ferrix_script.workspace = true
 ferrix_ui.workspace = true

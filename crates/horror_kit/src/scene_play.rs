@@ -2,17 +2,23 @@
 //! runs 120 Hz fixed-timestep player movement & entity scripts, and renders with
 //! `ferrix_render::scene::SceneRenderer` so Play Mode matches the Editor 1:1.
 
+use ferrix_anim::{AnimationPlayer, TrackOverrides};
 use ferrix_core::prelude::{
     Entity, FixedClock, Name, Quat, SceneId, SceneRegistry, Transform, Vec3, World,
+    propagate_transforms,
 };
+use ferrix_nav::{NavAgent, NavAgentRuntime, NavMesh, NavMeshConfig, NavObstacle, NavSurface};
+use ferrix_physics::{Body, Motion, Shape, Simulation};
 use ferrix_render::scene::{
     PrimitiveShape, SceneEnvironment, SceneLight, SceneObject, SceneRenderer, SceneSpotlight,
 };
-use ferrix_script::{CompiledScript, ScriptNode, ScriptVm};
+use ferrix_script::{CompiledScript, Hook, RayHit, ScriptNode, ScriptVm};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    rc::Rc,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -89,40 +95,27 @@ pub struct Script {
     pub file: String,
 }
 
-const PLAYER_RADIUS: f32 = 0.34;
-const PLAYER_HEIGHT: f32 = 1.72;
 const EYE_HEIGHT: f32 = 1.56;
-const GRAVITY: f32 = 19.6;
-
-#[derive(Clone, Copy)]
-struct SolidBox {
-    min: Vec3,
-    max: Vec3,
+struct ScriptInstance {
+    entity: Entity,
+    id: u64,
+    script: Script,
+    path: PathBuf,
 }
-
-impl SolidBox {
-    fn from_transform(tf: Transform) -> Self {
-        let half = tf.scale.abs() * 0.5;
-        Self {
-            min: tf.translation - half,
-            max: tf.translation + half,
-        }
-    }
-
-    fn overlaps_player(self, feet: Vec3) -> bool {
-        let pmin = Vec3::new(feet.x - PLAYER_RADIUS, feet.y, feet.z - PLAYER_RADIUS);
-        let pmax = Vec3::new(
-            feet.x + PLAYER_RADIUS,
-            feet.y + PLAYER_HEIGHT,
-            feet.z + PLAYER_RADIUS,
-        );
-        pmin.x < self.max.x
-            && pmax.x > self.min.x
-            && pmin.y < self.max.y
-            && pmax.y > self.min.y
-            && pmin.z < self.max.z
-            && pmax.z > self.min.z
-    }
+fn scripts(world: &World, root: &Path) -> Vec<ScriptInstance> {
+    let mut list: Vec<_> = world
+        .query::<Script>()
+        .filter_map(|(entity, script)| {
+            Some(ScriptInstance {
+                entity,
+                id: world.get::<SceneId>(entity)?.0,
+                script: script.clone(),
+                path: root.join(&script.file),
+            })
+        })
+        .collect();
+    list.sort_unstable_by_key(|s| s.id);
+    list
 }
 
 /// Runtime player + live-reloaded ECS scene state.
@@ -134,7 +127,13 @@ pub struct LiveScene {
     last_poll: Instant,
     world: World,
     base_transforms: HashMap<u64, Transform>,
-    colliders: Vec<SolidBox>,
+    audio: Option<ferrix_audio::SceneAudio>,
+    physics: Rc<RefCell<Simulation>>,
+    navmesh: NavMesh,
+    nav_runtimes: HashMap<u64, NavAgentRuntime>,
+    anim_overrides: BTreeMap<SceneId, TrackOverrides>,
+    scripts: Vec<ScriptInstance>,
+    render_order: Vec<(Entity, u64)>,
     collected: HashSet<u64>,
     vm: ScriptVm,
     compiled_scripts: HashMap<PathBuf, (Option<SystemTime>, CompiledScript)>,
@@ -160,17 +159,35 @@ impl LiveScene {
     /// # Errors
     /// Returns a string if the scene file cannot be parsed.
     pub fn load(path: &Path, horror_mood: bool) -> Result<Self, String> {
-        let world = load_world(path)?;
+        let mut world = load_world(path)?;
+        start_autoplay_animations(&mut world);
         let last_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
         let (player_pos, yaw) = find_spawn(&world, horror_mood);
         let base_transforms = collect_base_transforms(&world);
-        let colliders = collect_colliders(&world);
+        let navmesh = bake_navmesh(&world);
+        let physics = Rc::new(RefCell::new(build_physics(&world, player_pos)?));
+        let mut vm = ScriptVm::new();
+        let query = physics.clone();
+        vm.bind_raycast(move |node, dir, range| {
+            let origin = Vec3::new(node.pos_x, node.pos_y, node.pos_z);
+            query
+                .borrow()
+                .raycast(origin, dir.into(), range, Some(node.scene_id))
+                .map(|hit| RayHit {
+                    id: hit.target.label(),
+                    distance: hit.distance,
+                    normal: hit.normal,
+                })
+        });
         let project_root = path
             .parent()
             .and_then(Path::parent)
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        Ok(Self {
+        let mut live = Self {
+            audio: None,
+            render_order: render_order(&world),
+            scripts: scripts(&world, &project_root),
             path: path.to_path_buf(),
             project_root,
             horror_mood,
@@ -178,9 +195,12 @@ impl LiveScene {
             last_poll: Instant::now(),
             world,
             base_transforms,
-            colliders,
+            physics,
+            navmesh,
+            nav_runtimes: HashMap::new(),
+            anim_overrides: BTreeMap::new(),
             collected: HashSet::new(),
-            vm: ScriptVm::new(),
+            vm,
             compiled_scripts: HashMap::new(),
             ready_ran: HashSet::new(),
             clock: FixedClock::new(120, 8),
@@ -197,7 +217,24 @@ impl LiveScene {
             collected_count: 0,
             objects_buf: Vec::with_capacity(64),
             lights_buf: Vec::with_capacity(8),
-        })
+        };
+        live.refresh_scripts();
+        Ok(live)
+    }
+
+    /// Called by the window host so headless scene tests never open an audio device.
+    pub fn enable_audio(&mut self) {
+        self.audio = ferrix_audio::SceneAudio::new(&self.world, &self.project_root);
+    }
+
+    fn eye(&self) -> Vec3 {
+        let speed = self.vel.x.hypot(self.vel.z);
+        let bob = if self.grounded {
+            self.bob_phase.sin() * 0.042 * (speed / 3.1).min(1.3)
+        } else {
+            0.
+        };
+        self.player_pos + Vec3::Y * (EYE_HEIGHT + bob)
     }
 
     /// Apply immediate mouse look deltas (radians).
@@ -227,9 +264,18 @@ impl LiveScene {
             self.flashlight_on = !self.flashlight_on;
         }
         let frame = self.clock.advance(dt);
-        let step = 1.0_f32 / 120.0;
+        let step = ferrix_physics::STEP;
         for _ in 0..frame.steps {
             self.step_fixed(step, forward, right, jump, turn_x, turn_y, sprint);
+        }
+        let eye = self.eye();
+        if let Some(audio) = &mut self.audio {
+            audio.sync(
+                &self.world,
+                eye,
+                Quat::from_rotation_y(-self.yaw) * Quat::from_rotation_x(self.pitch),
+                |id| self.collected.contains(&id),
+            );
         }
     }
 
@@ -239,28 +285,52 @@ impl LiveScene {
             .and_then(|m| m.modified().ok());
         if mtime.is_some() && mtime != self.last_mtime {
             self.last_mtime = mtime;
-            if let Ok(world) = load_world(&self.path) {
-                self.base_transforms = collect_base_transforms(&world);
-                self.colliders = collect_colliders(&world);
-                self.world = world;
-                self.ready_ran.clear();
+            match load_world(&self.path).and_then(|mut world| {
+                start_autoplay_animations(&mut world);
+                let physics = build_physics(&world, self.player_pos)?;
+                Ok((world, physics))
+            }) {
+                Ok((world, physics)) => {
+                    self.base_transforms = collect_base_transforms(&world);
+                    self.navmesh = bake_navmesh(&world);
+                    self.nav_runtimes.clear();
+                    self.anim_overrides.clear();
+                    self.render_order = render_order(&world);
+                    self.scripts = scripts(&world, &self.project_root);
+                    *self.physics.borrow_mut() = physics;
+                    self.world = world;
+                    if self.audio.is_some() {
+                        self.enable_audio();
+                    }
+                    self.ready_ran.clear();
+                }
+                Err(err) => eprintln!("Scene reload rejected: {err}"),
             }
         }
-        // Hot-reload any modified `.fx` scripts on disk.
-        let paths: Vec<PathBuf> = self.compiled_scripts.keys().cloned().collect();
-        for full in paths {
-            let cur_mtime = std::fs::metadata(&full)
-                .ok()
-                .and_then(|m| m.modified().ok());
-            let changed = self
+        self.refresh_scripts();
+    }
+
+    fn refresh_scripts(&mut self) {
+        for instance in &self.scripts {
+            if instance.script.file.is_empty() {
+                continue;
+            }
+            let path = &instance.path;
+            let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+            if self
                 .compiled_scripts
-                .get(&full)
-                .is_none_or(|(prev, _)| *prev != cur_mtime);
-            if changed {
-                if let Ok(src) = std::fs::read_to_string(&full) {
-                    if let Ok(ast) = self.vm.compile(&src) {
-                        self.compiled_scripts.insert(full, (cur_mtime, ast));
-                        self.ready_ran.clear();
+                .get(path)
+                .is_some_and(|(old, _)| *old == modified)
+            {
+                continue;
+            }
+            if let Ok(src) = std::fs::read_to_string(path) {
+                if let Ok(ast) = self.vm.compile(&src) {
+                    self.compiled_scripts.insert(path.clone(), (modified, ast));
+                    for item in &self.scripts {
+                        if item.path == *path {
+                            self.ready_ran.remove(&item.id);
+                        }
                     }
                 }
             }
@@ -305,11 +375,19 @@ impl LiveScene {
             self.vel.y = 6.0;
             self.grounded = false;
         }
-        self.vel.y = (self.vel.y - GRAVITY * dt).max(-22.0);
-
-        self.move_and_collide(dt);
+        self.vel.y = self.vel.y.max(-22.);
+        self.anim_overrides = ferrix_anim::step_world(&mut self.world, dt);
+        self.step_nav_agents(dt);
+        self.step_scripts(dt);
+        (self.player_pos, self.vel, self.grounded) =
+            self.physics
+                .borrow_mut()
+                .step(&mut self.world, &self.collected, self.vel);
 
         let horiz_speed = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
+        if let Some(audio) = &mut self.audio {
+            audio.movement(self.player_pos, self.grounded, sprinting);
+        }
         if self.grounded && horiz_speed > 0.25 {
             self.bob_phase += dt * (if sprinting { 11.5 } else { 7.8 });
         }
@@ -320,75 +398,39 @@ impl LiveScene {
                 self.flashlight_on = false;
             }
         }
-
-        self.step_scripts(dt);
     }
 
-    fn move_and_collide(&mut self, dt: f32) {
-        let dx = self.vel.x * dt;
-        if dx.abs() > 1e-6 {
-            self.player_pos.x += dx;
-            for c in &self.colliders {
-                if c.overlaps_player(self.player_pos) {
-                    if dx > 0.0 {
-                        self.player_pos.x = c.min.x - PLAYER_RADIUS - 0.0005;
-                    } else {
-                        self.player_pos.x = c.max.x + PLAYER_RADIUS + 0.0005;
-                    }
-                    self.vel.x = 0.0;
+    fn step_nav_agents(&mut self, dt: f32) {
+        let mut agents: Vec<(u64, Entity, NavAgent, Transform)> = self
+            .world
+            .query::<NavAgent>()
+            .filter_map(|(entity, &agent)| {
+                let sid = self.world.get::<SceneId>(entity)?.0;
+                if self.collected.contains(&sid) {
+                    return None;
                 }
+                let tf = *self.world.get::<Transform>(entity)?;
+                Some((sid, entity, agent, tf))
+            })
+            .collect();
+        agents.sort_unstable_by_key(|(sid, _, _, _)| *sid);
+        let player = self.player_pos.to_array();
+        for (sid, entity, agent, mut tf) in agents {
+            let runtime = self.nav_runtimes.entry(sid).or_default();
+            if let Some((next_pos, yaw)) =
+                runtime.step(tf.translation.to_array(), &agent, &self.navmesh, player, dt)
+            {
+                tf.translation = Vec3::from_array(next_pos);
+                tf.rotation = Quat::from_rotation_y(yaw);
+                self.world.insert(entity, tf);
             }
-        }
-
-        let dz = self.vel.z * dt;
-        if dz.abs() > 1e-6 {
-            self.player_pos.z += dz;
-            for c in &self.colliders {
-                if c.overlaps_player(self.player_pos) {
-                    if dz > 0.0 {
-                        self.player_pos.z = c.min.z - PLAYER_RADIUS - 0.0005;
-                    } else {
-                        self.player_pos.z = c.max.z + PLAYER_RADIUS + 0.0005;
-                    }
-                    self.vel.z = 0.0;
-                }
-            }
-        }
-
-        self.grounded = false;
-        let dy = self.vel.y * dt;
-        self.player_pos.y += dy;
-        for c in &self.colliders {
-            if c.overlaps_player(self.player_pos) {
-                if dy <= 0.0 {
-                    self.player_pos.y = c.max.y;
-                    self.vel.y = 0.0;
-                    self.grounded = true;
-                } else {
-                    self.player_pos.y = c.min.y - PLAYER_HEIGHT - 0.0005;
-                    self.vel.y = 0.0;
-                }
-            }
-        }
-        if self.player_pos.y <= 0.0 {
-            self.player_pos.y = 0.0;
-            self.vel.y = 0.0;
-            self.grounded = true;
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn step_scripts(&mut self, dt: f32) {
-        let scripted: Vec<(Entity, u64, Script)> = self
-            .world
-            .query::<Script>()
-            .filter_map(|(e, s)| {
-                let sid = self.world.get::<SceneId>(e)?.0;
-                Some((e, sid, s.clone()))
-            })
-            .collect();
-
-        for (entity, sid, script) in scripted {
+        for instance in &self.scripts {
+            let (entity, sid, script) = (instance.entity, instance.id, &instance.script);
             if self.collected.contains(&sid) {
                 continue;
             }
@@ -399,23 +441,19 @@ impl LiveScene {
                 continue;
             };
             if !script.file.is_empty() {
-                let full = self.project_root.join(&script.file);
-                if !self.compiled_scripts.contains_key(&full) {
-                    if let Ok(src) = std::fs::read_to_string(&full) {
-                        if let Ok(ast) = self.vm.compile(&src) {
-                            let mt = std::fs::metadata(&full)
-                                .ok()
-                                .and_then(|m| m.modified().ok());
-                            self.compiled_scripts.insert(full.clone(), (mt, ast));
-                        }
-                    }
-                }
-                if let Some((_, compiled)) = self.compiled_scripts.get(&full).cloned() {
-                    let (_, rot_y, _) = tf.rotation.to_euler(glam::EulerRot::YXZ);
+                if let Some((_, compiled)) = self.compiled_scripts.get(&instance.path) {
+                    let (rot_y, _, _) = tf.rotation.to_euler(glam::EulerRot::YXZ);
+                    let velocity = self.physics.borrow().velocity(sid);
                     let mut vis = self.world.get::<Visual>(entity).copied();
                     let mut light = self.world.get::<PointLight>(entity).copied();
                     let torso = self.player_pos + Vec3::new(0.0, 0.9, 0.0);
                     let mut node = ScriptNode {
+                        scene_id: sid,
+                        audio_request: None,
+                        anim_request: None,
+                        nav_target: None,
+                        nav_stop: false,
+                        velocity,
                         pos_x: tf.translation.x,
                         pos_y: tf.translation.y,
                         pos_z: tf.translation.z,
@@ -432,12 +470,51 @@ impl LiveScene {
                         player_dist: (tf.translation - torso).length(),
                         collected: false,
                     };
-                    if self.ready_ran.insert(sid) {
-                        let _ = self.vm.call_ready(&compiled, &mut node);
-                    }
-                    if self.vm.call_process(&compiled, &mut node, dt).is_ok() {
+                    let result = (|| {
+                        if self.ready_ran.insert(sid) {
+                            self.vm.call_ready(compiled, &mut node)?;
+                        }
+                        let simulation = self.physics.borrow();
+                        let events = &simulation.events;
+                        let first = events.partition_point(|event| event.receiver < sid);
+                        for event in events[first..].iter().take_while(|e| e.receiver == sid) {
+                            let hook = match (event.sensor, event.entered) {
+                                (true, true) => Hook::TriggerEnter,
+                                (true, false) => Hook::TriggerExit,
+                                (false, true) => Hook::CollisionEnter,
+                                (false, false) => Hook::CollisionExit,
+                            };
+                            self.vm
+                                .call_event(compiled, &mut node, hook, || event.other.label())?;
+                        }
+                        self.vm.call_process(compiled, &mut node, dt)?;
+                        self.vm.call_physics(compiled, &mut node, dt)
+                    })();
+                    if result.is_ok() {
+                        if let (Some(audio), Some(play)) = (&mut self.audio, node.audio_request) {
+                            audio.command(sid, play);
+                        }
+                        if let Some(play) = node.anim_request {
+                            if let Some(player) = self.world.get_mut::<AnimationPlayer>(entity) {
+                                player.playing = play;
+                            }
+                        }
+                        if node.nav_stop {
+                            if let Some(agent) = self.world.get_mut::<NavAgent>(entity) {
+                                agent.active = false;
+                            }
+                        } else if let Some(target) = node.nav_target {
+                            if let Some(agent) = self.world.get_mut::<NavAgent>(entity) {
+                                agent.target = Some(target);
+                                agent.chase_player = false;
+                                agent.active = true;
+                            }
+                        }
+                        if node.velocity.map(f32::to_bits) != velocity.map(f32::to_bits) {
+                            self.physics.borrow_mut().set_velocity(sid, node.velocity);
+                        }
                         tf.translation = Vec3::new(node.pos_x, node.pos_y, node.pos_z);
-                        tf.rotation = Quat::from_rotation_y(node.rot_y);
+                        tf.rotation = Quat::from_rotation_y(node.rot_y - rot_y) * tf.rotation;
                         tf.scale = Vec3::new(node.scale_x, node.scale_y, node.scale_z);
                         self.world.insert(entity, tf);
                         if let Some(ref mut v) = vis {
@@ -496,7 +573,7 @@ impl LiveScene {
     #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     pub fn encode(
         &mut self,
-        renderer: &SceneRenderer,
+        renderer: &mut SceneRenderer,
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         target: &wgpu::TextureView,
@@ -509,14 +586,7 @@ impl LiveScene {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         let look_dir = Vec3::new(sy * cp, sp, -cy * cp).normalize_or_zero();
-        let right_vec = Vec3::new(cy, 0.0, sy);
-        let horiz_speed = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
-        let bob = if self.grounded {
-            self.bob_phase.sin() * 0.042 * (horiz_speed / 3.1).min(1.3)
-        } else {
-            0.0
-        };
-        let eye = self.player_pos + Vec3::new(0.0, EYE_HEIGHT + bob, 0.0);
+        let eye = self.eye();
         let view = glam::camera::rh::view::look_at_mat4(eye, eye + look_dir, Vec3::Y);
         let aspect = (width as f32 / height.max(1) as f32).max(0.1);
         let vp =
@@ -524,40 +594,21 @@ impl LiveScene {
                 * view;
 
         let spotlight = if self.flashlight_on && self.battery > 0.01 {
-            let hand_pos = eye + right_vec * 0.14 - Vec3::Y * 0.12 + look_dir * 0.08;
-            Some(SceneSpotlight {
-                position: hand_pos.to_array(),
-                direction: look_dir.to_array(),
-                color: [1.0, 0.95, 0.86],
-                intensity: 10.5 * (0.35 + 0.65 * self.battery),
-                range: 24.0,
-                inner_cos: 11.5_f32.to_radians().cos(),
-                outer_cos: 23.0_f32.to_radians().cos(),
-            })
+            Some(SceneSpotlight::flashlight(eye, look_dir, self.battery))
         } else {
             None
         };
 
-        let mut ordered: Vec<(Entity, u64, Transform)> = self
-            .world
-            .query::<SceneId>()
-            .filter_map(|(id, sid)| {
-                if self.collected.contains(&sid.0) {
-                    return None;
-                }
-                // Hide the Player Spawn helper cylinder during Play Mode.
-                if let Some(name) = self.world.get::<Name>(id) {
-                    if name.0.eq_ignore_ascii_case("Player Spawn") {
-                        return None;
-                    }
-                }
-                let tf = self.world.get::<Transform>(id).copied()?;
-                Some((id, sid.0, tf))
-            })
-            .collect();
-        ordered.sort_by_key(|(_, sid, _)| *sid);
+        let world_tfs = propagate_transforms(&self.world);
 
-        for (id, _, tf) in ordered {
+        for &(id, sid) in &self.render_order {
+            if self.collected.contains(&sid) {
+                continue;
+            }
+            let Some(&tf) = world_tfs.get(&id) else {
+                continue;
+            };
+            let anim_ov = self.anim_overrides.get(&SceneId(sid)).copied();
             let flicker = self.world.get::<Script>(id).and_then(|s| {
                 if s.kind == ScriptKind::Flicker {
                     let wave = (self.elapsed * s.speed * 7.0).sin()
@@ -571,30 +622,37 @@ impl LiveScene {
             let mult = flicker.unwrap_or(1.0);
 
             if let Some(light) = self.world.get::<PointLight>(id).copied() {
+                let intensity = anim_ov
+                    .and_then(|ov| ov.light_intensity)
+                    .unwrap_or(light.intensity);
                 self.lights_buf.push(SceneLight {
                     position: tf.translation.to_array(),
                     range: light.range,
                     color: light.color,
-                    intensity: light.intensity * mult,
+                    intensity: intensity * mult,
                 });
             }
-            if let Some(vis) = self.world.get::<Visual>(id).copied() {
+            let mesh = self
+                .world
+                .get::<ferrix_render::scene::MeshAsset>(id)
+                .map(|a| a.path.clone());
+            let visual = self.world.get::<Visual>(id).copied();
+            let mut vis = visual.unwrap_or_default();
+            if visual.is_none() && mesh.is_some() {
+                vis.color = [1.; 3];
+                vis.roughness = 1.;
+            }
+            if let Some(em) = anim_ov.and_then(|ov| ov.emissive) {
+                vis.emissive = em;
+            }
+            if visual.is_some() || mesh.is_some() || self.world.get::<PointLight>(id).is_none() {
                 self.objects_buf.push(SceneObject {
+                    mesh,
                     model: tf.matrix(),
                     color: vis.color,
                     roughness: vis.roughness,
                     emissive: vis.emissive * mult,
                     shape: vis.shape.to_primitive(),
-                    selected: false,
-                });
-            } else if self.world.get::<PointLight>(id).is_none() {
-                let def = Visual::default();
-                self.objects_buf.push(SceneObject {
-                    model: tf.matrix(),
-                    color: def.color,
-                    roughness: def.roughness,
-                    emissive: def.emissive,
-                    shape: def.shape.to_primitive(),
                     selected: false,
                 });
             }
@@ -629,10 +687,89 @@ impl LiveScene {
     }
 }
 
+fn start_autoplay_animations(world: &mut World) {
+    let ids: Vec<Entity> = world
+        .query::<AnimationPlayer>()
+        .filter_map(|(e, p)| p.autoplay.then_some(e))
+        .collect();
+    for entity in ids {
+        if let Some(player) = world.get_mut::<AnimationPlayer>(entity) {
+            player.playing = true;
+        }
+    }
+}
+
+fn bake_navmesh(world: &World) -> NavMesh {
+    let world_tfs = propagate_transforms(world);
+    let mut surfaces = Vec::new();
+    let mut obstacles = Vec::new();
+    let mut min_x = -12.0_f32;
+    let mut max_x = 12.0_f32;
+    let mut min_z = -12.0_f32;
+    let mut max_z = 12.0_f32;
+
+    for (entity, &tf) in &world_tfs {
+        if world.get::<NavAgent>(*entity).is_some()
+            || world.get::<PointLight>(*entity).is_some()
+            || world
+                .get::<Name>(*entity)
+                .is_some_and(|n| n.0.eq_ignore_ascii_case("Player Spawn"))
+        {
+            continue;
+        }
+        let shape = world
+            .get::<Visual>(*entity)
+            .map(|v| v.shape)
+            .unwrap_or_default();
+        let hx = (tf.scale.x.abs() * 0.5).max(0.25);
+        let hy = (tf.scale.y.abs() * 0.5).max(0.05);
+        let hz = (tf.scale.z.abs() * 0.5).max(0.25);
+        if shape == MeshShape::Plane || (tf.translation.y <= 0.1 && hy <= 0.25 && hx >= 2.0) {
+            let top_y = tf.translation.y + if shape == MeshShape::Plane { 0.0 } else { hy };
+            min_x = min_x.min(tf.translation.x - hx);
+            max_x = max_x.max(tf.translation.x + hx);
+            min_z = min_z.min(tf.translation.z - hz);
+            max_z = max_z.max(tf.translation.z + hz);
+            surfaces.push(NavSurface {
+                center: [tf.translation.x, top_y, tf.translation.z],
+                half_extents: [hx, hz],
+            });
+        } else if world.get::<Script>(*entity).is_none() {
+            obstacles.push(NavObstacle {
+                center: tf.translation.to_array(),
+                half_extents: [hx, hy, hz],
+            });
+        }
+    }
+    if surfaces.is_empty() {
+        surfaces.push(NavSurface {
+            center: [0.0, 0.0, 0.0],
+            half_extents: [16.0, 16.0],
+        });
+    }
+    NavMesh::bake(
+        &surfaces,
+        &obstacles,
+        NavMeshConfig {
+            bounds_min: [min_x - 1.0, -2.0, min_z - 1.0],
+            bounds_max: [max_x + 1.0, 8.0, max_z + 1.0],
+            ..NavMeshConfig::default()
+        },
+    )
+}
+
 fn load_world(path: &Path) -> Result<World, String> {
     let mut registry = SceneRegistry::default();
+    ferrix_core::hierarchy::register(&mut registry).map_err(|e| e.to_string())?;
+    ferrix_anim::register(&mut registry)?;
+    ferrix_nav::register(&mut registry)?;
+    ferrix_physics::register(&mut registry)?;
+    ferrix_audio::register(&mut registry)?;
     registry
         .register::<Velocity>("sandbox.velocity")
+        .map_err(|e| e.to_string())?;
+    registry
+        .register::<ferrix_render::scene::MeshAsset>("ferrix.mesh")
         .map_err(|e| e.to_string())?;
     registry
         .register::<Visual>("ferrix.visual")
@@ -643,7 +780,38 @@ fn load_world(path: &Path) -> Result<World, String> {
     registry
         .register::<Script>("ferrix.script")
         .map_err(|e| e.to_string())?;
-    registry.load(path).map_err(|e| e.to_string())
+    let mut world = registry.load(path).map_err(|e| e.to_string())?;
+    ferrix_render::scene::MeshAsset::resolve_world(&mut world, path);
+    Ok(world)
+}
+
+fn audio_only(world: &World, id: Entity) -> bool {
+    (world.get::<ferrix_audio::Emitter>(id).is_some()
+        || world.get::<ferrix_audio::ReverbZone>(id).is_some())
+        && world.get::<Visual>(id).is_none()
+        && world.get::<ferrix_render::scene::MeshAsset>(id).is_none()
+        && world.get::<PointLight>(id).is_none()
+}
+
+// Membership changes only when the scene is replaced. Poses change every tick.
+fn render_order(world: &World) -> Vec<(Entity, u64)> {
+    let mut items: Vec<_> = world
+        .query::<SceneId>()
+        .filter_map(|(id, sid)| {
+            if world
+                .get::<Name>(id)
+                .is_some_and(|n| n.0.eq_ignore_ascii_case("Player Spawn"))
+            {
+                return None;
+            }
+            if audio_only(world, id) {
+                return None;
+            }
+            Some((id, sid.0))
+        })
+        .collect();
+    items.sort_unstable_by_key(|&(_, sid)| sid);
+    items
 }
 
 fn collect_base_transforms(world: &World) -> HashMap<u64, Transform> {
@@ -653,26 +821,38 @@ fn collect_base_transforms(world: &World) -> HashMap<u64, Transform> {
         .collect()
 }
 
-fn collect_colliders(world: &World) -> Vec<SolidBox> {
-    world
-        .query::<Transform>()
-        .filter_map(|(id, tf)| {
-            if let Some(name) = world.get::<Name>(id) {
-                if name.0.eq_ignore_ascii_case("Player Spawn") {
-                    return None;
-                }
-            }
-            if let Some(script) = world.get::<Script>(id) {
-                if script.kind == ScriptKind::Pickup {
-                    return None;
-                }
-            }
-            if world.get::<PointLight>(id).is_some() {
-                return None;
-            }
-            Some(SolidBox::from_transform(*tf))
+fn build_physics(world: &World, feet: Vec3) -> Result<Simulation, String> {
+    Simulation::build(world, feet, |id| {
+        world.get::<Transform>(id)?;
+        if audio_only(world, id) {
+            return None;
+        }
+        let script = world.get::<Script>(id);
+        if world
+            .get::<Name>(id)
+            .is_some_and(|n| n.0.eq_ignore_ascii_case("Player Spawn"))
+            || script.is_some_and(|s| s.kind == ScriptKind::Pickup)
+            || world.get::<PointLight>(id).is_some()
+            || world.get::<NavAgent>(id).is_some()
+        {
+            return None;
+        }
+        let shape = match world.get::<Visual>(id).map(|v| v.shape).unwrap_or_default() {
+            MeshShape::Box => Shape::Box,
+            MeshShape::Sphere => Shape::Sphere,
+            MeshShape::Cylinder => Shape::Cylinder,
+            MeshShape::Plane => Shape::Plane,
+        };
+        Some(Body {
+            shape,
+            motion: if script.is_some() {
+                Motion::Kinematic
+            } else {
+                Motion::Fixed
+            },
+            ..Body::default()
         })
-        .collect()
+    })
 }
 
 fn find_spawn(world: &World, horror_mood: bool) -> (Vec3, f32) {
@@ -687,5 +867,186 @@ fn find_spawn(world: &World, horror_mood: bool) -> (Vec3, f32) {
         (Vec3::new(0.0, 0.02, 1.2), 0.0)
     } else {
         (Vec3::new(0.0, 0.02, 4.5), 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejected_reload_preserves_world_and_solver() {
+        let root = std::env::temp_dir().join(format!("ferrix-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sandbox.ron");
+        let src = include_str!("../../../examples/physics/.ferrix/sandbox.ron");
+        std::fs::write(&path, src).unwrap();
+        let mut live = LiveScene::load(&path, false).unwrap();
+        let old = live.physics.borrow().velocity(5);
+        std::fs::write(&path, src.replace("target: 4", "target: 999")).unwrap();
+        live.last_mtime = None;
+        live.poll_reload();
+        assert_eq!(
+            live.world
+                .query::<ferrix_physics::Joint>()
+                .next()
+                .unwrap()
+                .1
+                .target,
+            4
+        );
+        assert_eq!(
+            live.physics.borrow().velocity(5).map(f32::to_bits),
+            old.map(f32::to_bits)
+        );
+        std::fs::write(&path, src.replace("velocity: (3.0", "velocity: (1.0")).unwrap();
+        live.last_mtime = None;
+        live.poll_reload();
+        assert!((live.physics.borrow().velocity(5)[0] - 1.).abs() < 0.001);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir(root);
+    }
+
+    #[test]
+    fn physics_demo_delivers_script_events_and_raycast() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/physics/.ferrix/sandbox.ron");
+        let mut live = LiveScene::load(&path, false).unwrap();
+        let find = |id| {
+            live.world
+                .query::<SceneId>()
+                .find(|(_, s)| s.0 == id)
+                .unwrap()
+                .0
+        };
+        let ball = find(2);
+        let plate = find(3);
+        let mut hit = false;
+        let mut entered = false;
+        let mut exited = false;
+        let mut bounced = false;
+        for _ in 0..150 {
+            live.step_fixed(ferrix_physics::STEP, 0., 0., false, 0., 0., false);
+            hit |= live.world.get::<Visual>(ball).unwrap().emissive > 0.2;
+            let glowing = live.world.get::<Visual>(plate).unwrap().emissive > 2.;
+            entered |= glowing;
+            exited |= entered && !glowing;
+            bounced |= live.physics.borrow().velocity(2)[1] > 7.;
+        }
+        assert!(
+            hit && entered && exited && bounced,
+            "ray {hit}, enter {entered}, exit {exited}, bounce {bounced}"
+        );
+        assert!(live.grounded);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn m66_hierarchy_animation_and_nav_agent_live_scene() {
+        use ferrix_anim::{AnimationClip, Easing, Keyframe, TrackProperty};
+        use ferrix_core::prelude::{DocumentKind, Parent};
+
+        let mut reg = SceneRegistry::default();
+        ferrix_core::hierarchy::register(&mut reg).unwrap();
+        ferrix_anim::register(&mut reg).unwrap();
+        ferrix_nav::register(&mut reg).unwrap();
+        ferrix_physics::register(&mut reg).unwrap();
+        ferrix_audio::register(&mut reg).unwrap();
+        reg.register::<Visual>("ferrix.visual").unwrap();
+
+        let mut world = World::new();
+        world.spawn((
+            SceneId(1),
+            Name("Floor".into()),
+            Transform {
+                translation: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::new(20.0, 1.0, 20.0),
+            },
+            Visual {
+                shape: MeshShape::Plane,
+                ..Visual::default()
+            },
+        ));
+        let mut clip = AnimationClip {
+            name: "Slide".into(),
+            duration: 1.0,
+            looping: false,
+            tracks: Vec::new(),
+        };
+        clip.upsert_key(
+            SceneId(2),
+            TrackProperty::Translation,
+            Keyframe {
+                time: 0.0,
+                value: [0.0, 1.0, 0.0],
+                easing: Easing::Linear,
+            },
+        );
+        clip.upsert_key(
+            SceneId(2),
+            TrackProperty::Translation,
+            Keyframe {
+                time: 1.0,
+                value: [4.0, 1.0, 0.0],
+                easing: Easing::Linear,
+            },
+        );
+        world.spawn((
+            SceneId(2),
+            Name("Parent".into()),
+            Transform::from_xyz(0.0, 1.0, 0.0),
+            AnimationPlayer {
+                clip,
+                speed: 1.0,
+                autoplay: true,
+                time: 0.0,
+                playing: false,
+            },
+        ));
+        world.spawn((
+            SceneId(3),
+            Name("Child".into()),
+            Parent(SceneId(2)),
+            Transform::from_xyz(0.0, 2.0, 0.0),
+        ));
+        world.spawn((
+            SceneId(4),
+            Name("Scout".into()),
+            Transform::from_xyz(-4.0, 0.5, 0.0),
+            NavAgent {
+                speed: 4.0,
+                radius: 0.4,
+                stopping_distance: 0.5,
+                target: Some([4.0, 0.0, 0.0]),
+                chase_player: false,
+                active: true,
+            },
+        ));
+
+        let tmp = std::env::temp_dir().join(format!("ferrix-m66-{}.ron", std::process::id()));
+        reg.save(&world, DocumentKind::Scene, &tmp).unwrap();
+        let mut live = LiveScene::load(&tmp, false).unwrap();
+        for _ in 0..120 {
+            live.step_fixed(ferrix_physics::STEP, 0.0, 0.0, false, 0.0, 0.0, false);
+        }
+        let propagated = propagate_transforms(&live.world);
+        let child_e = live
+            .world
+            .query::<SceneId>()
+            .find(|(_, s)| s.0 == 3)
+            .unwrap()
+            .0;
+        let scout_e = live
+            .world
+            .query::<SceneId>()
+            .find(|(_, s)| s.0 == 4)
+            .unwrap()
+            .0;
+        let child_pos = propagated[&child_e].translation;
+        assert!((child_pos.x - 4.0).abs() < 0.15, "child_pos={child_pos:?}");
+        assert!((child_pos.y - 3.0).abs() < 0.15, "child_pos={child_pos:?}");
+        let scout_pos = live.world.get::<Transform>(scout_e).unwrap().translation;
+        assert!(scout_pos.x > -1.0, "scout_pos={scout_pos:?}");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

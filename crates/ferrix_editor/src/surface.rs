@@ -78,6 +78,7 @@ pub struct RenderTarget {
 impl RenderTarget {
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         mode: TransportMode,
         width: u32,
         height: u32,
@@ -125,7 +126,7 @@ impl RenderTarget {
             } else {
                 (
                     CubeRenderer::new(device, format, width, height),
-                    SceneRenderer::new(device, format, width, height),
+                    SceneRenderer::new(device, queue, format, width, height),
                     false,
                     None,
                 )
