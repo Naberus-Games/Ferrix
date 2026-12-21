@@ -1,7 +1,9 @@
 //! Window-independent first-frame renderer for Ferrix.
 pub mod adapter;
+pub mod character;
 pub mod geometry;
 mod gi;
+pub mod scene;
 pub mod upscale;
 pub mod visibility;
 
@@ -42,6 +44,42 @@ struct Targets {
 }
 
 impl Targets {
+    fn begin<'a>(
+        &self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        target: &TextureView,
+        store: wgpu::StoreOp,
+        queries: Option<(&wgpu::QuerySet, u32)>,
+    ) -> wgpu::RenderPass<'a> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Forward MSAA"),
+            timestamp_writes: queries.map(|(q, i)| pass_timestamps(q, i)),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.color,
+                depth_slice: None,
+                resolve_target: Some(target),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.008,
+                        g: 0.013,
+                        b: 0.025,
+                        a: 1.0,
+                    }),
+                    store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        })
+    }
+
     #[allow(clippy::cast_precision_loss)] // GPU texture dimensions fit in f32.
     fn new(device: &Device, format: TextureFormat, width: u32, height: u32) -> Self {
         let attachment = |label, format| {
@@ -73,23 +111,74 @@ impl Targets {
 
 /// One cube and a reference grid. The host owns the device and presentation.
 pub struct CubeRenderer {
-    pipeline: wgpu::RenderPipeline,
-    matrices: [wgpu::Buffer; FRAME_SLOTS],
-    groups: [wgpu::BindGroup; FRAME_SLOTS],
+    program: CubeProgram,
     slot: std::cell::Cell<usize>,
+    staging: std::cell::RefCell<Vec<u8>>,
     format: TextureFormat,
     targets: Targets,
     color_store: wgpu::StoreOp,
 }
 
-impl CubeRenderer {
-    /// Create for a nonempty sRGB render target supporting four samples.
-    #[must_use]
-    pub fn new(device: &Device, format: TextureFormat, width: u32, height: u32) -> Self {
-        let shader = device.create_shader_module(scene_shader!("cube.wgsl"));
+const CUBE_SOURCE: &str = concat!(include_str!("shade.wgsl"), include_str!("cube.wgsl"));
+
+/// Maximum number of distinct entity transforms rendered in a single scene pass.
+pub const MAX_SCENE_ENTITIES: usize = 256;
+
+/// A validated, size-independent cube pipeline and its uniform ring.
+pub struct CubeProgram {
+    pipeline: wgpu::RenderPipeline,
+    matrices: [wgpu::Buffer; FRAME_SLOTS],
+    groups: [wgpu::BindGroup; FRAME_SLOTS],
+    stride: u32,
+    format: TextureFormat,
+}
+
+impl CubeProgram {
+    /// Compile a complete viewport shader against the fixed matrix binding.
+    /// Passing None restores the built-in shader.
+    /// # Errors
+    /// Returns the wgpu diagnostic for invalid WGSL or incompatible bindings.
+    pub async fn compile(
+        device: &Device,
+        format: TextureFormat,
+        source: Option<&str>,
+    ) -> Result<Self, String> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let program = Self::build(device, format, source.unwrap_or(CUBE_SOURCE));
+        match scope.pop().await {
+            Some(error) => Err(error.to_string()),
+            None => Ok(program),
+        }
+    }
+
+    fn build(device: &Device, format: TextureFormat, source: &str) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cube.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(128);
+        let stride = 128u32.div_ceil(align) * align;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Cube matrices"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(128),
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Cube pipeline"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Ferrix cube"),
-            layout: None,
+            layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vertex"),
@@ -120,11 +209,11 @@ impl CubeRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let layout = pipeline.get_bind_group_layout(0);
+        let buf_size = u64::from(stride) * MAX_SCENE_ENTITIES as u64;
         let matrices: [_; FRAME_SLOTS] = std::array::from_fn(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("View projection and model"),
-                size: 128,
+                size: buf_size,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -135,7 +224,11 @@ impl CubeRenderer {
                 layout: &layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: matrices[i].as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &matrices[i],
+                        offset: 0,
+                        size: wgpu::BufferSize::new(128),
+                    }),
                 }],
             })
         });
@@ -143,7 +236,28 @@ impl CubeRenderer {
             pipeline,
             matrices,
             groups,
+            stride,
+            format,
+        }
+    }
+}
+
+impl CubeRenderer {
+    /// Install a program compiled on this device for this target format.
+    /// # Panics
+    /// Panics on an incompatible output format.
+    pub fn install(&mut self, program: CubeProgram) {
+        assert_eq!(program.format, self.format);
+        self.program = program;
+    }
+
+    /// Create for a nonempty sRGB render target supporting four samples.
+    #[must_use]
+    pub fn new(device: &Device, format: TextureFormat, width: u32, height: u32) -> Self {
+        Self {
+            program: CubeProgram::build(device, format, CUBE_SOURCE),
             slot: std::cell::Cell::new(0),
+            staging: std::cell::RefCell::new(Vec::new()),
             format,
             targets: Targets::new(device, format, width, height),
             // ANGLE on Parallels resolves discarded MSAA color to all-zero pixels.
@@ -193,37 +307,71 @@ impl CubeRenderer {
         let slot = self.slot.get();
         self.slot.set((slot + 1) % FRAME_SLOTS);
         let data = [view_projection.to_cols_array(), model.to_cols_array()];
-        queue.write_buffer(&self.matrices[slot], 0, bytemuck::cast_slice(&data));
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Cube and ground"),
-            timestamp_writes: queries.map(|(q, i)| pass_timestamps(q, i)),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.targets.color,
-                depth_slice: None,
-                resolve_target: Some(target),
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.008,
-                        g: 0.013,
-                        b: 0.025,
-                        a: 1.0,
-                    }),
-                    store: self.color_store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.targets.depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.groups[slot], &[]);
+        queue.write_buffer(&self.program.matrices[slot], 0, bytemuck::cast_slice(&data));
+        let mut pass = self
+            .targets
+            .begin(encoder, target, self.color_store, queries);
+        pass.set_pipeline(&self.program.pipeline);
+        pass.set_bind_group(0, &self.program.groups[slot], &[0]);
         pass.draw(0..42, 0..1);
+    }
+
+    /// Encode a ground grid plus up to [`MAX_SCENE_ENTITIES`] transforms in one render pass.
+    pub fn encode_scene_with_camera(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        target: &TextureView,
+        models: &[Mat4],
+        view_projection: Mat4,
+    ) {
+        let slot = self.slot.get();
+        self.slot.set((slot + 1) % FRAME_SLOTS);
+        let stride = self.program.stride as usize;
+        let count = models.len().min(MAX_SCENE_ENTITIES);
+        let vp_cols = view_projection.to_cols_array();
+        if count == 0 {
+            let data = [vp_cols, Mat4::ZERO.to_cols_array()];
+            queue.write_buffer(&self.program.matrices[slot], 0, bytemuck::cast_slice(&data));
+            let mut pass = self.targets.begin(encoder, target, self.color_store, None);
+            pass.set_pipeline(&self.program.pipeline);
+            pass.set_bind_group(0, &self.program.groups[slot], &[0]);
+            pass.draw(36..42, 0..1);
+            return;
+        }
+        let mut staging = self.staging.borrow_mut();
+        staging.resize(count * stride, 0);
+        for (i, model) in models.iter().take(count).enumerate() {
+            let data = [vp_cols, model.to_cols_array()];
+            let bytes = bytemuck::cast_slice(&data);
+            let offset = i * stride;
+            staging[offset..offset + 128].copy_from_slice(bytes);
+        }
+        queue.write_buffer(&self.program.matrices[slot], 0, &staging[..count * stride]);
+        let mut pass = self.targets.begin(encoder, target, self.color_store, None);
+        pass.set_pipeline(&self.program.pipeline);
+        pass.set_bind_group(0, &self.program.groups[slot], &[0]);
+        pass.draw(0..42, 0..1);
+        for i in 1..count {
+            #[allow(clippy::cast_possible_truncation)]
+            let dyn_offset = (i * stride) as u32;
+            pass.set_bind_group(0, &self.program.groups[slot], &[dyn_offset]);
+            pass.draw(0..36, 0..1);
+        }
+    }
+
+    /// Render a multi-entity scene from a host-controlled camera.
+    pub fn draw_scene_with_camera(
+        &self,
+        device: &Device,
+        queue: &wgpu::Queue,
+        target: &TextureView,
+        models: &[Mat4],
+        view_projection: Mat4,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        self.encode_scene_with_camera(&mut encoder, queue, target, models, view_projection);
+        queue.submit([encoder.finish()]);
     }
 
     /// Render from a host-controlled camera with a zero-to-one depth range.

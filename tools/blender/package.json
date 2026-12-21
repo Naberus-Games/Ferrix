@@ -1,0 +1,12 @@
+{
+  "name": "ferrix-blender",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "three": "0.187.0"
+  }
+}

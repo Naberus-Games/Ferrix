@@ -1,0 +1,17 @@
+[package]
+name = "ferrix_ui"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = { workspace = true, features = ["derive"] }
+ron.workspace = true
+serde.workspace = true
+taffy.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

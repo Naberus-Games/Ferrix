@@ -1,0 +1,740 @@
+//! Multi-primitive PBR-lit scene renderer with dynamic point lights and fog.
+use crate::{DEPTH, FRAME_SLOTS, MAX_SCENE_ENTITIES, SAMPLES};
+use bytemuck::{Pod, Zeroable};
+use ferrix_core::prelude::{Mat4, Vec3};
+use wgpu::{Device, TextureFormat, TextureView};
+
+/// Maximum dynamic point lights evaluated per frame.
+pub const MAX_SCENE_LIGHTS: usize = 8;
+
+/// Built-in procedural primitive shapes for editor and runtime scenes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PrimitiveShape {
+    #[default]
+    Box,
+    Plane,
+    Cylinder,
+    Sphere,
+}
+
+/// One renderable object in a multi-entity scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneObject {
+    pub model: Mat4,
+    pub color: [f32; 3],
+    pub roughness: f32,
+    pub emissive: f32,
+    pub shape: PrimitiveShape,
+    pub selected: bool,
+}
+
+/// One dynamic point light in a multi-entity scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneLight {
+    pub position: [f32; 3],
+    pub range: f32,
+    pub color: [f32; 3],
+    pub intensity: f32,
+}
+
+/// Focused spotlight (e.g., player flashlight) with inner hotspot and soft outer cone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneSpotlight {
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+    pub inner_cos: f32,
+    pub outer_cos: f32,
+}
+
+/// Per-frame environment and atmospheric fog settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneEnvironment {
+    pub fog_color: [f32; 3],
+    pub fog_density: f32,
+    pub ambient_color: [f32; 3],
+    pub sun_intensity: f32,
+    pub show_grid: bool,
+    pub spotlight: Option<SceneSpotlight>,
+}
+
+impl Default for SceneEnvironment {
+    fn default() -> Self {
+        Self {
+            fog_color: [0.008, 0.013, 0.025],
+            fog_density: 0.018,
+            ambient_color: [0.24, 0.27, 0.34],
+            sun_intensity: 1.0,
+            show_grid: true,
+            spotlight: None,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Vertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuLight {
+    pos_range: [f32; 4],
+    color_intensity: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FrameUniforms {
+    view_projection: [f32; 16],
+    camera_pos: [f32; 4],
+    fog_color_density: [f32; 4],
+    ambient_color: [f32; 4],
+    spot_pos_range: [f32; 4],
+    spot_dir_inner: [f32; 4],
+    spot_color_intensity: [f32; 4],
+    spot_outer_pad: [f32; 4],
+    light_count: [u32; 4],
+    lights: [GpuLight; MAX_SCENE_LIGHTS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ObjectUniforms {
+    model: [f32; 16],
+    normal_matrix: [f32; 16],
+    color_roughness: [f32; 4],
+    emissive_flags: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+struct MeshRange {
+    index_start: u32,
+    index_count: u32,
+}
+
+struct Targets {
+    color: TextureView,
+    depth: TextureView,
+}
+
+impl Targets {
+    fn new(device: &Device, format: TextureFormat, width: u32, height: u32) -> Self {
+        let attachment = |label, format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: SAMPLES,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        Self {
+            color: attachment("Scene MSAA color", format),
+            depth: attachment("Scene depth", DEPTH),
+        }
+    }
+}
+
+/// Multi-primitive lit scene renderer with reusable GPU buffers and zero per-frame allocations.
+pub struct SceneRenderer {
+    pipeline: wgpu::RenderPipeline,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    meshes: [MeshRange; 5], // Box, Plane, Cylinder, Sphere, Grid
+    frame_buffers: [wgpu::Buffer; FRAME_SLOTS],
+    frame_groups: [wgpu::BindGroup; FRAME_SLOTS],
+    object_buffers: [wgpu::Buffer; FRAME_SLOTS],
+    object_groups: [wgpu::BindGroup; FRAME_SLOTS],
+    stride: u32,
+    slot: std::cell::Cell<usize>,
+    staging: std::cell::RefCell<Vec<u8>>,
+    format: TextureFormat,
+    targets: Targets,
+    color_store: wgpu::StoreOp,
+}
+
+impl SceneRenderer {
+    /// Create a lit multi-primitive scene renderer for the given sRGB render target.
+    /// # Panics
+    /// Panics if the freshly created mapped primitive buffers cannot be mapped.
+    #[allow(clippy::too_many_lines)]
+    #[must_use]
+    pub fn new(device: &Device, format: TextureFormat, width: u32, height: u32) -> Self {
+        let (vertices, indices, meshes) = build_primitives();
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Scene primitive vertices"),
+            size: std::mem::size_of_val(vertices.as_slice()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        vertex_buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("mapped vertex buffer")
+            .copy_from_slice(bytemuck::cast_slice(&vertices));
+        vertex_buffer.unmap();
+
+        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Scene primitive indices"),
+            size: std::mem::size_of_val(indices.as_slice()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        index_buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("mapped index buffer")
+            .copy_from_slice(bytemuck::cast_slice(&indices));
+        index_buffer.unmap();
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
+        });
+
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Scene frame layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<FrameUniforms>() as u64
+                    ),
+                },
+                count: None,
+            }],
+        });
+
+        let obj_size = std::mem::size_of::<ObjectUniforms>();
+        #[allow(clippy::cast_possible_truncation)]
+        let obj_size_u32 = obj_size as u32;
+        let align = device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(obj_size_u32);
+        let stride = obj_size_u32.div_ceil(align) * align;
+
+        let object_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Scene object layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(obj_size as u64),
+                },
+                count: None,
+            }],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Scene pipeline layout"),
+            bind_group_layouts: &[Some(&frame_layout), Some(&object_layout)],
+            immediate_size: 0,
+        });
+
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+        };
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Ferrix lit scene"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(vertex_layout)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(format.into())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: SAMPLES,
+                ..Default::default()
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let frame_buffers: [_; FRAME_SLOTS] = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Scene frame uniforms"),
+                size: std::mem::size_of::<FrameUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let frame_groups = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Scene frame group"),
+                layout: &frame_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_buffers[i].as_entire_binding(),
+                }],
+            })
+        });
+
+        // Reserve +1 slot for the reference grid.
+        let obj_buf_size = u64::from(stride) * (MAX_SCENE_ENTITIES as u64 + 1);
+        let object_buffers: [_; FRAME_SLOTS] = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Scene object uniforms"),
+                size: obj_buf_size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let object_groups = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Scene object group"),
+                layout: &object_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &object_buffers[i],
+                        offset: 0,
+                        size: wgpu::BufferSize::new(obj_size as u64),
+                    }),
+                }],
+            })
+        });
+
+        Self {
+            pipeline,
+            vertex_buffer,
+            index_buffer,
+            meshes,
+            frame_buffers,
+            frame_groups,
+            object_buffers,
+            object_groups,
+            stride,
+            slot: std::cell::Cell::new(0),
+            staging: std::cell::RefCell::new(Vec::new()),
+            format,
+            targets: Targets::new(device, format, width, height),
+            color_store: if device.adapter_info().name.starts_with("ANGLE (") {
+                wgpu::StoreOp::Store
+            } else {
+                wgpu::StoreOp::Discard
+            },
+        }
+    }
+
+    /// Resize MSAA color and depth targets when the viewport dimensions change.
+    pub fn resize(&mut self, device: &Device, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.targets = Targets::new(device, self.format, width, height);
+        }
+    }
+
+    /// Encode a lit multi-primitive scene pass into `encoder`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        target: &TextureView,
+        objects: &[SceneObject],
+        lights: &[SceneLight],
+        env: SceneEnvironment,
+        camera_pos: Vec3,
+        view_projection: Mat4,
+    ) {
+        let slot = self.slot.get();
+        self.slot.set((slot + 1) % FRAME_SLOTS);
+
+        let mut gpu_lights = [GpuLight::zeroed(); MAX_SCENE_LIGHTS];
+        let light_count = lights.len().min(MAX_SCENE_LIGHTS);
+        for (dst, src) in gpu_lights.iter_mut().zip(lights.iter().take(light_count)) {
+            dst.pos_range = [src.position[0], src.position[1], src.position[2], src.range];
+            dst.color_intensity = [src.color[0], src.color[1], src.color[2], src.intensity];
+        }
+        let (spot_pos_range, spot_dir_inner, spot_color_intensity, spot_outer_pad) =
+            if let Some(sp) = env.spotlight {
+                (
+                    [sp.position[0], sp.position[1], sp.position[2], sp.range],
+                    [
+                        sp.direction[0],
+                        sp.direction[1],
+                        sp.direction[2],
+                        sp.inner_cos,
+                    ],
+                    [sp.color[0], sp.color[1], sp.color[2], sp.intensity],
+                    [sp.outer_cos, 0.0, 0.0, 0.0],
+                )
+            } else {
+                (
+                    [0.0; 4],
+                    [0.0, 0.0, -1.0, 1.0],
+                    [0.0; 4],
+                    [1.0, 0.0, 0.0, 0.0],
+                )
+            };
+        #[allow(clippy::cast_possible_truncation)]
+        let frame_uniforms = FrameUniforms {
+            view_projection: view_projection.to_cols_array(),
+            camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+            fog_color_density: [
+                env.fog_color[0],
+                env.fog_color[1],
+                env.fog_color[2],
+                env.fog_density,
+            ],
+            ambient_color: [
+                env.ambient_color[0],
+                env.ambient_color[1],
+                env.ambient_color[2],
+                env.sun_intensity,
+            ],
+            spot_pos_range,
+            spot_dir_inner,
+            spot_color_intensity,
+            spot_outer_pad,
+            light_count: [light_count as u32, 0, 0, 0],
+            lights: gpu_lights,
+        };
+        queue.write_buffer(
+            &self.frame_buffers[slot],
+            0,
+            bytemuck::bytes_of(&frame_uniforms),
+        );
+
+        let stride = self.stride as usize;
+        let obj_count = objects.len().min(MAX_SCENE_ENTITIES);
+        let total_draws = obj_count + usize::from(env.show_grid);
+        let obj_struct_size = std::mem::size_of::<ObjectUniforms>();
+
+        if total_draws > 0 {
+            let mut staging = self.staging.borrow_mut();
+            staging.resize(total_draws * stride, 0);
+            let mut draw_idx = 0usize;
+            if env.show_grid {
+                let grid_model = Mat4::from_translation(Vec3::new(0.0, -0.005, 0.0));
+                let u = ObjectUniforms {
+                    model: grid_model.to_cols_array(),
+                    normal_matrix: Mat4::IDENTITY.to_cols_array(),
+                    color_roughness: [0.0, 0.0, 0.0, 1.0],
+                    emissive_flags: [0.0, 1.0, 0.0, 0.0],
+                };
+                let off = draw_idx * stride;
+                staging[off..off + obj_struct_size].copy_from_slice(bytemuck::bytes_of(&u));
+                draw_idx += 1;
+            }
+            for obj in objects.iter().take(obj_count) {
+                let normal_mat = obj.model.inverse().transpose();
+                let u = ObjectUniforms {
+                    model: obj.model.to_cols_array(),
+                    normal_matrix: normal_mat.to_cols_array(),
+                    color_roughness: [obj.color[0], obj.color[1], obj.color[2], obj.roughness],
+                    emissive_flags: [obj.emissive, 0.0, if obj.selected { 1.0 } else { 0.0 }, 0.0],
+                };
+                let off = draw_idx * stride;
+                staging[off..off + obj_struct_size].copy_from_slice(bytemuck::bytes_of(&u));
+                draw_idx += 1;
+            }
+            queue.write_buffer(
+                &self.object_buffers[slot],
+                0,
+                &staging[..total_draws * stride],
+            );
+        }
+
+        let clear = wgpu::Color {
+            r: f64::from(env.fog_color[0]),
+            g: f64::from(env.fog_color[1]),
+            b: f64::from(env.fog_color[2]),
+            a: 1.0,
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Ferrix lit scene"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets.color,
+                depth_slice: None,
+                resolve_target: Some(target),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: self.color_store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.frame_groups[slot], &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+
+        let mut draw_idx = 0usize;
+        if env.show_grid {
+            let range = self.meshes[4];
+            pass.set_bind_group(1, &self.object_groups[slot], &[0]);
+            pass.draw_indexed(
+                range.index_start..range.index_start + range.index_count,
+                0,
+                0..1,
+            );
+            draw_idx += 1;
+        }
+        for obj in objects.iter().take(obj_count) {
+            let mesh_idx = match obj.shape {
+                PrimitiveShape::Box => 0,
+                PrimitiveShape::Plane => 1,
+                PrimitiveShape::Cylinder => 2,
+                PrimitiveShape::Sphere => 3,
+            };
+            let range = self.meshes[mesh_idx];
+            #[allow(clippy::cast_possible_truncation)]
+            let dyn_offset = (draw_idx * stride) as u32;
+            pass.set_bind_group(1, &self.object_groups[slot], &[dyn_offset]);
+            pass.draw_indexed(
+                range.index_start..range.index_start + range.index_count,
+                0,
+                0..1,
+            );
+            draw_idx += 1;
+        }
+    }
+}
+
+fn push_quad(verts: &mut Vec<Vertex>, indices: &mut Vec<u16>, p: [[f32; 3]; 4], normal: [f32; 3]) {
+    #[allow(clippy::cast_possible_truncation)]
+    let base = verts.len() as u16;
+    for pos in p {
+        verts.push(Vertex {
+            position: pos,
+            normal,
+        });
+    }
+    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    clippy::too_many_lines
+)]
+fn build_primitives() -> (Vec<Vertex>, Vec<u16>, [MeshRange; 5]) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+
+    // 0: Unit Box (-0.5..0.5)
+    let box_start = indices.len() as u32;
+    let h = 0.5;
+    push_quad(
+        &mut verts,
+        &mut indices,
+        [[-h, -h, h], [h, -h, h], [h, h, h], [-h, h, h]],
+        [0.0, 0.0, 1.0],
+    );
+    push_quad(
+        &mut verts,
+        &mut indices,
+        [[h, -h, -h], [-h, -h, -h], [-h, h, -h], [h, h, -h]],
+        [0.0, 0.0, -1.0],
+    );
+    push_quad(
+        &mut verts,
+        &mut indices,
+        [[h, -h, h], [h, -h, -h], [h, h, -h], [h, h, h]],
+        [1.0, 0.0, 0.0],
+    );
+    push_quad(
+        &mut verts,
+        &mut indices,
+        [[-h, -h, -h], [-h, -h, h], [-h, h, h], [-h, h, -h]],
+        [-1.0, 0.0, 0.0],
+    );
+    push_quad(
+        &mut verts,
+        &mut indices,
+        [[-h, h, h], [h, h, h], [h, h, -h], [-h, h, -h]],
+        [0.0, 1.0, 0.0],
+    );
+    push_quad(
+        &mut verts,
+        &mut indices,
+        [[-h, -h, -h], [h, -h, -h], [h, -h, h], [-h, -h, h]],
+        [0.0, -1.0, 0.0],
+    );
+    let box_range = MeshRange {
+        index_start: box_start,
+        index_count: indices.len() as u32 - box_start,
+    };
+
+    // 1: Unit Plane (1x1 on XZ facing +Y)
+    let plane_start = indices.len() as u32;
+    push_quad(
+        &mut verts,
+        &mut indices,
+        [[-h, 0.0, h], [h, 0.0, h], [h, 0.0, -h], [-h, 0.0, -h]],
+        [0.0, 1.0, 0.0],
+    );
+    let plane_range = MeshRange {
+        index_start: plane_start,
+        index_count: indices.len() as u32 - plane_start,
+    };
+
+    // 2: Cylinder (radius 0.5, height 1.0, 16 segments)
+    let cyl_start = indices.len() as u32;
+    let segs = 16usize;
+    let side_base = verts.len() as u16;
+    for i in 0..=segs {
+        let angle = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let (s, c) = angle.sin_cos();
+        verts.push(Vertex {
+            position: [c * h, -h, s * h],
+            normal: [c, 0.0, s],
+        });
+        verts.push(Vertex {
+            position: [c * h, h, s * h],
+            normal: [c, 0.0, s],
+        });
+    }
+    for i in 0..segs as u16 {
+        let a = side_base + i * 2;
+        let b = a + 1;
+        let c = a + 2;
+        let d = a + 3;
+        indices.extend_from_slice(&[a, b, d, a, d, c]);
+    }
+    let top_center = verts.len() as u16;
+    verts.push(Vertex {
+        position: [0.0, h, 0.0],
+        normal: [0.0, 1.0, 0.0],
+    });
+    for i in 0..=segs {
+        let angle = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let (s, c) = angle.sin_cos();
+        verts.push(Vertex {
+            position: [c * h, h, s * h],
+            normal: [0.0, 1.0, 0.0],
+        });
+    }
+    for i in 0..segs as u16 {
+        indices.extend_from_slice(&[top_center, top_center + 2 + i, top_center + 1 + i]);
+    }
+    let bot_center = verts.len() as u16;
+    verts.push(Vertex {
+        position: [0.0, -h, 0.0],
+        normal: [0.0, -1.0, 0.0],
+    });
+    for i in 0..=segs {
+        let angle = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let (s, c) = angle.sin_cos();
+        verts.push(Vertex {
+            position: [c * h, -h, s * h],
+            normal: [0.0, -1.0, 0.0],
+        });
+    }
+    for i in 0..segs as u16 {
+        indices.extend_from_slice(&[bot_center, bot_center + 1 + i, bot_center + 2 + i]);
+    }
+    let cyl_range = MeshRange {
+        index_start: cyl_start,
+        index_count: indices.len() as u32 - cyl_start,
+    };
+
+    // 3: UV Sphere (radius 0.5, 16x10)
+    let sph_start = indices.len() as u32;
+    let rings = 10usize;
+    let sectors = 16usize;
+    let sph_base = verts.len() as u16;
+    for r in 0..=rings {
+        let v = r as f32 / rings as f32;
+        let phi = v * std::f32::consts::PI;
+        let (sp, cp) = phi.sin_cos();
+        for s in 0..=sectors {
+            let u = s as f32 / sectors as f32;
+            let theta = u * std::f32::consts::TAU;
+            let (st, ct) = theta.sin_cos();
+            let nx = sp * ct;
+            let ny = cp;
+            let nz = sp * st;
+            verts.push(Vertex {
+                position: [nx * h, ny * h, nz * h],
+                normal: [nx, ny, nz],
+            });
+        }
+    }
+    let row_len = (sectors + 1) as u16;
+    for r in 0..rings as u16 {
+        for s in 0..sectors as u16 {
+            let a = sph_base + r * row_len + s;
+            let b = a + row_len;
+            indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
+        }
+    }
+    let sph_range = MeshRange {
+        index_start: sph_start,
+        index_count: indices.len() as u32 - sph_start,
+    };
+
+    // 4: Reference Grid (64x64m on XZ)
+    let grid_start = indices.len() as u32;
+    let g = 32.0;
+    push_quad(
+        &mut verts,
+        &mut indices,
+        [[-g, 0.0, g], [g, 0.0, g], [g, 0.0, -g], [-g, 0.0, -g]],
+        [0.0, 1.0, 0.0],
+    );
+    let grid_range = MeshRange {
+        index_start: grid_start,
+        index_count: indices.len() as u32 - grid_start,
+    };
+
+    (
+        verts,
+        indices,
+        [box_range, plane_range, cyl_range, sph_range, grid_range],
+    )
+}

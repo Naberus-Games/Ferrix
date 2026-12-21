@@ -5,13 +5,23 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+exclude = ["**/*.blend", "**/*.blend[0-9]*", "**/.ferrix_cache/**"]
+
+[features]
+blend = ["dep:tempfile"]
+
 [lints]
 workspace = true
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 ferrix_core.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
 serde.workspace = true
 ferrix_render.workspace = true
+ferrix_ui.workspace = true
+
+[dev-dependencies]
+bytemuck.workspace = true

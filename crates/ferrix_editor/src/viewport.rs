@@ -1,13 +1,19 @@
 //! Off-thread viewport rendering worker. Keep all GPU waits off the GPUI event thread.
 use crate::surface::{self, DeliveredFrame, RenderTarget, TransportMode};
 use ferrix_core::prelude::{Mat4, Vec3};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use ferrix_render::scene::{SceneEnvironment, SceneLight, SceneObject};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, SyncSender},
+};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Request {
     pub width: u32,
     pub height: u32,
-    pub model: Mat4,
+    pub objects: Arc<[SceneObject]>,
+    pub lights: Arc<[SceneLight]>,
+    pub env: SceneEnvironment,
     pub camera: Camera,
 }
 
@@ -37,6 +43,26 @@ impl Camera {
         self.center + Vec3::new(s * r, y, c * r) * self.distance
     }
 
+    /// Rotate the camera in-place around `eye` for first-person fly mode,
+    /// keeping `eye` fixed and updating `center` in front of the camera.
+    pub fn fly_look(&mut self, dyaw: f32, dpitch: f32) {
+        let eye = self.eye();
+        self.yaw -= dyaw;
+        self.pitch = (self.pitch + dpitch).clamp(-1.45, 1.45);
+        let (s, c) = self.yaw.sin_cos();
+        let (y, r) = self.pitch.sin_cos();
+        let offset = Vec3::new(s * r, y, c * r) * self.distance;
+        self.center = eye - offset;
+    }
+
+    /// Translate both `eye` and `center` along the camera's forward/right/up axes.
+    pub fn fly_move(&mut self, forward_amt: f32, right_amt: f32, up_amt: f32, speed: f32) {
+        let forward = (self.center - self.eye()).normalize_or_zero();
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let delta = (forward * forward_amt + right * right_amt + Vec3::Y * up_amt) * speed;
+        self.center += delta;
+    }
+
     pub fn pan(&mut self, dx: f32, dy: f32, width: f32, height: f32) {
         let forward = (self.center - self.eye()).normalize_or_zero();
         let right = forward.cross(Vec3::Y).normalize_or_zero();
@@ -54,7 +80,9 @@ impl Camera {
 }
 
 pub struct Viewport {
-    tx: SyncSender<Request>,
+    tx: SyncSender<(Request, Option<Box<ferrix_render::CubeProgram>>)>,
+    pub device: wgpu::Device,
+    pub replacement: Option<Box<ferrix_render::CubeProgram>>,
     rx: Receiver<Result<DeliveredFrame, String>>,
     pending: bool,
     last: Option<Request>,
@@ -76,21 +104,21 @@ impl Viewport {
             .map_err(|e| e.to_string())?;
         let info = adapter.get_info();
         let mode = surface::select_mode(info.backend, device.features(), force_portable);
-        let (tx, requests) = mpsc::sync_channel::<Request>(2);
+        let compiler_device = device.clone();
+        let (tx, requests) =
+            mpsc::sync_channel::<(Request, Option<Box<ferrix_render::CubeProgram>>)>(1);
         let (frames, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("Ferrix viewport".into())
             .spawn(move || {
                 let mut target: Option<RenderTarget> = None;
-                while let Ok(mut request) = requests.recv() {
-                    // Coalesce bursts of camera/gizmo updates to the latest request.
-                    while let Ok(newer) = requests.try_recv() {
-                        request = newer;
-                    }
+                while let Ok((request, replacement)) = requests.recv() {
                     let Request {
                         width,
                         height,
-                        model,
+                        objects,
+                        lights,
+                        env,
                         camera,
                     } = request;
                     if target
@@ -106,8 +134,23 @@ impl Viewport {
                         }
                     }
                     if let Some(t) = &mut target {
+                        if let Some(program) = replacement {
+                            t.renderer.install(*program);
+                            t.custom_shader = true;
+                        }
                         let vp = camera.matrix(width as f32 / height as f32);
-                        if frames.send(t.render(&device, &queue, model, vp)).is_err() {
+                        if frames
+                            .send(t.render(
+                                &device,
+                                &queue,
+                                &objects,
+                                &lights,
+                                env,
+                                camera.eye(),
+                                vp,
+                            ))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -116,6 +159,8 @@ impl Viewport {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             tx,
+            device: compiler_device,
+            replacement: None,
             rx,
             pending: false,
             last: None,
@@ -129,8 +174,8 @@ impl Viewport {
         })
     }
 
-    pub fn is_settled(&self, request: Request) -> bool {
-        !self.pending && self.last == Some(request)
+    pub fn is_settled(&self, request: &Request) -> bool {
+        !self.pending && self.last.as_ref() == Some(request)
     }
 
     pub fn update(&mut self, request: Request) -> Result<(Option<DeliveredFrame>, bool), String> {
@@ -142,8 +187,10 @@ impl Viewport {
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => return Err("Viewport worker stopped".into()),
         };
-        if !self.pending && self.last != Some(request) {
-            self.tx.try_send(request).map_err(|e| e.to_string())?;
+        if !self.pending && (self.last.as_ref() != Some(&request) || self.replacement.is_some()) {
+            self.tx
+                .try_send((request.clone(), self.replacement.take()))
+                .map_err(|e| e.to_string())?;
             self.last = Some(request);
             self.pending = true;
         }

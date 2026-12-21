@@ -1,0 +1,482 @@
+//! Project manifest (`.ferrix/project.ron`), scaffolding, discovery, and asset sync.
+use ferrix_storage::{AssetCache, AssetLock, PullReport, StorageError};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use thiserror::Error;
+
+/// Default Ferrix engine version pinned into newly created projects.
+pub const DEFAULT_ENGINE_VERSION: &str = "0.1.0";
+
+/// Errors returned by Ferrix Hub project and toolchain operations.
+#[derive(Debug, Error)]
+pub enum HubError {
+    #[error(
+        "project name must be non-blank and contain only ASCII letters, digits, '-', '_' or spaces"
+    )]
+    InvalidProjectName,
+    #[error("invalid engine version {0:?}")]
+    InvalidVersion(String),
+    #[error("target directory {0:?} already contains a Ferrix project")]
+    AlreadyExists(PathBuf),
+    #[error("no Ferrix project manifest found at {0:?}")]
+    NotAProject(PathBuf),
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("RON parse error: {0}")]
+    RonRead(#[from] ron::error::SpannedError),
+    #[error("RON write error: {0}")]
+    RonWrite(#[from] ron::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Starter templates supported by `ferrix new`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ProjectTemplate {
+    #[default]
+    Starter,
+    HorrorSlice,
+    Empty,
+}
+
+impl ProjectTemplate {
+    /// Parse a template name from CLI input.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "starter" => Some(Self::Starter),
+            "horror" | "horror_slice" | "horror-slice" => Some(Self::HorrorSlice),
+            "empty" => Some(Self::Empty),
+            _ => None,
+        }
+    }
+
+    /// Human-readable label for UI display.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Starter => "Starter 3D",
+            Self::HorrorSlice => "Horror Vertical Slice",
+            Self::Empty => "Empty Workspace",
+        }
+    }
+}
+
+/// Versioned `.ferrix/project.ron` project manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectManifest {
+    pub version: u32,
+    pub name: String,
+    pub engine_version: String,
+    pub template: ProjectTemplate,
+    /// Optional public R2/S3 base URL for anonymous remote asset pulls.
+    pub asset_remote: Option<String>,
+}
+
+impl ProjectManifest {
+    pub const VERSION: u32 = 1;
+
+    /// Validate manifest invariants.
+    /// # Errors
+    /// Returns [`HubError`] if name or engine version is invalid.
+    pub fn validate(&self) -> Result<(), HubError> {
+        validate_name(&self.name)?;
+        validate_version(&self.engine_version)?;
+        Ok(())
+    }
+
+    /// Parse and validate a manifest from RON text.
+    /// # Errors
+    /// Returns [`HubError`] on parse or validation failure.
+    pub fn from_ron(source: &str) -> Result<Self, HubError> {
+        let m: Self = ron::from_str(source)?;
+        m.validate()?;
+        Ok(m)
+    }
+
+    /// Serialize to deterministic pretty-printed RON.
+    /// # Errors
+    /// Returns [`HubError`] on validation or serialization failure.
+    pub fn to_ron(&self) -> Result<String, HubError> {
+        self.validate()?;
+        let config = ron::ser::PrettyConfig::new()
+            .depth_limit(usize::MAX)
+            .new_line("\n")
+            .indentor("  ");
+        Ok(ron::ser::to_string_pretty(self, config)?)
+    }
+}
+
+/// Summary of a discovered local Ferrix project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredProject {
+    pub root: PathBuf,
+    pub manifest: ProjectManifest,
+    pub locked_assets: usize,
+    pub locked_bytes: u64,
+}
+
+/// Summary of the shared content-addressed `~/.cache/ferrix_assets` directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheSummary {
+    pub root: PathBuf,
+    pub object_count: usize,
+    pub total_bytes: u64,
+}
+
+/// Scaffold a new Ferrix project at `dir`.
+/// # Errors
+/// Returns [`HubError`] if the name/version is invalid, a project already exists at `dir`,
+/// or writing files fails.
+pub fn create_project(
+    dir: &Path,
+    name: &str,
+    template: ProjectTemplate,
+    engine_version: &str,
+) -> Result<ProjectManifest, HubError> {
+    let manifest = ProjectManifest {
+        version: ProjectManifest::VERSION,
+        name: name.trim().to_owned(),
+        engine_version: engine_version.trim().to_owned(),
+        template,
+        asset_remote: None,
+    };
+    manifest.validate()?;
+
+    let manifest_path = dir.join(".ferrix/project.ron");
+    if manifest_path.exists() {
+        return Err(HubError::AlreadyExists(dir.to_path_buf()));
+    }
+    fs::create_dir_all(dir.join(".ferrix"))?;
+    fs::create_dir_all(dir.join("scenes"))?;
+    fs::create_dir_all(dir.join("assets"))?;
+    fs::create_dir_all(dir.join("scripts"))?;
+
+    atomic_write(&manifest_path, &manifest.to_ron()?)?;
+    atomic_write(
+        &dir.join(".ferrix/sandbox.ron"),
+        template_scene_ron(template),
+    )?;
+    if let Some((file, body)) = template_starter_prefab(template) {
+        atomic_write(&dir.join("assets").join(file), body)?;
+    }
+    if template == ProjectTemplate::HorrorSlice {
+        atomic_write(
+            &dir.join("scripts/battery_pickup.fx"),
+            "// Battery Cell — Godot-style Ferrix Script (.fx)\n\
+             fn _ready(node) {\n    node.emissive = 1.5;\n    node\n}\n\n\
+             fn _process(node, dt) {\n    node.pos_y = node.base_y + sin(node.time * 2.5) * 0.14;\n    node.rotate_y(dt * 1.4);\n    if node.player_dist < 1.5 {\n        node.collect();\n    }\n    node\n}\n",
+        )?;
+        atomic_write(
+            &dir.join("scripts/beacon_flicker.fx"),
+            "// Corridor Beacon — Godot-style Ferrix Script (.fx)\n\
+             fn _process(node, dt) {\n    let pulse = sin(node.time * 5.0) * cos(node.time * 11.0);\n    let mult = clamp(0.68 + 0.32 * pulse, 0.2, 1.3);\n    node.light_intensity = 5.2 * mult;\n    node.emissive = 2.8 * mult;\n    node\n}\n",
+        )?;
+    }
+    let lock = AssetLock::new();
+    atomic_write(&dir.join("assets.lock"), &lock.to_ron()?)?;
+    Ok(manifest)
+}
+
+fn template_starter_prefab(template: ProjectTemplate) -> Option<(&'static str, &'static str)> {
+    match template {
+        ProjectTemplate::Empty => None,
+        ProjectTemplate::Starter => Some((
+            "cube.prefab.ron",
+            "(\n    version: 1,\n    kind: Prefab,\n    entities: [\n        (\n            id: 1,\n            name: Some(\"Cube\"),\n            transform: Some((\n                translation: (0.0, 1.0, 0.0),\n                rotation: (0.0, 0.0, 0.0, 1.0),\n                scale: (1.0, 1.0, 1.0),\n            )),\n        ),\n    ],\n)\n",
+        )),
+        ProjectTemplate::HorrorSlice => Some((
+            "battery.prefab.ron",
+            "(\n    version: 1,\n    kind: Prefab,\n    entities: [\n        (\n            id: 1,\n            name: Some(\"Battery Cell\"),\n            transform: Some((\n                translation: (0.0, 0.9, 0.0),\n                rotation: (0.0, 0.0, 0.0, 1.0),\n                scale: (0.35, 0.35, 0.35),\n            )),\n        ),\n    ],\n)\n",
+        )),
+    }
+}
+
+/// Rename an existing Ferrix project in `.ferrix/project.ron`.
+/// # Errors
+/// Returns [`HubError`] if the project manifest is missing or `new_name` is invalid.
+pub fn rename_project(project_dir: &Path, new_name: &str) -> Result<ProjectManifest, HubError> {
+    validate_name(new_name)?;
+    let path = project_dir.join(".ferrix/project.ron");
+    if !path.exists() {
+        return Err(HubError::NotAProject(project_dir.to_path_buf()));
+    }
+    let mut manifest = ProjectManifest::from_ron(&fs::read_to_string(&path)?)?;
+    new_name.trim().clone_into(&mut manifest.name);
+    atomic_write(&path, &manifest.to_ron()?)?;
+    Ok(manifest)
+}
+
+fn template_scene_ron(template: ProjectTemplate) -> &'static str {
+    match template {
+        ProjectTemplate::Empty => "(\n    version: 1,\n    kind: Scene,\n    entities: [],\n)\n",
+        ProjectTemplate::Starter => {
+            "(\n    version: 1,\n    kind: Scene,\n    entities: [\n        (\n            id: 1,\n            name: Some(\"Origin\"),\n            transform: Some((\n                translation: (0.0, 0.0, 0.0),\n                rotation: (0.0, 0.0, 0.0, 1.0),\n                scale: (1.0, 1.0, 1.0),\n            )),\n        ),\n        (\n            id: 2,\n            name: Some(\"Cube\"),\n            transform: Some((\n                translation: (0.0, 1.0, 0.0),\n                rotation: (0.0, 0.0, 0.0, 1.0),\n                scale: (1.0, 1.0, 1.0),\n            )),\n        ),\n    ],\n)\n"
+        }
+        ProjectTemplate::HorrorSlice => {
+            concat!(
+                "(\n    version: 1,\n    kind: Scene,\n    entities: [\n",
+                "        (\n            id: 1,\n            name: Some(\"Corridor Floor\"),\n",
+                "            transform: Some((translation: (0.0, -0.1, -7.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (4.6, 0.2, 20.0))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Box, color: (0.14, 0.15, 0.18), roughness: 0.72, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 2,\n            name: Some(\"Corridor Ceiling\"),\n",
+                "            transform: Some((translation: (0.0, 3.3, -7.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (4.6, 0.2, 20.0))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Box, color: (0.10, 0.11, 0.14), roughness: 0.85, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 3,\n            name: Some(\"Left Wall\"),\n",
+                "            transform: Some((translation: (-2.3, 1.6, -7.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.25, 3.4, 20.0))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Box, color: (0.22, 0.23, 0.26), roughness: 0.80, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 4,\n            name: Some(\"Right Wall\"),\n",
+                "            transform: Some((translation: (2.3, 1.6, -7.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.25, 3.4, 20.0))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Box, color: (0.22, 0.23, 0.26), roughness: 0.80, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 5,\n            name: Some(\"End Wall\"),\n",
+                "            transform: Some((translation: (0.0, 1.6, -17.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (4.8, 3.4, 0.3))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Box, color: (0.19, 0.20, 0.24), roughness: 0.82, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 15,\n            name: Some(\"Entry Wall\"),\n",
+                "            transform: Some((translation: (0.0, 1.6, 2.6), rotation: (0.0, 0.0, 0.0, 1.0), scale: (4.8, 3.4, 0.3))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Box, color: (0.18, 0.19, 0.22), roughness: 0.85, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 6,\n            name: Some(\"Pillar Left Front\"),\n",
+                "            transform: Some((translation: (-1.95, 1.6, -4.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.36, 3.2, 0.36))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Cylinder, color: (0.16, 0.18, 0.22), roughness: 0.55, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 7,\n            name: Some(\"Pillar Right Front\"),\n",
+                "            transform: Some((translation: (1.95, 1.6, -4.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.36, 3.2, 0.36))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Cylinder, color: (0.16, 0.18, 0.22), roughness: 0.55, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 8,\n            name: Some(\"Pillar Left Back\"),\n",
+                "            transform: Some((translation: (-1.95, 1.6, -11.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.36, 3.2, 0.36))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Cylinder, color: (0.16, 0.18, 0.22), roughness: 0.55, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 9,\n            name: Some(\"Pillar Right Back\"),\n",
+                "            transform: Some((translation: (1.95, 1.6, -11.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.36, 3.2, 0.36))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Cylinder, color: (0.16, 0.18, 0.22), roughness: 0.55, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 10,\n            name: Some(\"Overhead Light\"),\n",
+                "            transform: Some((translation: (0.0, 3.05, -5.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.2, 0.08, 0.28))),\n",
+                "            components: [\n",
+                "                (key: \"ferrix.visual\", value: (shape: Box, color: (0.65, 0.78, 0.92), roughness: 0.2, emissive: 1.2)),\n",
+                "                (key: \"ferrix.light\", value: (color: (0.65, 0.78, 0.95), intensity: 1.4, range: 7.5)),\n",
+                "            ],\n",
+                "        ),\n",
+                "        (\n            id: 11,\n            name: Some(\"Battery Cell\"),\n",
+                "            transform: Some((translation: (-1.3, 0.55, -6.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.28, 0.45, 0.28))),\n",
+                "            components: [\n",
+                "                (key: \"ferrix.visual\", value: (shape: Cylinder, color: (0.95, 0.68, 0.18), roughness: 0.3, emissive: 1.4)),\n",
+                "                (key: \"ferrix.light\", value: (color: (0.98, 0.70, 0.22), intensity: 1.6, range: 4.5)),\n",
+                "                (key: \"ferrix.script\", value: (kind: Custom, speed: 2.5, amplitude: 0.14, file: \"scripts/battery_pickup.fx\")),\n",
+                "            ],\n",
+                "        ),\n",
+                "        (\n            id: 12,\n            name: Some(\"Emergency Fuse Box\"),\n",
+                "            transform: Some((translation: (1.98, 1.35, -14.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.24, 0.72, 0.52))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Box, color: (0.34, 0.38, 0.44), roughness: 0.42, emissive: 0.0))],\n",
+                "        ),\n",
+                "        (\n            id: 13,\n            name: Some(\"Corridor Beacon\"),\n",
+                "            transform: Some((translation: (0.0, 2.75, -16.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.32, 0.32, 0.32))),\n",
+                "            components: [\n",
+                "                (key: \"ferrix.visual\", value: (shape: Sphere, color: (1.0, 0.16, 0.14), roughness: 0.15, emissive: 2.8)),\n",
+                "                (key: \"ferrix.light\", value: (color: (1.0, 0.18, 0.14), intensity: 5.2, range: 13.0)),\n",
+                "                (key: \"ferrix.script\", value: (kind: Custom, speed: 1.8, amplitude: 0.25, file: \"scripts/beacon_flicker.fx\")),\n",
+                "            ],\n",
+                "        ),\n",
+                "        (\n            id: 14,\n            name: Some(\"Player Spawn\"),\n",
+                "            transform: Some((translation: (0.0, 0.6, 1.2), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.4, 1.2, 0.4))),\n",
+                "            components: [(key: \"ferrix.visual\", value: (shape: Cylinder, color: (0.22, 0.68, 0.95), roughness: 0.35, emissive: 0.35))],\n",
+                "        ),\n",
+                "    ],\n)\n",
+            )
+        }
+    }
+}
+
+/// Safely delete a Ferrix project directory after verifying `.ferrix/project.ron` exists.
+/// # Errors
+/// Returns [`HubError`] if `project_dir` is not a Ferrix project or removal fails.
+pub fn delete_project(project_dir: &Path) -> Result<(), HubError> {
+    let manifest_path = project_dir.join(".ferrix/project.ron");
+    if !manifest_path.exists() {
+        return Err(HubError::NotAProject(project_dir.to_path_buf()));
+    }
+    fs::remove_dir_all(project_dir)?;
+    Ok(())
+}
+
+/// Reveal `path` in the OS native file manager (Finder on macOS, Explorer on Windows, xdg-open on Linux).
+/// # Errors
+/// Returns [`HubError`] if spawning the native file manager fails.
+pub fn reveal_in_file_manager(path: &Path) -> Result<(), HubError> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer").arg(path).spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+    }
+    Ok(())
+}
+
+/// Update the pinned `engine_version` in `<project_dir>/.ferrix/project.ron` atomically.
+/// # Errors
+/// Returns [`HubError`] if the project manifest is missing or `version` is invalid.
+pub fn pin_engine_version(project_dir: &Path, version: &str) -> Result<ProjectManifest, HubError> {
+    validate_version(version)?;
+    let path = project_dir.join(".ferrix/project.ron");
+    if !path.exists() {
+        return Err(HubError::NotAProject(project_dir.to_path_buf()));
+    }
+    let mut manifest = ProjectManifest::from_ron(&fs::read_to_string(&path)?)?;
+    version.trim().clone_into(&mut manifest.engine_version);
+    atomic_write(&path, &manifest.to_ron()?)?;
+    Ok(manifest)
+}
+
+/// Discover Ferrix projects under `roots` (checking each root and its immediate children).
+#[must_use]
+pub fn discover_projects(roots: &[PathBuf]) -> Vec<DiscoveredProject> {
+    let mut found = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+
+    for root in roots {
+        let mut candidates = vec![root.clone()];
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    candidates.push(p);
+                }
+            }
+        }
+        for dir in candidates {
+            let manifest_path = dir.join(".ferrix/project.ron");
+            if !manifest_path.exists() {
+                continue;
+            }
+            let canonical = fs::canonicalize(&dir).unwrap_or(dir);
+            if !visited.insert(canonical.clone()) {
+                continue;
+            }
+            let Ok(src) = fs::read_to_string(canonical.join(".ferrix/project.ron")) else {
+                continue;
+            };
+            let Ok(manifest) = ProjectManifest::from_ron(&src) else {
+                continue;
+            };
+            let (locked_assets, locked_bytes) = fs::read_to_string(canonical.join("assets.lock"))
+                .ok()
+                .and_then(|s| AssetLock::from_ron(&s).ok())
+                .map_or((0, 0), |l| (l.assets.len(), l.total_bytes(None)));
+            found.push(DiscoveredProject {
+                root: canonical,
+                manifest,
+                locked_assets,
+                locked_bytes,
+            });
+        }
+    }
+    found.sort_by(|a, b| {
+        a.manifest
+            .name
+            .cmp(&b.manifest.name)
+            .then_with(|| a.root.cmp(&b.root))
+    });
+    found
+}
+
+/// Pull a sparse scene's locked assets into `project_dir` from `cache`.
+/// # Errors
+/// Returns [`HubError`] if `assets.lock` is missing/invalid or cache materialization fails.
+pub fn pull_project_scene(
+    project_dir: &Path,
+    scene_id: &str,
+    cache: &AssetCache,
+) -> Result<PullReport, HubError> {
+    let lock_path = project_dir.join("assets.lock");
+    let lock = AssetLock::from_ron(&fs::read_to_string(&lock_path)?)?;
+    Ok(cache.pull_scene(&lock, scene_id, project_dir)?)
+}
+
+/// Verify all locked assets in `project_dir` against `assets.lock`.
+/// # Errors
+/// Returns [`HubError`] if any asset is missing or fails SHA-256 verification.
+pub fn verify_project_assets(
+    project_dir: &Path,
+    scene_id: Option<&str>,
+) -> Result<usize, HubError> {
+    let lock_path = project_dir.join("assets.lock");
+    let lock = AssetLock::from_ron(&fs::read_to_string(&lock_path)?)?;
+    Ok(AssetCache::verify_workdir(&lock, project_dir, scene_id)?)
+}
+
+/// Inspect the shared `AssetCache` directory for object count and deduplicated byte footprint.
+#[must_use]
+pub fn summarize_cache(cache: &AssetCache) -> CacheSummary {
+    let mut summary = CacheSummary {
+        root: cache.root().to_path_buf(),
+        object_count: 0,
+        total_bytes: 0,
+    };
+    if let Ok(entries) = fs::read_dir(cache.root()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    summary.object_count += 1;
+                    summary.total_bytes += meta.len();
+                }
+            }
+        }
+    }
+    summary
+}
+
+fn validate_name(name: &str) -> Result<(), HubError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 80
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b' '))
+    {
+        return Err(HubError::InvalidProjectName);
+    }
+    Ok(())
+}
+
+fn validate_version(version: &str) -> Result<(), HubError> {
+    let trimmed = version.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(HubError::InvalidVersion(version.to_owned()));
+    }
+    Ok(())
+}
+
+fn atomic_write(path: &Path, contents: &str) -> Result<(), HubError> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, contents)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}

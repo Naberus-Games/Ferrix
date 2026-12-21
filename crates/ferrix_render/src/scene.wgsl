@@ -1,0 +1,269 @@
+struct Light {
+    pos_range: vec4f,
+    color_intensity: vec4f,
+}
+
+struct FrameUniforms {
+    view_projection: mat4x4f,
+    camera_pos: vec4f,
+    fog_color_density: vec4f,
+    ambient_color: vec4f,
+    spot_pos_range: vec4f,
+    spot_dir_inner: vec4f,
+    spot_color_intensity: vec4f,
+    spot_outer_pad: vec4f,
+    light_count: vec4u,
+    lights: array<Light, 8>,
+}
+
+struct ObjectUniforms {
+    model: mat4x4f,
+    normal_matrix: mat4x4f,
+    color_roughness: vec4f,
+    emissive_flags: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(1) @binding(0) var<uniform> obj: ObjectUniforms;
+
+struct VertexIn {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+}
+
+struct Varyings {
+    @builtin(position) clip: vec4f,
+    @location(0) world_pos: vec3f,
+    @location(1) world_normal: vec3f,
+    @location(2) local_pos: vec3f,
+}
+
+const PI: f32 = 3.14159265;
+
+fn hash3(p: vec3f) -> f32 {
+    var q = fract(p * 0.1031);
+    q = q + dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn value_noise(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n000 = hash3(i + vec3f(0.0, 0.0, 0.0));
+    let n100 = hash3(i + vec3f(1.0, 0.0, 0.0));
+    let n010 = hash3(i + vec3f(0.0, 1.0, 0.0));
+    let n110 = hash3(i + vec3f(1.0, 1.0, 0.0));
+    let n001 = hash3(i + vec3f(0.0, 0.0, 1.0));
+    let n101 = hash3(i + vec3f(1.0, 0.0, 1.0));
+    let n011 = hash3(i + vec3f(0.0, 1.0, 1.0));
+    let n111 = hash3(i + vec3f(1.0, 1.0, 1.0));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+fn fbm3(p: vec3f) -> f32 {
+    var sum = 0.0;
+    var amp = 0.5;
+    var freq = p;
+    for (var i = 0; i < 4; i = i + 1) {
+        sum = sum + amp * value_noise(freq);
+        freq = freq * 2.07 + vec3f(13.7, 7.3, 19.1);
+        amp = amp * 0.5;
+    }
+    return sum;
+}
+
+fn eval_ggx(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, roughness: f32, metallic: f32) -> vec3f {
+    let ndotl = max(dot(n, l), 0.0);
+    if ndotl <= 0.0 {
+        return vec3f(0.0);
+    }
+    let ndotv = max(dot(n, v), 0.001);
+    let h = normalize(l + v);
+    let ndoth = max(dot(n, h), 0.0);
+    let vdoth = max(dot(v, h), 0.0);
+
+    let a = roughness * roughness;
+    let a2 = max(a * a, 0.0004);
+    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    let d = a2 / (PI * denom * denom);
+
+    let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    let gv = ndotv / (ndotv * (1.0 - k) + k);
+    let gl = ndotl / (ndotl * (1.0 - k) + k);
+    let g = gv * gl;
+
+    let f0 = mix(vec3f(0.04), albedo, metallic);
+    let f = f0 + (vec3f(1.0) - f0) * pow(1.0 - vdoth, 5.0);
+
+    let spec = (d * g * f) / max(4.0 * ndotv * ndotl, 0.001);
+    let kd = (vec3f(1.0) - f) * (1.0 - metallic);
+    return (kd * albedo / PI + spec) * ndotl;
+}
+
+fn aces_tonemap(x: vec3f) -> vec3f {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3f(0.0), vec3f(1.0));
+}
+
+@vertex
+fn vs_main(v: VertexIn) -> Varyings {
+    let world = (obj.model * vec4f(v.position, 1.0)).xyz;
+    let normal = normalize((obj.normal_matrix * vec4f(v.normal, 0.0)).xyz);
+    return Varyings(
+        frame.view_projection * vec4f(world, 1.0),
+        world,
+        normal,
+        v.position,
+    );
+}
+
+@fragment
+fn fs_main(v: Varyings) -> @location(0) vec4f {
+    let is_grid = obj.emissive_flags.y > 0.5;
+    if is_grid {
+        let grid = v.world_pos.xz * 2.0;
+        let width = max(fwidth(grid), vec2f(0.0001));
+        let d = abs(fract(grid + 0.5) - 0.5) / width;
+        let line = 1.0 - smoothstep(0.0, 1.1, min(d.x, d.y));
+        let r2 = dot(v.world_pos.xz, v.world_pos.xz);
+        let fade = exp(-0.025 * r2);
+        let base = frame.fog_color_density.xyz * 0.65;
+        let grid_col = base + vec3f(0.035, 0.055, 0.085) * fade * (0.4 + line * 0.9);
+        return vec4f(grid_col, 1.0);
+    }
+
+    let base_n = normalize(v.world_normal);
+    let view_dir = normalize(frame.camera_pos.xyz - v.world_pos);
+    var albedo = obj.color_roughness.xyz;
+    var roughness = clamp(obj.color_roughness.w, 0.08, 0.98);
+    var metallic = 0.05;
+    var n = base_n;
+
+    // Procedural photorealistic concrete / wet-floor / wall seam micro-detail.
+    let emissive = obj.emissive_flags.x;
+    let sun_strength = frame.ambient_color.w;
+    if emissive < 0.1 {
+        let fine = fbm3(v.world_pos * 3.8);
+        let macro_n = fbm3(v.world_pos * 0.65 + vec3f(4.2, 1.7, 9.1));
+
+        // Perturb surface normal with procedural concrete grain.
+        let eps = 0.025;
+        let gx = fbm3((v.world_pos + vec3f(eps, 0.0, 0.0)) * 3.8) - fine;
+        let gy = fbm3((v.world_pos + vec3f(0.0, eps, 0.0)) * 3.8) - fine;
+        let gz = fbm3((v.world_pos + vec3f(0.0, 0.0, eps)) * 3.8) - fine;
+        let bump_strength = select(0.55, 0.18, sun_strength > 0.5);
+        n = normalize(base_n - vec3f(gx, gy, gz) * bump_strength);
+
+        // Concrete panel seams along walls & floor.
+        let seam_z = abs(fract(v.world_pos.z * 0.5 + 0.5) - 0.5);
+        let seam_y = abs(fract(v.world_pos.y * 0.65 + 0.5) - 0.5);
+        let seam_mask = smoothstep(0.0, 0.018, seam_z) * smoothstep(0.0, 0.022, seam_y);
+        albedo = albedo * (0.76 + 0.36 * fine) * (0.85 + 0.28 * macro_n);
+        albedo = albedo * mix(0.68, 1.0, seam_mask);
+
+        // Wet concrete floor puddles (glossy reflections in puddles, rough concrete around).
+        if base_n.y > 0.82 && v.world_pos.y < 0.25 {
+            let puddle = smoothstep(0.46, 0.64, macro_n);
+            roughness = mix(roughness, 0.10, puddle);
+            albedo = albedo * mix(1.0, 0.62, puddle);
+            n = normalize(mix(n, base_n, puddle * 0.92));
+        }
+
+        // Moisture & grime darkening near floor baseboards and ceiling corners.
+        if sun_strength < 0.5 {
+            let floor_grime = smoothstep(0.0, 0.65, v.world_pos.y);
+            let ceil_ao = smoothstep(3.25, 2.75, v.world_pos.y);
+            let corner_ao = mix(0.48, 1.0, floor_grime) * mix(0.62, 1.0, ceil_ao);
+            albedo = albedo * corner_ao;
+        }
+    }
+
+    // Ambient + optional studio key sun (0.0 in dark indoor horror scenes).
+    let key_dir = normalize(vec3f(-0.4, 0.85, 0.55));
+    let hemi = 0.5 + 0.5 * n.y;
+    var lit = albedo * frame.ambient_color.xyz * mix(0.45, 1.1, hemi);
+    if sun_strength > 0.001 {
+        lit = lit + eval_ggx(n, view_dir, key_dir, albedo, roughness, metallic)
+            * vec3f(1.1, 1.15, 1.25) * sun_strength;
+    }
+
+    // Focused realistic flashlight spotlight (dual-ring lens + hotspot + inverse-square falloff).
+    if frame.spot_color_intensity.w > 0.001 {
+        let to_spot = frame.spot_pos_range.xyz - v.world_pos;
+        let dist = length(to_spot);
+        let range = max(frame.spot_pos_range.w, 0.1);
+        if dist < range {
+            let ldir = to_spot / max(dist, 0.0001);
+            let spot_fwd = normalize(frame.spot_dir_inner.xyz);
+            let beam_cos = dot(-ldir, spot_fwd);
+            let outer_cos = frame.spot_outer_pad.x;
+            let inner_cos = frame.spot_dir_inner.w;
+            if beam_cos > outer_cos {
+                let spill = smoothstep(outer_cos, inner_cos, beam_cos);
+                let core = pow(clamp((beam_cos - outer_cos) / max(1.0 - outer_cos, 0.001), 0.0, 1.0), 5.0);
+                // Subtle dual-ring LED lens artifact.
+                let ring = exp(-pow((beam_cos - (inner_cos * 0.992)) * 45.0, 2.0)) * 0.16;
+                let ratio = dist / range;
+                let range_fade = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+                let atten = (range_fade * range_fade) / (0.65 + 0.24 * dist * dist);
+                let beam = (spill * 0.55 + core * 1.15 + ring) * frame.spot_color_intensity.w * atten;
+                let brdf = eval_ggx(n, view_dir, ldir, albedo, roughness, metallic);
+                // Subtle warm-to-cool shift from beam core to edge.
+                let beam_tint = mix(vec3f(0.86, 0.90, 1.0), frame.spot_color_intensity.xyz, core);
+                lit = lit + brdf * beam_tint * beam;
+            }
+        }
+    }
+
+    // Dynamic point lights (up to 8) with GGX PBR specular & reflections.
+    let count = min(frame.light_count.x, 8u);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let light = frame.lights[i];
+        let to_light = light.pos_range.xyz - v.world_pos;
+        let dist = length(to_light);
+        let range = max(light.pos_range.w, 0.1);
+        if dist < range {
+            let ldir = to_light / max(dist, 0.0001);
+            let ratio = dist / range;
+            let smooth_falloff = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+            let atten = (smooth_falloff * smooth_falloff) / (0.5 + 0.42 * dist * dist);
+            let radiance = light.color_intensity.xyz * light.color_intensity.w * atten;
+            lit = lit + eval_ggx(n, view_dir, ldir, albedo, roughness, metallic) * radiance;
+        }
+    }
+
+    // Emissive contribution.
+    lit = lit + albedo * emissive;
+
+    // Selection rim highlight in editor.
+    if obj.emissive_flags.z > 0.5 {
+        let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 2.5);
+        lit = lit + vec3f(0.25, 0.58, 1.0) * rim * 0.75;
+    }
+
+    // Volumetric distance fog + subtle flashlight dust haze in dark scenes.
+    let dist_cam = length(frame.camera_pos.xyz - v.world_pos);
+    let fog_density = frame.fog_color_density.w;
+    let fog_factor = clamp(1.0 - exp(-fog_density * dist_cam), 0.0, 1.0);
+    var fog_col = frame.fog_color_density.xyz;
+    if frame.spot_color_intensity.w > 0.001 && sun_strength < 0.5 {
+        let ray_dir = normalize(v.world_pos - frame.camera_pos.xyz);
+        let align = max(dot(ray_dir, normalize(frame.spot_dir_inner.xyz)), 0.0);
+        let dust_haze = pow(align, 14.0) * min(dist_cam * 0.055, 0.22) * frame.spot_color_intensity.w * 0.028;
+        fog_col = fog_col + frame.spot_color_intensity.xyz * dust_haze;
+    }
+    let fogged = mix(lit, fog_col, fog_factor);
+
+    // ACES filmic tone mapping for realistic highlight roll-off.
+    let mapped = aces_tonemap(fogged * 1.15);
+    return vec4f(mapped, 1.0);
+}

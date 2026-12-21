@@ -1,7 +1,11 @@
+#[cfg(feature = "blend")]
+mod blend;
+mod character;
 mod cursor;
 mod hud;
 mod pacing;
 mod profile;
+mod ui;
 use ferrix_core::prelude::*;
 use ferrix_render::upscale::{
     self, Backend, Spatial, UpscalerBackend, UpscalerConfig, UpscalerInputs,
@@ -29,6 +33,7 @@ use winit::{
 };
 
 enum Renderer {
+    Character(Box<character::Demo>),
     Forward(CubeRenderer),
     Visibility(Box<VisibilityRenderer>),
 }
@@ -43,6 +48,27 @@ impl Renderer {
         temporal: bool,
     ) -> Result<Self> {
         let lighting = std::env::args().any(|a| a == "--gi");
+        let mut args = std::env::args().skip(1);
+        let watching = std::env::args().any(|a| a == "--watch-blend");
+        if watching || args.any(|arg| matches!(arg.as_str(), "--character" | "--portrait")) {
+            if temporal || lighting || std::env::args().any(|a| a == "--visibility") {
+                return Err("character requires forward rendering".into());
+            }
+            let path = (!watching)
+                .then(|| args.next())
+                .flatten()
+                .filter(|p| !p.starts_with("--"));
+            return Ok(Self::Character(Box::new(character::Demo::new(
+                device,
+                format,
+                width,
+                height,
+                path.as_deref(),
+            )?)));
+        }
+        if std::env::args().any(|arg| arg == "--refit") {
+            return Err("--refit requires --character or --portrait".into());
+        }
         let renderer = if temporal {
             VisibilityRenderer::new_temporal(
                 device,
@@ -151,6 +177,7 @@ struct Preview {
     monitor: Option<winit::monitor::MonitorHandle>,
     profile: Option<profile::Profile>,
     hud: Option<hud::Hud>,
+    ui: Option<ui::Overlay>,
     cursor: cursor::SoftwareCursor,
     window: Arc<Window>,
     instance: wgpu::Instance,
@@ -308,24 +335,24 @@ impl Preview {
             s.config().input
         });
         let renderer = Renderer::new(&device, &queue, config.format, width, height, temporal)?;
-        let hud = (!std::env::args().any(|arg| arg == "--no-hud"))
+        let hud = (!std::env::args().any(|a| a == "--no-hud"))
             .then(|| hud::Hud::new(&device, config.format));
+        let ui = std::env::args()
+            .any(|a| a == "--ui")
+            .then(|| ui::Overlay::new(&device, config.format));
         let cursor = cursor::SoftwareCursor::new(&device, config.format);
         let monitor = window.current_monitor();
         let vsync = vsync_period(monitor.as_ref(), config.present_mode);
         let mut preview = Self {
             pacer: std::env::args()
-                .any(|arg| arg == "--pace")
+                .any(|a| a == "--pace")
                 .then(|| pacing::Pacer::new(vsync)),
             monitor,
             profile: profiling.then(|| {
-                profile::Profile::new(
-                    &device,
-                    matches!(renderer, Renderer::Visibility(_)),
-                    scaler.is_some(),
-                )
+                profile::Profile::new(&device, Self::pass_names(&renderer), scaler.is_some())
             }),
             hud,
+            ui,
             cursor,
             window,
             instance,
@@ -346,6 +373,24 @@ impl Preview {
             preview.set_cursor_capture(true, false);
         }
         Ok(preview)
+    }
+
+    fn pass_names(renderer: &Renderer) -> Vec<&'static str> {
+        match renderer {
+            Renderer::Forward(_) => vec!["forward"],
+            Renderer::Visibility(_) => vec!["visibility", "resolve"],
+            Renderer::Character(d) => {
+                let mut passes = vec!["skin"];
+                if d.renderer.hierarchy().is_some() {
+                    passes.push("refit");
+                }
+                passes.push("character");
+                if d.renderer.is_portrait() {
+                    passes.push("diffusion");
+                }
+                passes
+            }
+        }
     }
 
     fn reset_pacer(&mut self) {
@@ -384,6 +429,7 @@ impl Preview {
             output
         };
         match &mut self.renderer {
+            Renderer::Character(r) => r.renderer.resize(&self.device, width, height),
             Renderer::Forward(r) => r.resize(&self.device, width, height),
             Renderer::Visibility(r) => r.resize(&self.device, width, height),
         }
@@ -392,15 +438,22 @@ impl Preview {
     }
 
     fn encode_overlay(
-        hud: Option<&mut hud::Hud>,
-        cursor: &mut cursor::SoftwareCursor,
+        overlays: (
+            Option<&mut ui::Overlay>,
+            Option<&mut hud::Hud>,
+            &mut cursor::SoftwareCursor,
+        ),
         encoder: &mut wgpu::CommandEncoder,
-        queue: &wgpu::Queue,
+        gpu: (&wgpu::Device, &wgpu::Queue),
         view: &wgpu::TextureView,
-        size: [u32; 2],
-        scale_factor: f64,
+        viewport: ([u32; 2], f64),
     ) {
-        let [width, height] = size;
+        let (ui, hud, cursor) = overlays;
+        let (device, queue) = gpu;
+        let ([width, height], scale_factor) = viewport;
+        if let Some(ui) = ui {
+            ui.encode(device, queue, encoder, view, [width, height], scale_factor);
+        }
         let (hud, hud_slot) = match hud {
             Some(hud) => {
                 let slot = hud.prepare(queue, width, height, scale_factor);
@@ -448,6 +501,7 @@ impl Preview {
             Frame::Validation => return Err("surface validation failed".into()),
         };
         let acquired = start.map(|_| Instant::now());
+        let stride = profile.as_ref().map_or(0, |p| p.stride());
         let queries = profile.as_ref().and_then(|p| p.queries());
         let view = frame
             .texture
@@ -463,7 +517,8 @@ impl Preview {
         let color = self.scaler.as_ref().map_or(&view, |s| s.color());
         #[allow(clippy::cast_precision_loss)]
         let vp = ferrix_render::camera(self.config.width as f32 / self.config.height as f32);
-        match &self.renderer {
+        match &mut self.renderer {
+            Renderer::Character(r) => r.draw(&mut encoder, &self.queue, color, queries),
             Renderer::Forward(r) => {
                 r.encode_profiled(
                     &mut encoder,
@@ -492,24 +547,25 @@ impl Preview {
                     output: &view,
                     temporal: match &self.renderer {
                         Renderer::Visibility(r) => r.temporal_inputs(),
-                        Renderer::Forward(_) => None,
+                        Renderer::Forward(_) | Renderer::Character(_) => None,
                     },
                 },
                 queries.map(|(q, i)| wgpu::RenderPassTimestampWrites {
                     query_set: q,
-                    beginning_of_pass_write_index: Some(i + q.count() / FRAMES - 2),
-                    end_of_pass_write_index: Some(i + q.count() / FRAMES - 1),
+                    beginning_of_pass_write_index: Some(i + stride - 2),
+                    end_of_pass_write_index: Some(i + stride - 1),
                 }),
             )?;
         }
         Self::encode_overlay(
-            self.hud.as_mut(),
-            &mut self.cursor,
+            (self.ui.as_mut(), self.hud.as_mut(), &mut self.cursor),
             &mut encoder,
-            &self.queue,
+            (&self.device, &self.queue),
             &view,
-            [self.config.width, self.config.height],
-            self.window.scale_factor(),
+            (
+                [self.config.width, self.config.height],
+                self.window.scale_factor(),
+            ),
         );
         self.queue.submit([encoder.finish()]);
         let submitted = profile.as_ref().map(|_| Instant::now());
@@ -613,6 +669,35 @@ impl App {
         let Some(preview) = &mut self.preview else {
             return;
         };
+        #[cfg(feature = "blend")]
+        if let Renderer::Character(d) = &mut preview.renderer {
+            let size = preview
+                .scaler
+                .as_ref()
+                .map_or([preview.config.width, preview.config.height], |s| {
+                    s.config().input
+                });
+            if d.reload(&preview.device, size) {
+                preview.frames = 0;
+                if let Some(bench) = &mut self.benchmark {
+                    bench.previous = None;
+                    bench.samples.clear();
+                }
+                if let Some(profile) = &mut preview.profile {
+                    profile.reset();
+                }
+            }
+            if d.waiting() {
+                if (self.smoke || self.benchmark.is_some())
+                    && preview.start.elapsed() > Duration::from_secs(60)
+                {
+                    self.error = Some("timed out waiting for first Blender asset".into());
+                    events.exit();
+                    return;
+                }
+                preview.frames = 0;
+            }
+        }
         let before = preview.frames;
         if let Err(error) = preview.redraw() {
             self.error = Some(error);
@@ -775,6 +860,8 @@ impl ApplicationHandler for App {
                     events.exit();
                 } else if is_fullscreen_toggle(&event.logical_key, self.modifiers) {
                     preview.set_fullscreen(!preview.fullscreen);
+                } else if let Renderer::Character(demo) = &mut preview.renderer {
+                    demo.key(&event.logical_key);
                 }
             }
             WindowEvent::Focused(focused) => {
@@ -810,6 +897,21 @@ impl ApplicationHandler for App {
 }
 
 fn main() -> Result<()> {
+    for flag in ["--cook-blend", "--watch-blend"] {
+        let mut args = std::env::args();
+        if args.any(|a| a == flag) {
+            let path = args
+                .next()
+                .filter(|p| !p.starts_with("--"))
+                .ok_or("missing Blender source path")?;
+            #[cfg(not(feature = "blend"))]
+            return Err(format!("enable --features blend to use {flag} {path}").into());
+            #[cfg(feature = "blend")]
+            if flag == "--cook-blend" {
+                return blend::once(&path);
+            }
+        }
+    }
     let mut app = App {
         benchmark: std::env::args()
             .any(|a| a == "--bench-frames" || a == "--profile-frames")

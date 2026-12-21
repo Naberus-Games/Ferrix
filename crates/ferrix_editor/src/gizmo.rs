@@ -46,7 +46,6 @@ const WORLD_ICON: &[u8] = svg_tool_icon!(
 );
 const LOCAL_ICON: &[u8] = svg_tool_icon!("M12 3 4 7.5v9L12 21l8-4.5v-9ZM4 7.5 12 12l8-4.5M12 12v9");
 const SNAP_ICON: &[u8] = svg_tool_icon!("M4 8h16M4 16h16M8 4v16M16 4v16");
-const TOOL_LABELS: [&str; 3] = ["Move W", "Rotate E", "Scale R"];
 
 fn tool_icon(data: &'static [u8], color: u32) -> impl IntoElement {
     svg().data(data).size(px(14.)).text_color(rgb(color))
@@ -684,28 +683,10 @@ impl Editor {
     }
 
     pub fn overlay(&self, mut view: Div) -> Div {
-        let screen = self.screen();
-        for (id, t) in self.scene.world.query::<super::Transform>() {
-            if id == self.scene.cube {
-                continue;
-            }
-            if let Some(p) = screen.project(t.translation) {
-                view = view.child(
-                    div()
-                        .absolute()
-                        .left(px(p.x - 6.))
-                        .top(px(p.y - 6.))
-                        .size(px(12.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(rgb(0xf5_c2_6b))
-                        .bg(rgb(0x18_1e_28)),
-                );
-            }
-        }
         if self.playing.is_some() {
             return view;
         }
+        let screen = self.screen();
         let Some((state, label)) = self.gizmo_state(screen) else {
             return view;
         };
@@ -760,32 +741,79 @@ impl Editor {
         view
     }
 
+    fn toggle_button(
+        &self,
+        id: &'static str,
+        active: bool,
+        fill: u32,
+        tint: u32,
+        icon_bytes: &'static [u8],
+        label: &'static str,
+    ) -> gpui::Stateful<Div> {
+        let icon_color = if active {
+            tint
+        } else {
+            self.workspace.palette.muted
+        };
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .rounded(px(6.))
+            .px(px(9.))
+            .py(px(3.))
+            .text_size(px(12.))
+            .when(active, |s| s.bg(rgb(fill)).text_color(rgb(tint)))
+            .when(!active, |s| {
+                s.text_color(rgb(self.workspace.palette.muted))
+                    .hover(|s| s.bg(rgb(self.workspace.palette.border)))
+            })
+            .child(tool_icon(icon_bytes, icon_color))
+            .child(label)
+    }
+
     pub fn tools(&self, cx: &mut Context<Self>) -> Div {
-        let mut tools = div().flex().items_center().gap(px(3.));
+        let mut group = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(rgb(0x0c_0e_12))
+            .border_1()
+            .border_color(rgb(self.workspace.palette.border));
         let icons = [MOVE_ICON, ROTATE_ICON, SCALE_ICON];
+        let accent = self.workspace.palette.accent;
         for (((tool, key), label), icon_bytes) in Tool::ALL
             .into_iter()
             .zip(["W", "E", "R"])
-            .zip(TOOL_LABELS)
+            .zip(self.tool_labels.clone())
             .zip(icons)
         {
             let active = tool == self.controls.tool;
-            let color = if active { 0x6c_de_cc } else { 0xa1_ab_ba };
-            tools = tools.child(
+            let color = if active {
+                accent
+            } else {
+                self.workspace.palette.muted
+            };
+            group = group.child(
                 div()
                     .id(key)
                     .flex()
                     .items_center()
                     .gap(px(5.))
                     .cursor_pointer()
-                    .rounded(px(4.))
+                    .rounded(px(5.))
                     .px(px(8.))
-                    .py(px(4.))
+                    .py(px(3.))
                     .text_size(px(12.))
-                    .when(active, |s| {
-                        s.bg(rgb(0x21_40_3f)).text_color(rgb(0x6c_de_cc))
+                    .when(active, |s| s.bg(rgb(0x13_26_24)).text_color(rgb(accent)))
+                    .when(!active, |s| {
+                        s.text_color(rgb(self.workspace.palette.muted))
+                            .hover(|s| s.bg(rgb(self.workspace.palette.border)))
                     })
-                    .when(!active, |s| s.hover(|s| s.bg(rgb(0x32_37_42))))
                     .child(tool_icon(icon_bytes, color))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -797,56 +825,39 @@ impl Editor {
 
         // Divider + UE5 World/Local coordinate space toggle + Grid/Angle Snap toggle.
         let is_local = self.controls.space == Space::Local;
-        let space_col = if is_local { 0x6c_de_cc } else { 0xa1_ab_ba };
-        let snap_on = self.controls.snap;
-        let snap_col = if snap_on { YELLOW } else { 0xa1_ab_ba };
+        let space_btn = self
+            .toggle_button(
+                "coord-space",
+                is_local,
+                0x13_26_24,
+                accent,
+                if is_local { LOCAL_ICON } else { WORLD_ICON },
+                self.controls.space.name(),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.controls.space = this.controls.space.toggle();
+                cx.notify();
+            }));
+        let snap_btn = self
+            .toggle_button(
+                "snap-toggle",
+                self.controls.snap,
+                0x2d_26_14,
+                YELLOW,
+                SNAP_ICON,
+                "Snap",
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.controls.snap = !this.controls.snap;
+                cx.notify();
+            }));
 
-        tools
-            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(rgb(0x32_37_42)))
-            .child(
-                div()
-                    .id("coord-space")
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .cursor_pointer()
-                    .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_size(px(12.))
-                    .when(is_local, |s| {
-                        s.bg(rgb(0x21_40_3f)).text_color(rgb(0x6c_de_cc))
-                    })
-                    .when(!is_local, |s| s.hover(|s| s.bg(rgb(0x32_37_42))))
-                    .child(tool_icon(
-                        if is_local { LOCAL_ICON } else { WORLD_ICON },
-                        space_col,
-                    ))
-                    .child(self.controls.space.name())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.controls.space = this.controls.space.toggle();
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("snap-toggle")
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .cursor_pointer()
-                    .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_size(px(12.))
-                    .when(snap_on, |s| s.bg(rgb(0x3b_33_1c)).text_color(rgb(YELLOW)))
-                    .when(!snap_on, |s| s.hover(|s| s.bg(rgb(0x32_37_42))))
-                    .child(tool_icon(SNAP_ICON, snap_col))
-                    .child("Snap")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.controls.snap = !this.controls.snap;
-                        cx.notify();
-                    })),
-            )
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(group)
+            .child(space_btn)
+            .child(snap_btn)
     }
 }

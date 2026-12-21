@@ -14,7 +14,13 @@ all = "deny"
 pedantic = "deny"
 
 [dependencies]
+async-channel = { version = "2", optional = true }
+ron = { workspace = true, optional = true }
+serde_json = { version = "1", optional = true }
+toml = { version = "0.8", optional = true }
 ferrix_core.workspace = true
+ferrix_script.workspace = true
+ferrix_ui.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
 serde.workspace = true
@@ -34,6 +40,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = ["std", 
 [features]
 capture = ["editor", "gpui_platform/test-support", "gpui/test-support", "image/png"]
 editor = [
+    "dep:async-channel", "dep:ron", "dep:serde_json", "dep:toml",
     "dep:gpui",
     "dep:gpui_platform",
     "dep:image",

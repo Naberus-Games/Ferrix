@@ -7,7 +7,7 @@ pub const FRAMES: u32 = 600;
 pub const WARMUP: u64 = 120;
 
 struct Gpu {
-    queries: wgpu::QuerySet,
+    queries: Vec<wgpu::QuerySet>,
     results: wgpu::Buffer,
     passes: Vec<&'static str>,
 }
@@ -17,28 +17,36 @@ pub struct Profile {
     cpu: Vec<[f64; 4]>,
 }
 
+// Each complete block of 384 frames ends on a 256-byte resolve boundary.
+const BLOCK: u32 = 384;
 impl Profile {
-    pub fn new(device: &Device, visibility: bool, scale: bool) -> Self {
+    pub fn stride(&self) -> u32 {
+        self.gpu.as_ref().map_or(0, |g| {
+            u32::try_from(g.passes.len() * 2).expect("five passes")
+        })
+    }
+    pub fn new(device: &Device, mut passes: Vec<&'static str>, scale: bool) -> Self {
         let gpu = device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| {
-                let mut passes = if visibility {
-                    vec!["visibility", "resolve"]
-                } else {
-                    vec!["forward"]
-                };
                 if scale {
                     passes.push("upscale");
                 }
-                let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
-                    label: Some("Frame timings"),
-                    ty: wgpu::QueryType::Timestamp,
-                    count: FRAMES * u32::try_from(passes.len() * 2).expect("three passes"),
-                });
+                let total = FRAMES * u32::try_from(passes.len() * 2).expect("five passes");
+                let sets = FRAMES.div_ceil(BLOCK);
+                let queries = (0..sets)
+                    .map(|block| {
+                        device.create_query_set(&wgpu::QuerySetDescriptor {
+                            label: Some("Frame timings"),
+                            ty: wgpu::QueryType::Timestamp,
+                            count: (FRAMES - block * BLOCK).min(BLOCK) * (total / FRAMES),
+                        })
+                    })
+                    .collect();
                 let results = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Frame timestamps"),
-                    size: u64::from(queries.count()) * 8,
+                    size: u64::from(total) * 8,
                     usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 });
@@ -60,9 +68,12 @@ impl Profile {
 
     pub fn queries(&self) -> Option<(&wgpu::QuerySet, u32)> {
         self.gpu.as_ref().map(|g| {
+            let per_set = BLOCK as usize;
+            let set = &g.queries[self.cpu.len() / per_set];
             (
-                &g.queries,
-                u32::try_from(self.cpu.len()).expect("600 frames") * (g.queries.count() / FRAMES),
+                set,
+                u32::try_from(self.cpu.len() % per_set).expect("600 frames")
+                    * u32::try_from(g.passes.len() * 2).expect("five passes"),
             )
         })
     }
@@ -116,7 +127,11 @@ impl Profile {
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        encoder.resolve_query_set(&gpu.queries, 0..gpu.queries.count(), &gpu.results, 0);
+        let mut offset = 0;
+        for set in &gpu.queries {
+            encoder.resolve_query_set(set, 0..set.count(), &gpu.results, offset);
+            offset += u64::from(set.count()) * 8;
+        }
         encoder.copy_buffer_to_buffer(&gpu.results, 0, &buffer, 0, gpu.results.size());
         queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();

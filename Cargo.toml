@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ferrix_core", "examples/sandbox", "crates/ferrix_render", "examples/cube", "examples/showcase", "crates/ferrix_editor"]
+members = ["crates/ferrix_mcp", "crates/ferrix_core", "crates/ferrix_ui", "crates/ferrix_storage", "crates/ferrix_script", "crates/ferrix_hub", "crates/horror_kit", "examples/sandbox", "crates/ferrix_render", "examples/cube", "examples/showcase", "crates/ferrix_editor"]
 resolver = "3"
 
 [workspace.package]
@@ -25,6 +25,13 @@ thiserror = "2"
 tempfile = { version = "3", default-features = false }
 wide = "0.7.33"
 ferrix_core = { path = "crates/ferrix_core" }
+ferrix_ui = { path = "crates/ferrix_ui" }
+ferrix_storage = { path = "crates/ferrix_storage" }
+ferrix_script = { path = "crates/ferrix_script" }
+rhai = { version = "1.27", features = ["f32_float"] }
+sha2 = "0.10"
+taffy = { version = "0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
+zstd = { version = "0.14", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

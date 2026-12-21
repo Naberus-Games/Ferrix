@@ -1,0 +1,21 @@
+[package]
+name = "horror_kit"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = { workspace = true, features = ["derive"] }
+ferrix_core.workspace = true
+ferrix_render.workspace = true
+ferrix_script.workspace = true
+ferrix_ui.workspace = true
+glam.workspace = true
+pollster.workspace = true
+serde.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

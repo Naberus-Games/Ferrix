@@ -2,7 +2,10 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use ferrix_render::CubeRenderer;
+use ferrix_render::{
+    CubeRenderer,
+    scene::{SceneEnvironment, SceneLight, SceneObject, SceneRenderer},
+};
 use image::{Frame, RgbaImage};
 use std::time::{Duration, Instant};
 
@@ -66,7 +69,9 @@ pub enum TargetBackend {
 pub struct RenderTarget {
     color_texture: wgpu::Texture,
     render_view: wgpu::TextureView,
-    renderer: CubeRenderer,
+    pub(crate) renderer: CubeRenderer,
+    pub(crate) scene_renderer: SceneRenderer,
+    pub(crate) custom_shader: bool,
     backend: TargetBackend,
 }
 
@@ -107,12 +112,24 @@ impl RenderTarget {
         });
         let render_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let (renderer, prev_backend) = if let Some(mut old) = previous {
-            old.renderer.resize(device, width, height);
-            (old.renderer, Some(old.backend))
-        } else {
-            (CubeRenderer::new(device, format, width, height), None)
-        };
+        let (renderer, scene_renderer, custom_shader, prev_backend) =
+            if let Some(mut old) = previous {
+                old.renderer.resize(device, width, height);
+                old.scene_renderer.resize(device, width, height);
+                (
+                    old.renderer,
+                    old.scene_renderer,
+                    old.custom_shader,
+                    Some(old.backend),
+                )
+            } else {
+                (
+                    CubeRenderer::new(device, format, width, height),
+                    SceneRenderer::new(device, format, width, height),
+                    false,
+                    None,
+                )
+            };
 
         let backend = match mode {
             #[cfg(target_os = "macos")]
@@ -151,6 +168,8 @@ impl RenderTarget {
             color_texture,
             render_view,
             renderer,
+            scene_renderer,
+            custom_shader,
             backend,
         })
     }
@@ -159,23 +178,40 @@ impl RenderTarget {
         (self.color_texture.width(), self.color_texture.height())
     }
 
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        model: ferrix_core::prelude::Mat4,
+        objects: &[SceneObject],
+        lights: &[SceneLight],
+        env: SceneEnvironment,
+        camera_pos: ferrix_core::prelude::Vec3,
         view_projection: ferrix_core::prelude::Mat4,
     ) -> Result<DeliveredFrame, String> {
         let total_start = Instant::now();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        self.renderer.encode_with_camera(
-            &mut encoder,
-            queue,
-            &self.render_view,
-            model,
-            view_projection,
-        );
+        if self.custom_shader {
+            let models: Vec<_> = objects.iter().map(|o| o.model).collect();
+            self.renderer.encode_scene_with_camera(
+                &mut encoder,
+                queue,
+                &self.render_view,
+                &models,
+                view_projection,
+            );
+        } else {
+            self.scene_renderer.encode(
+                &mut encoder,
+                queue,
+                &self.render_view,
+                objects,
+                lights,
+                env,
+                camera_pos,
+                view_projection,
+            );
+        }
 
         match &mut self.backend {
             #[cfg(target_os = "macos")]

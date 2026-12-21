@@ -11,8 +11,10 @@ workspace = true
 [dependencies]
 ferrix_core.workspace = true
 wgpu.workspace = true
-bytemuck.workspace = true
+bytemuck = { workspace = true, features = ["derive"] }
 glam.workspace = true
 thiserror.workspace = true
 meshopt = "0.7"
 metis-rs = "0.1"
+gltf = { version = "1.4", default-features = false, features = ["utils", "extras"] }
+serde_json = "1"

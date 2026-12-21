@@ -471,6 +471,486 @@ Run `cargo run --release --locked -p showcase -- --smoke-test` to exercise all
 five modes, upscaler switches, resize, LOD stepping, ECS tier scaling and RON
 round-trip verification automatically.
 
+## M3.1 animated character
+
+```sh
+cargo run --release --locked -p cube -- --character
+cargo run --release --locked -p cube -- --character --smoke-test
+cargo run --release --locked -p cube -- --character --uncapped --bench-frames
+cargo run --release --locked -p cube -- --character --uncapped --profile-frames
+```
+
+![Courier rendered by the Metal GPU test](docs/courier.png)
+
+**Space** pauses playback. **W** blends between walking and idle over a third
+of a second. **S** toggles the smile. **Left/Right** select a morph and
+**Up/Down** change its weight in quarter steps. The terminal shows the name
+and manual weight. Automatic blinks and smiles take the maximum of the manual
+and animated weights for named `eyeBlinkLeft/Right` and `mouthSmileLeft/Right`
+targets. The [Courier generator](examples/cube/assets/rig.py) defines the 52
+custom controls. Run it with Python 3 to regenerate the bundled GLB.
+
+Pass a trusted, self-contained GLB immediately after `--character` to try
+another rig. The camera assumes a roughly two-unit-tall model standing at
+the origin facing +Z. The library also accepts glTF JSON with one supplied
+binary buffer through `Character::load`. This preview supports one skinned
+mesh with one indexed triangle primitive, normals, four joint influences,
+optional vertex colors and up to 64 position morphs. Match external facial
+coefficients to `morph_names()` from mesh `extras.targetNames`. The demo
+doesn't include a full ARKit rig, tracking input, textures or material import.
+
+The CPU samples the first two LINEAR or STEP translation, rotation and scale clips,
+blends local poses and writes joint matrices. A compute pass applies sparse
+morphs before skinning and writes the vertex buffer for the forward pass.
+The device needs compute and four storage bindings. Spatial upscaling works
+with this mode. Visibility, GI and temporal reconstruction remain separate.
+Use the release GPU test above for independent pose and facial pixel checks.
+When timestamps are available, profiling reports `skin` and `character`
+separately. Use uninstrumented runs to compare pacing.
+
+## M3.2 animated triangle hierarchy
+
+```sh
+cargo run --release --locked -p cube -- --character --refit --smoke-test
+cargo run --release --locked -p cube -- --character --refit --uncapped --bench-frames
+cargo run --release --locked -p cube -- --character --refit --uncapped --profile-frames
+```
+
+Use `--refit` to maintain a portable bottom-level acceleration structure
+(BLAS) for the animated mesh. Omit it to measure the same animation without
+maintenance. Both modes draw the same image. The preview has no ray-based
+visual effect. The pinned wgpu 31.0.1 backend issues full native builds even
+for `PreferUpdate`, so Ferrix uses its own compute BVH for in-place updates.
+Native hardware BLAS updates and hardware ray queries remain unverified.
+
+`CharacterRenderer::new_with_refit` partitions bind-pose triangles once by
+centroid, keeping the original raster index order intact. Each frame, skinning
+writes unprojected positions. The refit pass takes the bounds of up to eight
+triangles per leaf and merges up to four children per internal node. A group
+processes up to four levels per dispatch. Courier has 13,760 triangles, 1,720
+leaves and 2,295 nodes, requiring two dispatches. Resizing preserves the tree.
+
+After encoding, `hierarchy()` exposes storage buffers for software traversal.
+Start at `root`. Node indices below `leaves` reference consecutive triangles
+in the reordered u32 index buffer. Other nodes reference consecutive child
+nodes. Each 32-byte node stores lower XYZ, first index, upper XYZ and count.
+Read each position from the first float4 of a 48-byte skinned vertex.
+Consume buffers before encoding the next pose. The release GPU test checks
+every bound against the current geometry across poses, morphs and resize.
+
+Use the GPU `refit` timestamp pair for the 0.15 ms per-character target.
+Measure frame pacing separately with `--bench-frames`. Adding `--upscale`
+profiles four passes across two query sets, resolved after measurement.
+
+## M3.3 portrait materials
+
+```sh
+cargo run --release --locked -p cube -- --portrait
+cargo run --release --locked -p cube -- --portrait --refit --smoke-test
+cargo run --release --locked -p cube -- --portrait --refit --uncapped --bench-frames
+cargo run --release --locked -p cube -- --portrait --refit --uncapped --profile-frames
+```
+
+![Iris, the animated material study rendered on Metal](docs/iris.png)
+
+**Space** freezes the head turn and automatic pupil motion. **D** toggles
+screen-space skin diffusion and **H** toggles the hair highlights.
+**Up/Down** adjust pupil size manually. **P** resumes the timed dilation
+cycle. The cycle uses animation time and does not measure scene brightness.
+
+Iris is an original stylized portrait with 30,195 vertices and 54,832
+triangles. Regenerate the bundled asset with
+`python3 -B examples/cube/assets/portrait.py`. The preview uses the character
+skinning pipeline, optional portable refit and a separate static UV and
+material stream. Use `--portrait path/to/model.glb` or `Character::portrait`
+with the M3.1 single-primitive layout and the following extra attributes.
+
+| TEXCOORD_1.x per triangle | Material | TEXCOORD_0 |
+|---|---|---|
+| 0 | Opaque vertex color | Unused |
+| 1 | Skin | Unused |
+| 2 | Eye | Iris centered at (0, 0), radius 1, +V up |
+| 3 | Hair | U across strands, V along strands |
+
+The [material shader](crates/ferrix_render/src/character/portrait.wgsl)
+approximates refraction across the air, cornea and aqueous humor interfaces
+with a recessed procedural iris and wet highlights. Hair uses two shifted
+anisotropic lobes along the deformed strand direction. These materials use
+custom tags and opaque geometry. Standard glTF PBR textures, transparent hair
+cards and physically calibrated eye optics are outside this preview.
+
+The portrait pass resolves linear color and negative skin depth to RGBA16F.
+A [12-tap diffusion pass](crates/ferrix_render/src/character/diffuse.wgsl)
+combines a Gaussian core with a Cauchy tail. Red scatters farther than blue.
+Depth rejection limits bleeding across silhouettes and onto other materials.
+The pass runs before spatial upscaling and native-resolution overlays.
+Profiling exposes separate skinning, optional refit, raster, diffusion and
+optional upscale timings. The GPU test changes each control independently,
+checks unaffected regions and restores the original frame after resize.
+
+## M3.4 Blender cooking and live reload
+
+Save a trusted Blender project under the current workspace, for example
+`assets/hero.blend`. Start the preview from the workspace root.
+
+```sh
+cargo run --release --locked -p cube --features blend -- --watch-blend assets/hero.blend
+```
+
+Save edits in Blender with **Ctrl+S** or **Cmd+S**. The preview starts with
+Courier and switches to the imported mesh when the first upload is ready.
+Pass a directory instead of a file to import all nested Blender projects.
+The last successful import is displayed. Use a file to pin the preview to
+one source. Add `--portrait` for the M3.3 UV and material layout. This
+preview always enables the portable BVH. Spatial upscaling is supported.
+
+The optional `blend` feature uses headless Blender, tested with Blender
+5.2.3 LTS. Set `FERRIX_BLENDER` to the executable path to override the
+macOS app or `blender` on PATH. The worker disables automatic script execution
+and runs the bundled [exporter](tools/export_glb.py) in a separate process.
+Use trusted assets only. The exporter never saves the source project.
+
+- Use one visible mesh per project. Rigged meshes follow M3.1 limits.
+  Rigid meshes receive one temporary bone. Author at the preview scale,
+  roughly two units tall with the base at the origin. The exporter skips
+  Blender material graphs and exports active vertex colors. Shape keys are
+  controlled by the preview. Baked morph animation is disabled.
+- The worker polls modification time and size every 180 ms, waits for two
+  matching scans and ignores backup files and nested symlinks. It validates
+  the staged GLB, packs full-detail meshlets and prepares GPU buffers and
+  BVH topology before publication. The forward draw batches all meshlet
+  ranges into one index stream. The GLB cache stores the exported geometry,
+  not device-specific buffers. Each launch processes the selected sources.
+- A save during export invalidates the candidate. Failed imports keep the
+  previous cache and model. Fix the source and save again to retry. Removing
+  a source leaves its cached GLB on disk. A successful swap retains playback
+  time, material settings and matching named morph weights.
+- `--smoke-test` waits for an import, resizes and presents 120 frames.
+  `--bench-frames` and `--profile-frames` restart warm-up on each swap.
+  Measurements cover steady rendering after the swap. They exclude export
+  time and any frame hitch during the swap.
+
+For a one-time headless cook and a distribution archive, run both commands
+from the same workspace. Replace `assets` with the desired source subtree.
+
+```sh
+cargo run --release --locked -p cube --features blend -- --cook-blend assets
+python3 -B tools/bundle_assets.py assets target/assets.zip
+```
+
+The example above produces `.ferrix_cache/cooked/assets/hero.glb`. The
+[bundler](tools/bundle_assets.py) includes only matching GLBs, checks headers
+and timestamps, and excludes raw projects, backups and orphaned cache files.
+Extract the archive and use `--character assets/hero.glb` in the default build.
+The default build omits the watcher and Blender launcher.
+
+## M3.5 Blender MCP add-on
+
+Open a trusted project in Blender 5 in Object Mode. In the 3D View, press
+**N**, open **Ferrix** and click **Start MCP**. In a T3 Code session with
+the Ferrix Blender server enabled, try “List the visible Blender meshes”
+or “Create a two-unit crate at (0, 0, 1), bevel it by 0.04 and unwrap it
+at 60 degrees.” Review your edits before saving. **Stop MCP** ends access.
+Opening another file stops the connection. Only one local Blender session
+should listen at a time.
+
+The [stdio server](tools/blender/server.mjs) uses the MCP SDK. The Python
+add-on accepts bounded tool requests on a random IPv4 loopback port and
+validates a per-session token stored in the user's home directory. Any
+process running as that user can potentially read the token. Start only
+for trusted clients. There is no arbitrary Python or shell tool. Blender
+runs commands on its main thread. Baking and exporting can pause the UI.
+A client timeout does not roll back a command. Inspect the scene before retrying.
+
+| Tool suffix after `blender_` | Operation |
+|---|---|
+| `scene` | Inspect up to 100 visible meshes, modifiers, UVs and shape keys |
+| `primitive`, `mesh`, `transform` | Create a cube, sphere, cylinder or indexed mesh and set local transforms |
+| `modifier`, `remove_modifier`, `geometry_nodes` | Bevel, solidify, remove Ferrix-prefixed modifiers or add a face extrusion graph |
+| `unwrap`, `pack` | Mark angle seams, unwrap a new UV layer and pack active islands |
+| `bake` | Bake four-sample Cycles ambient occlusion into a packed 32–1024 px image |
+| `weights`, `facs` | Paint a named vertex group and offset its vertices to make a relative facial key, or set an existing key's value |
+| `export` | Export a selected mesh and its armature to a unique GLB in `.ferrix_exports` beside the saved project |
+
+The initial facial controls cover 15 named actions and require authored
+weights. The [schemas](tools/blender/ferrix_blender/tools.json) list all
+arguments. Direct GLB export uses Blender's exporter. For the M3.4 rigid
+skin conversion and live reload, save the single-mesh project with the
+watcher running. The add-on does not save the project for you.
+
+### Install or rebuild
+
+From the repository root, use Python 3 and Node 22.18+ with npm.
+
+```sh
+npm ci --prefix tools/blender --ignore-scripts
+python3 -B tools/blender/package.py
+node tools/blender/prop.three.ts ring
+```
+
+Install `target/ferrix_blender.zip` through Blender Preferences → Add-ons →
+Install from Disk and enable **Ferrix MCP**. Configure a project-scoped
+stdio MCP server named `ferrix_blender` with the absolute Node executable as
+its command and the absolute path to `tools/blender/server.mjs` as its single
+argument. Restart the client session to refresh tool discovery if needed.
+The [Three.js generator](tools/blender/prop.three.ts) prints `blender_mesh`
+arguments for `crate`, `drum`, `ring` or `ball`.
+
+Run `python3 -B tools/blender/smoke.py` with Blender on PATH or
+`FERRIX_BLENDER` set to the executable. Add `--window` for the interactive
+timer test. Both install the ZIP in a temporary profile, test an invalid
+token, exercise all tools through the SDK and check shutdown. Tested with
+Blender 5.2.3 and Node 26.13 on macOS.
+
+## M4.1 Native Ferrix MCP server
+
+Build the stdio server and run the transport and session tests from the repository root.
+
+```sh
+cargo build --release --locked -p ferrix_mcp
+cargo test --locked -p ferrix_mcp
+# Requires a working wgpu adapter
+cargo test --release --locked -p ferrix_mcp --test session -- --ignored
+```
+
+For T3 Code, register a project MCP server named `ferrix` with the absolute
+path to `target/release/ferrix_mcp` (`.exe` on Windows) as the command and
+the absolute project root as its sole argument. The root defaults to the
+working directory. Rebuild and restart the server after source changes.
+The server uses rmcp 0.10 for Rust 1.87 compatibility and negotiates the
+2025-03-26 protocol. It publishes schemars input schemas and checks typed
+requests and scene invariants before committing changes.
+
+Each process owns an independent sandbox world loaded from
+`.ferrix/sandbox.ron` or the bundled starter and cube prefab. Embedders can
+use `ferrix_mcp::Server::open` and `execute` directly. The GPUI editor reads
+saved changes on startup. Avoid simultaneous writers. Save checks for
+external changes before atomic replacement, without locking other processes.
+
+Start with `ecs_query` and pass the returned revision to each mutation.
+A failed batch leaves the world, revision and history intact. The following
+example assumes a fresh session.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `ecs_query` | `{"component":"velocity"}` | Entities in stable ID order. Optional exact ID, name and component filters combine. |
+| `ecs_apply_tx` | `{"revision":0,"operations":[{"op":"rename","id":2,"name":"Player"}]}` | One undoable batch of 1–128 edits. |
+| `playtest_step` | `{"revision":1,"ticks":30,"cube_velocity":[1,0,0]}` | Integrates velocity at 60 Hz for 1–600 ticks. The optional velocity persists. Physics and gameplay state machines are outside this sandbox. |
+| `ui_apply_tx` | `{"revision":2,"panels":[{"id":"bar","rect":[8,8,80,12],"rgb":[64,180,255]}]}` | Replaces the session overlay. Nested children use parent-relative pixel rectangles, unique IDs, 8 levels and 128 panels maximum. |
+| `viewport_inspect` | `{}` | Returns metadata and an on-demand 768×512 PNG of the grid, cube 2 and overlay. Other entities appear in metadata only. |
+| `scene_history` | `{"revision":3,"action":"undo"}` | Restores one previous state. Use `redo` with the next revision to restore the edit. |
+| `scene_diff_sync` | `{"action":"diff"}` | Shows changed entities with disk and runtime values. Use `save` or `reload` with the current revision for explicit synchronization. Only ECS data persists. |
+
+Edit operations include `spawn`, `despawn`, `rename`, `transform`, `velocity`
+and `remove_velocity`. Use positive JavaScript-safe integer scene IDs.
+Keep a named cube with a transform at ID 2. Transforms require translation,
+normalized XYZW rotation and scale. The session supports 4096 entities and
+nonblank names up to 256 UTF-8 bytes. Reload resets the tick counter.
+Undo changes memory only, so save explicitly to persist a reversal.
+
+## M4.2 Declarative editor UI and live WGSL hot reload
+
+The GPUI editor watches `.ferrix/` on a background thread for declarative
+workspace configuration and viewport shader overrides without blocking the
+frame loop.
+
+- **Workspace layout, palette and shortcuts**: place either
+  `.ferrix/editor.toml` or `.ferrix/editor.ron` (see
+  `crates/ferrix_editor/editor.toml` for the default schema). Partial files
+  merge over defaults. Invalid dimensions, out-of-range 24-bit RGB colors,
+  unknown fields, or invalid/duplicate shortcuts are rejected as a unit while
+  preserving the last valid workspace. Deleting the file restores defaults.
+- **Live WGSL viewport shader**: place `.ferrix/viewport.wgsl` containing
+  `vertex` and `fragment` entry points against the fixed `@group(0) @binding(0)`
+  uniform matrix binding. Compilation and wgpu validation run off the UI and
+  render threads. Invalid WGSL or incompatible bindings are rejected and keep
+  the current pipeline active; deleting `.ferrix/viewport.wgsl` restores the
+  built-in shader.
+
+Verify the editor workspace tests and GPU shader replacement/recovery test:
+
+```sh
+cargo test --locked -p ferrix_editor --features editor
+cargo test --release --locked -p cube --test gpu -- --ignored viewport_shader_replacement_and_recovery
+```
+
+## M4.3 Screen-space flexbox HUD (`ferrix_ui`)
+
+`crates/ferrix_ui` provides a standalone, editor-free 2D HUD runtime built on
+`taffy` 0.16.1 for flexbox layout and a single-pass instanced `wgpu 31` SDF
+vector renderer composited post-upscale at native display resolution (keeping
+Rust 1.87 compatibility and zero `unsafe` code; `vello 0.12.1` requires Rust
+1.89 and an older `wgpu`).
+
+- Declarative versioned `UiTree` with deterministic RON round-trips and
+  validation (node count, depth, unique IDs, finite styles).
+- `LayoutEngine` solves logical flexbox styles to physical pixels at the
+  display scale factor, propagates clip rectangles, and supports clipped
+  reverse-paint-order hit testing.
+- `UiRenderer` uploads triple-buffered instance rings and draws anti-aliased
+  rounded rectangles, borders, and clipped containers with `LoadOp::Load`
+  directly onto the native swapchain after spatial or temporal upscaling.
+
+Preview the HUD over an upscaled scene and run the layout and GPU tests:
+
+```sh
+cargo run --release --locked -p cube -- --upscale --ui
+cargo test --locked -p ferrix_ui
+cargo test --release --locked -p cube --test gpu -- --ignored ui_renders_crisp_post_upscale_at_native_resolution
+```
+
+## M4.4 Figma-style visual UI canvas (`ferrix_editor`)
+
+Switch the editor viewport header from **3D** to **UI Canvas** to visually edit
+`ferrix_ui::UiTree` layouts on an interactive 640×360 artboard:
+
+- **Direct manipulation & grid snapping**: drag any node body to reposition or
+  drag any of the 8 corner/edge handles to resize, snapping to an 8px grid
+  (hold Ctrl/Cmd while dragging to invert snapping, right-click or Escape to
+  cancel).
+- **Margin anchors & constraint-based sizing**: toggle horizontal (`Left`,
+  `Right`, `Stretch`) and vertical (`Top`, `Bottom`, `Stretch`) margin anchors
+  with live parent-edge guide lines, switch Width/Height between fixed `px` and
+  parent `%` constraints without jumping visual bounds, adjust corner radius,
+  toggle child clipping, and add/delete panels with full undo/redo.
+- **Direct RON / JSON synchronization**: **Sync RON/JSON** (or `Ctrl/Cmd+S` in
+  UI Canvas mode) atomically writes `.ferrix/hud.ron` and `.ferrix/hud.json`.
+  The background workspace watcher hot-reloads external edits to either file
+  without blocking the frame loop, rejecting malformed trees while preserving
+  the active canvas.
+
+## M5.1 Sub-10 GB storage pipeline & `assets.lock` (`ferrix_storage`)
+
+`crates/ferrix_storage` implements Ferrix's content-addressed asset cache,
+deterministic `assets.lock` manifest, and binary compression codecs (Rust 1.87+,
+`unsafe_code = "forbid"`, zero GPU or editor dependencies):
+
+- **Deterministic `assets.lock` & SHA-256 hardlink cache**: `AssetLock` stores
+  sorted `BTreeMap` entries with SHA-256 checksums, byte sizes, format tags, and
+  scene tags. `AssetCache` deduplicates immutable blobs under
+  `~/.cache/ferrix_assets/<sha256>` via zero-copy filesystem hardlinks (falling
+  back to copy across filesystems) and supports sparse scene-level pulling
+  (`pull --scene <scene_id>`) and working-tree checksum verification.
+- **Geometry & skeletal animation compression**: cluster-local 16-bit quantized
+  positions, 8-bit octahedral normals/tangents, byte-grouped lane transposition,
+  Smallest-Three 32-bit quaternions, tolerance-based keyframe reduction, and
+  Zstandard stream compression.
+
+Run the storage tests and codec compression benchmark:
+
+```sh
+cargo test --locked -p ferrix_storage
+cargo run --release --locked -p ferrix_storage -- bench-pack
+```
+
+## M5.2 Ferrix Hub launcher & CLI (`ferrix_hub`)
+
+`crates/ferrix_hub` provides both a headless `ferrix` CLI (Rust 1.87+,
+`unsafe_code = "forbid"`, zero `gpui` deps) and an opt-in GPUI 0.3.0 desktop
+launcher (`--features hub`):
+
+- Project scaffolding (`ferrix new`), local workspace discovery (`ferrix list`),
+  and atomic `.ferrix/project.ron` engine version pinning (`ferrix pin`).
+- Sparse scene asset pulling and SHA-256 verification backed by `ferrix_storage`
+  (`ferrix assets pull --project <dir> --scene <id>`, `ferrix assets verify`,
+  `ferrix cache status`).
+- Non-secret GitHub CLI (`gh`) auth detection and Blender AI MCP Add-on
+  detection/installation.
+- Desktop launcher with Projects, Asset Cache, and Toolchains & MCP tabs,
+  editor launch, and `--smoke-test`:
+
+```sh
+cargo test --locked -p ferrix_hub
+cargo run --release --locked -p ferrix_hub --features hub --bin ferrix_hub
+```
+
+## M5.3 Horror vertical slice (`horror_kit`)
+
+`crates/horror_kit` is a standalone vertical-slice game crate built strictly on
+`ferrix_core`, `ferrix_render`, and `ferrix_ui` with zero `gpui`,
+`ferrix_editor`, `ferrix_mcp`, or `ferrix_hub` dependencies:
+
+- **120 Hz ECS gameplay simulation**: first-person corridor movement with
+  head-bob, sprint stamina drain/recovery, flashlight battery drain and
+  low-battery flicker, and view-cone interactables (battery cell pickup and
+  emergency fuse box), decoupled from uncapped rendering.
+- **Corridor renderer**: procedural architectural corridor with 4× MSAA,
+  exponential height + distance atmospheric fog, dynamic flashlight frustum
+  with volumetric beam scatter, and a pulsing emergency red beacon.
+- **Post-upscale `ferrix_ui` HUD**: native-resolution battery meter, stamina
+  meter, and dynamic interaction reticle composited after optional `--upscale`.
+
+Controls: click window to capture mouse look (or `Arrow keys` look, `Tab`/`Esc`
+release cursor), `WASD` move, `Shift` sprint, `F` toggle flashlight, `E`
+interact, `Escape` (when cursor released) quit.
+
+```sh
+cargo run --release --locked --no-default-features -p horror_kit -- --upscale
+cargo test --locked -p horror_kit
+```
+
+## M6.1 Lit PBR Scene Editor, 1:1 Live Play Mode, `.fx` Scripting & Built-In Code Editor
+
+Ferrix now unifies the editor viewport, playable runtime, UI Canvas, and
+Godot-style scripting into a single live authoring workflow:
+
+- **Lit PBR `SceneRenderer` (`crates/ferrix_render/src/scene.rs`)**:
+  - Multi-primitive rendering (**Box**, **Plane**, **Cylinder**, **Sphere**)
+    with Cook-Torrance GGX PBR, ACES filmic tone mapping, procedural
+    poured-concrete grain, panel seams, contact AO, and glossy wet-floor
+    puddles.
+  - Up to **8 dynamic point lights**, a focused dual-ring **flashlight
+    spotlight** (`SceneSpotlight`), and exponential volumetric distance fog.
+  - Preserves custom `.ferrix/viewport.wgsl` hot reload automatically when an
+    override shader is present.
+- **1:1 Live Play Mode & Grounded 120 Hz FPS Controller (`horror_kit --scene`)**:
+  - Clicking **Play** in **Ferrix Editor** or **Ferrix Hub** launches your
+    project's exact `.ferrix/sandbox.ron` scene and `.ferrix/hud.ron` UI Canvas
+    using the same `SceneRenderer` and post-upscale `ferrix_ui` compositor.
+  - Grounded 120 Hz player controller with gravity, Spacebar jump, sprint
+    stamina, walk/sprint head-bob, per-axis solid AABB wall/pillar/floor
+    collision (no flying or clipping), immediate mouse look, and `F` focused
+    flashlight cone.
+  - Live 1-second hot reload for `.ferrix/sandbox.ron`, `.ferrix/hud.ron`, and
+    attached `.fx` scripts while Play Mode is running.
+- **Godot-Style `.fx` Scripting Engine & LSP (`crates/ferrix_script`)**:
+  - Full Turing-complete scripting language powered by Rhai (`f32_float`,
+    `unsafe_code = "forbid"`, Rust 1.87+ compatible) with pre-compiled AST
+    execution at 120 Hz.
+  - Lifecycle hooks (`fn _ready(node)` and `fn _process(node, dt)`) with direct
+    `node.*` transform, material, light, time, player distance, and pickup
+    APIs plus math helpers (`sin`, `cos`, `abs`, `clamp`, `lerp`).
+  - Built-in LSP module (`ferrix_script::lsp`) providing structured line/column
+    diagnostics, context-aware completions (`node.`, hooks, math, user symbols),
+    hover signatures, and document symbol outlines.
+- **Modern Editor Shell & Built-In VS Code/Godot-Style Code Editor (`crates/ferrix_editor`)**:
+  - Top bar organized as **`Scene | UI | Code`** workspace tabs with a
+    dedicated **`Play / Stop`** transport button.
+  - Collapsible `res://` **Assets** folder tree (`assets/`, `scripts/`,
+    `scenes/`) with `+ Dir`, `+ Prefab`, `+ Script`, drag-and-drop placement
+    into the 3D viewport, live external refresh, and right-click context menus.
+  - Editable **Transform**, **Material** (shape, color swatches, emissive),
+    **Point Light** (intensity, range), and **Script** (presets + `.fx` files)
+    components in the Inspector, plus `F2` rename, full entity deletion (no
+    forced cube), trackpad orbit/pan/zoom, and Fly Camera mode.
+  - Multi-tab **Code** editor with inline ghost-text autocomplete +
+    cursor-anchored dropdown (`Tab`), per-tab Undo/Redo (`Cmd+Z`/`Cmd+Shift+Z`),
+    **Revert**, Find (`Cmd+F`), toggle comment (`Cmd+/`), duplicate/delete/move
+    lines, auto-closing brackets, inline error highlighting, clickable `fn`
+    outline chips, and an **API Docs** drawer.
+- **Modern Ferrix Hub (`crates/ferrix_hub`)**:
+  - Distinct templates (**Empty Workspace**, **Starter 3D**, and **Horror
+    Vertical Slice** with a 15-entity lit 3D corridor and editable
+    `scripts/battery_pickup.fx` + `scripts/beacon_flicker.fx`).
+  - Automatic 1-second external filesystem refresh and compact **`Open` + `···`**
+    project menus (Play, Rename, Show in Finder/Explorer, Pin Engine Version,
+    two-step Delete).
+
+```sh
+cargo test --locked -p ferrix_script
+cargo run --release --locked -p ferrix_hub --features hub --bin ferrix_hub
+```
+
 ## Roadmap
 
 M0.1 covers workspace tooling and CI. M0.2 covers the initial ECS. M0.3 adds
@@ -483,6 +963,27 @@ pacing benchmarks and runtime binary isolation checks. M2.1 adds CPU meshlet coo
 and the LOD DAG. M2.2 adds the opt-in visibility buffer preview. M2.3 adds the
 ground lighting preview. M2.4 adds backend selection and portable spatial
 and temporal upscaling. Vendor SDK integration and hardware ray validation remain pending.
+M3.1 adds compute skinning, clip blending and facial morphs in the character preview.
+M3.2 adds an opt-in portable compute refit for skinned triangles.
+M3.3 adds screen-space skin diffusion, refractive eyes and anisotropic hair
+in the portrait preview.
+M3.4 adds opt-in headless Blender cooking, live preview reload and GLB-only bundling.
+M3.5 adds the Blender MCP authoring tools and Three.js blockout generator.
+M4.1 adds native MCP sandbox transactions, inspection and fixed-step playtests.
+M4.2 adds declarative TOML/RON editor workspaces and live WGSL viewport shader hot reload.
+M4.3 adds the `ferrix_ui` flexbox layout engine and post-upscale instanced SDF HUD renderer.
+M4.4 adds the Figma-style visual UI canvas in `ferrix_editor` with grid snapping, margin anchors, `%`/`px` constraints and live RON/JSON sync.
+M5.1 adds `ferrix_storage` with deterministic `assets.lock`, SHA-256 hardlink deduplication, sparse scene pulling, and quantized geometry/animation Zstd codecs.
+M5.2 adds `ferrix_hub` with the headless `ferrix` CLI and opt-in GPUI desktop launcher for project scaffolding, engine version pinning, sparse asset sync, and Blender MCP setup.
+M5.3 adds the standalone `horror_kit` vertical slice (120 Hz ECS simulation, atmospheric fog, dynamic flashlight frustum, and post-upscale `ferrix_ui` HUD with zero editor/MCP symbols).
+M6.1 adds the lit GGX PBR `SceneRenderer` with spotlights and wet-concrete procedural detail, 1:1 live `--scene` + `.ferrix/hud.ron` Play Mode with grounded AABB FPS collision, `ferrix_script` Godot-style `.fx` scripting + LSP, collapsible `res://` asset tree, and the built-in multi-tab VS Code/Godot-style Code Editor with inline autocomplete.
+
+### Next Planned Milestones (Godot / Unreal / Unity Feature Parity)
+- **M6.2 — 3D Assets, PBR Textures & Real-Time Shadows**: arbitrary `.glb` mesh and albedo/normal/ORM texture loading plus real-time directional/spot/point shadow maps inside the Editor and Play Mode.
+- **M6.3 — Full 3D Physics (`rapier3d`)**: rigid bodies, capsules, raycasts, trigger volumes, joints, and physics callbacks exposed to `.fx` scripts.
+- **M6.4 — 3D Spatial Audio (`kira`)**: spatialized 3D sound emitters, ambient reverb zones, footsteps, and script-triggered audio playback.
+- **M6.5 — TrueType/MSDF Fonts (`glyphon`) & Interactive UI**: crisp text labels, buttons, sliders, and menus in `ferrix_ui` and the UI Canvas.
+- **M6.6 — Scene Hierarchy, Animation Timeline, Gamepads (`gilrs`), NavMesh AI & Export Packaging**: parent-child transforms, editor animation/cutscene sequencer, controller mapping, pathfinding, and one-click desktop/mobile export bundles.
 
 - [Architecture and design specification](docs/architecture.pdf)
 - [Engine and editor implementation plan](docs/implementation-plan.pdf)

@@ -1,10 +1,14 @@
 //! Ferrix's desktop scene preview. All authoring dependencies stay in this binary.
+mod canvas;
+mod canvas_ui;
+mod code_editor;
 mod editing;
 mod gizmo;
 mod surface;
 mod transform;
 mod ui;
 mod viewport;
+mod workspace;
 
 use ferrix_core::prelude::{Name, Quat, SceneId, SceneRegistry, Transform, Vec3, World};
 use gpui::{
@@ -13,6 +17,9 @@ use gpui::{
 };
 use std::{
     cell::RefCell,
+    collections::HashSet,
+    path::{Path, PathBuf},
+    process::{Child, Command},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -28,9 +35,131 @@ const BENCH_SAMPLES: usize = 300;
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Velocity(Vec3);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum MeshShape {
+    #[default]
+    Box,
+    Plane,
+    Cylinder,
+    Sphere,
+}
+
+impl MeshShape {
+    pub const ALL: [Self; 4] = [Self::Box, Self::Plane, Self::Cylinder, Self::Sphere];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Box => "Box",
+            Self::Plane => "Plane",
+            Self::Cylinder => "Cylinder",
+            Self::Sphere => "Sphere",
+        }
+    }
+
+    #[must_use]
+    pub const fn to_primitive(self) -> ferrix_render::scene::PrimitiveShape {
+        match self {
+            Self::Box => ferrix_render::scene::PrimitiveShape::Box,
+            Self::Plane => ferrix_render::scene::PrimitiveShape::Plane,
+            Self::Cylinder => ferrix_render::scene::PrimitiveShape::Cylinder,
+            Self::Sphere => ferrix_render::scene::PrimitiveShape::Sphere,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Visual {
+    pub shape: MeshShape,
+    pub color: [f32; 3],
+    pub roughness: f32,
+    pub emissive: f32,
+}
+
+impl Default for Visual {
+    fn default() -> Self {
+        Self {
+            shape: MeshShape::Box,
+            color: [0.22, 0.62, 0.88],
+            roughness: 0.42,
+            emissive: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PointLight {
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 0.90, 0.78],
+            intensity: 3.5,
+            range: 12.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ScriptKind {
+    #[default]
+    Spin,
+    Bob,
+    Flicker,
+    Patrol,
+    Pickup,
+    Custom,
+}
+
+impl ScriptKind {
+    pub const ALL: [Self; 6] = [
+        Self::Spin,
+        Self::Bob,
+        Self::Flicker,
+        Self::Patrol,
+        Self::Pickup,
+        Self::Custom,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spin => "Spin",
+            Self::Bob => "Bob",
+            Self::Flicker => "Flicker",
+            Self::Patrol => "Patrol",
+            Self::Pickup => "Pickup",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Script {
+    pub kind: ScriptKind,
+    pub speed: f32,
+    pub amplitude: f32,
+    pub file: String,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            kind: ScriptKind::Spin,
+            speed: 45.0,
+            amplitude: 0.25,
+            file: String::new(),
+        }
+    }
+}
+
 struct Scene {
     world: World,
-    cube: ferrix_core::Entity,
+    cube: Option<ferrix_core::Entity>,
 }
 
 impl Scene {
@@ -44,14 +173,76 @@ impl Scene {
         world
             .get::<Transform>(cube)
             .ok_or("Missing cube transform")?;
-        Ok(Self { world, cube })
+        Ok(Self {
+            world,
+            cube: Some(cube),
+        })
     }
+
+    pub fn first_entity(&self) -> Option<ferrix_core::Entity> {
+        if let Some(c) = self.cube
+            && self.world.get::<Transform>(c).is_some()
+        {
+            return Some(c);
+        }
+        let mut items: Vec<_> = self.world.query::<SceneId>().collect();
+        items.sort_by_key(|(_, id)| **id);
+        items
+            .into_iter()
+            .find(|(e, _)| self.world.get::<Transform>(*e).is_some())
+            .map(|(e, _)| e)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProjectTemplateKind {
+    Empty,
+    Starter,
+    HorrorSlice,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AssetKind {
+    Folder,
+    Prefab,
+    Scene,
+    Script,
+    Model,
+    Shader,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: AssetKind,
+    pub depth: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Selection {
     Entity(ferrix_core::Entity),
-    Asset(&'static str),
+    Asset(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LeftTab {
+    Scene,
+    Assets,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ContextTarget {
+    Entity(ferrix_core::Entity),
+    Asset(usize),
+    SceneEmpty,
+}
+
+#[derive(Clone)]
+pub struct ContextMenu {
+    pub position: Point<Pixels>,
+    pub target: ContextTarget,
 }
 
 enum ViewportDisplay {
@@ -131,11 +322,35 @@ impl Bench {
     }
 }
 
+#[allow(clippy::struct_excessive_bools, clippy::struct_field_names)] // Independent UI toggles.
 struct Editor {
+    project_root: PathBuf,
+    project_name: gpui::SharedString,
+    project_template: ProjectTemplateKind,
+    asset_dir: PathBuf,
+    expanded_dirs: HashSet<PathBuf>,
+    assets: Vec<AssetEntry>,
+    dragging_asset: Option<(usize, Point<Pixels>)>,
+    last_scene_mtime: Option<std::time::SystemTime>,
+    workspace: workspace::Workspace,
+    tool_labels: [gpui::SharedString; 3],
+    canvas: canvas::Canvas,
+    canvas_mode: bool,
+    code_mode: bool,
+    code_editor: code_editor::CodeEditor,
+    left_tab: LeftTab,
+    context_menu: Option<ContextMenu>,
+    renaming_entity: Option<(ferrix_core::Entity, String)>,
+    fly_mode: bool,
+    fly_keys: HashSet<String>,
+    fly_drag: Option<Point<Pixels>>,
+    orbit_drag: Option<Point<Pixels>>,
+    last_fly_tick: Option<Instant>,
+    game_process: Option<Child>,
     scene: Scene,
     controls: editing::Controls,
     extent: glam::Vec2,
-    selection: Selection,
+    selection: Option<Selection>,
     focus: FocusHandle,
     viewport: Viewport,
     display: Option<ViewportDisplay>,
@@ -154,7 +369,123 @@ struct Editor {
     gizmo_cache: Rc<RefCell<gizmo::GizmoCache>>,
 }
 
+impl Drop for Editor {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.game_process.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 impl Editor {
+    pub fn ferrix_dir(&self) -> PathBuf {
+        self.project_root.join(".ferrix")
+    }
+
+    pub fn poll_game(&mut self) {
+        if let Some(child) = &mut self.game_process
+            && let Ok(Some(_)) = child.try_wait()
+        {
+            self.game_process = None;
+            self.controls.notice = "Game exited".into();
+        }
+    }
+
+    pub fn is_play_active(&self) -> bool {
+        self.game_process.is_some()
+    }
+
+    pub fn auto_save_hud(&mut self) {
+        if self.smoke.is_some() || self.bench.is_some() {
+            return;
+        }
+        let dir = self.ferrix_dir();
+        let _ = self.canvas.save_sync(&dir);
+    }
+
+    pub fn toggle_play_game(&mut self) {
+        self.poll_game();
+        if let Some(mut child) = self.game_process.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.controls.notice = "Stopped Play Mode".into();
+            return;
+        }
+        self.auto_save_scene();
+        self.auto_save_hud();
+        let scene_path = self.ferrix_dir().join("sandbox.ron");
+        let horror = self.project_template == ProjectTemplateKind::HorrorSlice;
+        let res = if let Some(bin) = find_workspace_bin("horror_kit") {
+            let mut cmd = Command::new(bin);
+            cmd.arg("--upscale").arg("--scene").arg(&scene_path);
+            if horror {
+                cmd.arg("--horror");
+            }
+            cmd.spawn()
+        } else {
+            let mut cmd = Command::new("cargo");
+            cmd.args([
+                "run",
+                "--release",
+                "--no-default-features",
+                "-p",
+                "horror_kit",
+                "--",
+                "--upscale",
+                "--scene",
+            ]);
+            cmd.arg(&scene_path);
+            if horror {
+                cmd.arg("--horror");
+            }
+            cmd.spawn()
+        };
+        match res {
+            Ok(child) => {
+                self.game_process = Some(child);
+                self.controls.notice =
+                    "Play Mode running (live 1:1 scene — edits auto-reload)".into();
+            }
+            Err(err) => {
+                self.controls.notice = format!("Play launch failed: {err}");
+            }
+        }
+    }
+
+    fn step_fly_camera(&mut self) -> bool {
+        let active = (self.fly_mode || self.fly_drag.is_some()) && !self.canvas_mode;
+        if !active || self.fly_keys.is_empty() {
+            self.last_fly_tick = None;
+            return false;
+        }
+        let now = Instant::now();
+        let dt = self
+            .last_fly_tick
+            .replace(now)
+            .map_or(1.0 / 60.0, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32()
+            })
+            .min(0.05);
+        let axis = |pos: &str, neg: &str| {
+            f32::from(u8::from(self.fly_keys.contains(pos)))
+                - f32::from(u8::from(self.fly_keys.contains(neg)))
+        };
+        let fwd = axis("w", "s");
+        let right = axis("d", "a");
+        let up = axis("e", "q");
+        if fwd != 0.0 || right != 0.0 || up != 0.0 {
+            let speed = if self.fly_keys.contains("shift") {
+                9.5
+            } else {
+                4.2
+            };
+            self.camera.fly_move(fwd, right, up, speed * dt);
+            return true;
+        }
+        false
+    }
+
     fn rotation(&self) -> f32 {
         self.angle
             + self
@@ -270,7 +601,7 @@ impl Editor {
 
     fn smoke_settle(
         &mut self,
-        request: Request,
+        request: &Request,
         model: Transform,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -358,7 +689,7 @@ impl Editor {
     fn present_frame(
         &mut self,
         delivered: DeliveredFrame,
-        request: Request,
+        request: &Request,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -386,17 +717,30 @@ impl Editor {
         )
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
     fn update_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll_game();
+        let flying = self.step_fly_camera();
         let size = window.viewport_size();
+        let layout = self.workspace.layout;
         let width = (f32::from(size.width)
-            - if self.panels {
-                self.left + self.right + 2. * ui::DIVIDER
+            - self.left_offset()
+            - 6.
+            - if self.panels && layout.inspector {
+                self.right + ui::DIVIDER + 10.
             } else {
-                0.0
+                0.
             })
         .max(64.);
-        let height = (f32::from(size.height) - ui::CHROME).max(64.);
+        let height = (f32::from(size.height)
+            - self.top_offset()
+            - 10.
+            - if layout.status { 28. } else { 0. })
+        .max(64.);
         self.extent = glam::vec2(width, height);
         let scale = window.scale_factor().min(1920. / width).min(1440. / height);
         let (w, h) = match self.viewport.mode {
@@ -415,29 +759,113 @@ impl Editor {
                 (w, h)
             }
         };
-        let mut model = *self
+        let spin = self.rotation();
+        let active_entity = match self.selection {
+            Some(Selection::Entity(id)) if self.scene.world.get::<Transform>(id).is_some() => {
+                Some(id)
+            }
+            _ => self.scene.first_entity(),
+        };
+        let mut ordered: Vec<_> = self
             .scene
             .world
-            .get::<Transform>(self.scene.cube)
-            .expect("validated cube");
-        model.rotation = Quat::from_rotation_y(self.rotation()) * model.rotation;
+            .query::<SceneId>()
+            .filter_map(|(id, sid)| {
+                self.scene
+                    .world
+                    .get::<Transform>(id)
+                    .copied()
+                    .map(|t| (id, sid.0, t))
+            })
+            .collect();
+        ordered.sort_by_key(|(_, sid, _)| *sid);
+        let mut model_tf = Transform::IDENTITY;
+        let mut objects = Vec::with_capacity(ordered.len());
+        let mut lights = Vec::new();
+        for (id, _, mut m) in ordered {
+            if Some(id) == self.scene.cube && spin != 0.0 {
+                m.rotation = Quat::from_rotation_y(spin) * m.rotation;
+            }
+            if Some(id) == active_entity {
+                model_tf = m;
+            }
+            let light = self.scene.world.get::<PointLight>(id).copied();
+            if let Some(l) = light {
+                lights.push(ferrix_render::scene::SceneLight {
+                    position: m.translation.to_array(),
+                    range: l.range,
+                    color: l.color,
+                    intensity: l.intensity,
+                });
+            }
+            let visual = self.scene.world.get::<Visual>(id).copied();
+            if let Some(vis) = visual {
+                objects.push(ferrix_render::scene::SceneObject {
+                    model: m.matrix(),
+                    color: vis.color,
+                    roughness: vis.roughness,
+                    emissive: vis.emissive,
+                    shape: vis.shape.to_primitive(),
+                    selected: Some(id) == active_entity && self.playing.is_none(),
+                });
+            } else if let Some(l) = light {
+                let bulb = Transform {
+                    translation: m.translation,
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::splat(0.28),
+                };
+                objects.push(ferrix_render::scene::SceneObject {
+                    model: bulb.matrix(),
+                    color: l.color,
+                    roughness: 0.2,
+                    emissive: 2.2,
+                    shape: ferrix_render::scene::PrimitiveShape::Sphere,
+                    selected: Some(id) == active_entity && self.playing.is_none(),
+                });
+            } else {
+                let def = Visual::default();
+                objects.push(ferrix_render::scene::SceneObject {
+                    model: m.matrix(),
+                    color: def.color,
+                    roughness: def.roughness,
+                    emissive: def.emissive,
+                    shape: def.shape.to_primitive(),
+                    selected: Some(id) == active_entity && self.playing.is_none(),
+                });
+            }
+        }
+        let horror_mood = self.project_template == ProjectTemplateKind::HorrorSlice;
+        let env = if horror_mood {
+            ferrix_render::scene::SceneEnvironment {
+                fog_color: [0.003, 0.004, 0.007],
+                fog_density: 0.068,
+                ambient_color: [0.025, 0.030, 0.042],
+                sun_intensity: 0.0,
+                show_grid: false,
+                spotlight: None,
+            }
+        } else {
+            ferrix_render::scene::SceneEnvironment::default()
+        };
         let request = Request {
             width: w,
             height: h,
-            model: model.matrix(),
+            objects: Arc::from(objects),
+            lights: Arc::from(lights),
+            env,
             camera: self.camera,
         };
-        match self.viewport.update(request) {
+        match self.viewport.update(request.clone()) {
             Ok((delivered, pending)) => {
                 if let Some(frame) = delivered
-                    && self.present_frame(frame, request, window, cx)
+                    && self.present_frame(frame, &request, window, cx)
                 {
                     return;
                 }
-                if self.smoke_settle(request, model, window, cx) {
+                if self.smoke_settle(&request, model_tf, window, cx) {
                     return;
                 }
-                if pending || self.playing.is_some() {
+                if pending || flying || self.playing.is_some() {
                     window.request_animation_frame();
                 }
             }
@@ -462,14 +890,265 @@ impl Render for Editor {
     }
 }
 
+fn find_workspace_bin(name: &str) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(name);
+        if sibling.exists() {
+            return Some(sibling);
+        }
+    }
+    for profile in ["release", "debug"] {
+        let candidate = Path::new("target").join(profile).join(name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn project_template(root: &Path) -> ProjectTemplateKind {
+    let manifest = root.join(".ferrix/project.ron");
+    if let Ok(src) = std::fs::read_to_string(manifest) {
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("template:") {
+                let val = rest.trim().trim_end_matches(',');
+                return match val {
+                    "Empty" => ProjectTemplateKind::Empty,
+                    "HorrorSlice" => ProjectTemplateKind::HorrorSlice,
+                    _ => ProjectTemplateKind::Starter,
+                };
+            }
+        }
+    }
+    ProjectTemplateKind::Starter
+}
+
+#[must_use]
+#[allow(clippy::implicit_hasher)]
+pub fn scan_asset_tree(root: &Path, expanded: &HashSet<PathBuf>) -> Vec<AssetEntry> {
+    let mut out = Vec::new();
+    scan_tree_rec(root, expanded, 0, &mut out);
+    out
+}
+
+fn scan_tree_rec(dir: &Path, expanded: &HashSet<PathBuf>, depth: usize, out: &mut Vec<AssetEntry>) {
+    if depth > 6 {
+        return;
+    }
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push((name.to_owned(), path));
+            } else if path.is_file() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default();
+                let lower = name.to_ascii_lowercase();
+                let kind = if lower.ends_with(".prefab.ron") {
+                    AssetKind::Prefab
+                } else if ext.eq_ignore_ascii_case("fx")
+                    || lower.ends_with(".script.ron")
+                    || ext.eq_ignore_ascii_case("rs")
+                {
+                    AssetKind::Script
+                } else if ext.eq_ignore_ascii_case("ron") {
+                    AssetKind::Scene
+                } else if ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf") {
+                    AssetKind::Model
+                } else if ext.eq_ignore_ascii_case("wgsl") {
+                    AssetKind::Shader
+                } else {
+                    AssetKind::Other
+                };
+                files.push(AssetEntry {
+                    name: name.to_owned(),
+                    path,
+                    kind,
+                    depth,
+                });
+            }
+        }
+    }
+    folders.sort_by_key(|(n, _)| n.to_lowercase());
+    files.sort_by_key(|a| a.name.to_lowercase());
+    for (name, path) in folders {
+        let is_open = expanded.contains(&path);
+        out.push(AssetEntry {
+            name,
+            path: path.clone(),
+            kind: AssetKind::Folder,
+            depth,
+        });
+        if is_open {
+            scan_tree_rec(&path, expanded, depth + 1, out);
+        }
+    }
+    out.extend(files);
+}
+
+fn project_display_name(root: &Path) -> String {
+    let manifest = root.join(".ferrix/project.ron");
+    if let Ok(src) = std::fs::read_to_string(manifest)
+        && let Some(line) = src.lines().find(|l| l.trim_start().starts_with("name:"))
+        && let Some((_, rest)) = line.split_once(':')
+    {
+        let clean = rest.trim().trim_end_matches(',').trim_matches('"');
+        if !clean.is_empty() {
+            return clean.to_owned();
+        }
+    }
+    root.file_name()
+        .map_or_else(|| "Sandbox".into(), |s| s.to_string_lossy().into_owned())
+}
+
+fn parse_project(args: &[String]) -> (PathBuf, String) {
+    let root = args
+        .windows(2)
+        .find(|w| w[0] == "--project")
+        .map_or_else(|| PathBuf::from("."), |w| PathBuf::from(&w[1]));
+    let name = if root == Path::new(".") {
+        "Sandbox".to_owned()
+    } else {
+        project_display_name(&root)
+    };
+    (root, name)
+}
+
+struct EditorInit {
+    project_root: PathBuf,
+    project_name: String,
+    project_template: ProjectTemplateKind,
+    ferrix_dir: PathBuf,
+    scene: Scene,
+    viewport: Viewport,
+    smoke: bool,
+    bench: bool,
+    start_play: bool,
+}
+
+impl Editor {
+    fn from_init(init: EditorInit, focus: FocusHandle) -> Self {
+        let initial_selection = init.scene.first_entity().map(Selection::Entity);
+        let auto = init.smoke || init.bench;
+        let asset_dir = init.project_root.clone();
+        let mut expanded_dirs = HashSet::new();
+        for sub in ["assets", "scripts", "scenes"] {
+            let p = init.project_root.join(sub);
+            if p.is_dir() {
+                expanded_dirs.insert(p);
+            }
+        }
+        let assets = scan_asset_tree(&init.project_root, &expanded_dirs);
+        let last_scene_mtime = std::fs::metadata(init.ferrix_dir.join("sandbox.ron"))
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let in_editor_play = init.start_play && init.project_template == ProjectTemplateKind::Empty;
+        let initial_camera = if init.project_template == ProjectTemplateKind::HorrorSlice {
+            Camera {
+                yaw: 0.14,
+                center: Vec3::new(0.0, 1.4, -7.5),
+                pitch: 0.10,
+                distance: 10.0,
+            }
+        } else {
+            Camera::default()
+        };
+        Self {
+            project_root: init.project_root,
+            project_name: gpui::SharedString::from(init.project_name),
+            project_template: init.project_template,
+            asset_dir,
+            expanded_dirs,
+            assets,
+            dragging_asset: None,
+            last_scene_mtime,
+            workspace: workspace::Workspace::default(),
+            tool_labels: workspace::Keys::default().labels(),
+            canvas: if auto {
+                canvas::Canvas::default()
+            } else {
+                canvas::Canvas::load_startup(&init.ferrix_dir)
+            },
+            canvas_mode: false,
+            code_mode: false,
+            code_editor: code_editor::CodeEditor::default(),
+            left_tab: LeftTab::Scene,
+            context_menu: None,
+            renaming_entity: None,
+            fly_mode: in_editor_play,
+            fly_keys: HashSet::new(),
+            fly_drag: None,
+            orbit_drag: None,
+            last_fly_tick: None,
+            game_process: None,
+            selection: initial_selection,
+            scene: init.scene,
+            controls: editing::Controls::default(),
+            extent: glam::Vec2::ONE,
+            focus,
+            viewport: init.viewport,
+            display: None,
+            error: None,
+            camera: initial_camera,
+            drag: None,
+            playing: (auto || in_editor_play).then(Instant::now),
+            angle: 0.0,
+            panels: true,
+            left: 222.,
+            right: 260.,
+            resizing: None,
+            expanded: true,
+            smoke: init.smoke.then(Smoke::default),
+            bench: init.bench.then(Bench::new),
+            gizmo_cache: Rc::new(RefCell::new(gizmo::GizmoCache::default())),
+        }
+    }
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let smoke = args.iter().any(|a| a == "--smoke-test");
     let bench = args.iter().any(|a| a == "--bench-viewport");
+    let start_play = args.iter().any(|a| a == "--play");
     let force_portable = args.iter().any(|a| a == "--portable")
         || std::env::var_os("FERRIX_VIEWPORT_PORTABLE").is_some();
-    let scene = Scene::startup(smoke || bench)?;
+    let (project_root, project_name) = parse_project(&args);
+    let project_template = project_template(&project_root);
+    let ferrix_dir = project_root.join(".ferrix");
+    let scene = Scene::startup_in(&ferrix_dir, smoke || bench)?;
     let viewport = Viewport::new(force_portable)?;
+    let updates = if smoke || bench {
+        None
+    } else {
+        Some(workspace::watch(
+            viewport.device.clone(),
+            ferrix_dir.clone(),
+        )?)
+    };
+    let init = EditorInit {
+        project_root,
+        project_name,
+        project_template,
+        ferrix_dir,
+        scene,
+        viewport,
+        smoke,
+        bench,
+        start_play,
+    };
     gpui_platform::application().run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -478,6 +1157,7 @@ fn main() -> Result<(), String> {
         })
         .detach();
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        let title_name = init.project_name.clone();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -485,30 +1165,41 @@ fn main() -> Result<(), String> {
                 ..WindowOptions::default()
             },
             move |window, cx| {
-                window.set_window_title("Ferrix  —  Sandbox");
+                window.set_window_title(&format!("Ferrix  —  {title_name}"));
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
-                cx.new(|_| Editor {
-                    selection: Selection::Entity(scene.cube),
-                    scene,
-                    controls: editing::Controls::default(),
-                    extent: glam::Vec2::ONE,
-                    focus,
-                    viewport,
-                    display: None,
-                    error: None,
-                    camera: Camera::default(),
-                    drag: None,
-                    playing: (smoke || bench).then(Instant::now),
-                    angle: 0.0,
-                    panels: true,
-                    left: 222.,
-                    right: 260.,
-                    resizing: None,
-                    expanded: true,
-                    smoke: smoke.then(Smoke::default),
-                    bench: bench.then(Bench::new),
-                    gizmo_cache: Rc::new(RefCell::new(gizmo::GizmoCache::default())),
+                cx.new(|cx| {
+                    if let Some(updates) = updates {
+                        cx.spawn(async move |this, cx| {
+                            while let Ok(update) = updates.recv().await {
+                                if this
+                                    .update(cx, |editor: &mut Editor, cx| {
+                                        editor.reload(update);
+                                        cx.notify();
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor().timer(Duration::from_secs(1)).await;
+                                let keep_going = this.update(cx, |editor: &mut Editor, cx| {
+                                    if editor.poll_live_project() {
+                                        cx.notify();
+                                    }
+                                });
+                                if keep_going.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                    Editor::from_init(init, focus)
                 })
             },
         )
@@ -521,7 +1212,8 @@ fn main() -> Result<(), String> {
 #[test]
 fn preview_uses_stable_prefab_root() {
     let scene = Scene::load().unwrap();
+    let cube = scene.cube.unwrap();
     assert_eq!(scene.world.len(), 2);
-    assert_eq!(scene.world.get::<Name>(scene.cube).unwrap().0, "Cube");
-    assert_eq!(scene.world.get::<SceneId>(scene.cube), Some(&SceneId(2)));
+    assert_eq!(scene.world.get::<Name>(cube).unwrap().0, "Cube");
+    assert_eq!(scene.world.get::<SceneId>(cube), Some(&SceneId(2)));
 }

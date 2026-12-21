@@ -42,7 +42,7 @@ pub async fn connect_with_optional_features(
     });
     for adapter in adapters {
         let info = adapter.get_info();
-        println!(
+        eprintln!(
             "Candidate | {} | {:?} | {:?}",
             info.name, info.backend, info.device_type
         );
@@ -59,7 +59,7 @@ pub async fn connect_with_optional_features(
         }
         match adapter.request_device(&desc).await {
             Ok((device, queue)) => {
-                println!(
+                eprintln!(
                     "Ferrix | {} | {:?} | {:?}",
                     info.name, info.backend, info.device_type
                 );

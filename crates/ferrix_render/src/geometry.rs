@@ -60,7 +60,7 @@ impl CookedMesh {
         })
     }
 
-    fn indices(&self, id: usize) -> impl Iterator<Item = u32> + '_ {
+    pub(crate) fn indices(&self, id: usize) -> impl Iterator<Item = u32> + '_ {
         let m = &self.meshlets[id];
         let vertices = &self.vertices[m.vertices.clone()];
         self.triangles[m.triangles.clone()]
@@ -207,6 +207,25 @@ fn adapter(positions: &[[f32; 3]]) -> VertexDataAdapter<'_> {
 /// Rejects incomplete or empty lists, invalid indices, non-finite or extreme
 /// coordinates (to keep squared distances finite), and oversized buffers.
 pub fn cook(positions: &[[f32; 3]], indices: &[u32]) -> Result<CookedMesh, CookError> {
+    let mut mesh = full_detail(positions, indices)?;
+    let mut level = 0..mesh.meshlets.len();
+    while level.len() > 1 {
+        let start = mesh.meshlets.len();
+        for group in mesh.groups(level) {
+            if !group.is_empty() {
+                mesh.reduce(positions, group);
+            }
+        }
+        level = start..mesh.meshlets.len();
+    }
+    Ok(mesh)
+}
+
+// Animated previews use only the exact cut. Avoid building the simplification DAG.
+pub(crate) fn full_detail(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+) -> Result<CookedMesh, CookError> {
     if indices.is_empty() || !indices.len().is_multiple_of(3) {
         return Err(CookError::InvalidTriangles);
     }
@@ -223,16 +242,7 @@ pub fn cook(positions: &[[f32; 3]], indices: &[u32]) -> Result<CookedMesh, CookE
         return Err(CookError::InvalidIndex(i));
     }
     let mut mesh = CookedMesh::default();
-    let mut level = mesh.append(&adapter(positions), indices, None);
-    while level.len() > 1 {
-        let start = mesh.meshlets.len();
-        for group in mesh.groups(level) {
-            if !group.is_empty() {
-                mesh.reduce(positions, group);
-            }
-        }
-        level = start..mesh.meshlets.len();
-    }
+    mesh.append(&adapter(positions), indices, None);
     Ok(mesh)
 }
 

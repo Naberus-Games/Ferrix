@@ -1,0 +1,29 @@
+[package]
+name = "ferrix_hub"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ferrix_storage.workspace = true
+ron.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+gpui = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true }
+
+[features]
+hub = ["dep:gpui", "dep:gpui_platform"]
+
+[[bin]]
+name = "ferrix"
+path = "src/bin/ferrix.rs"
+
+[[bin]]
+name = "ferrix_hub"
+path = "src/bin/ferrix_hub.rs"
+required-features = ["hub"]
+
+[lints]
+workspace = true

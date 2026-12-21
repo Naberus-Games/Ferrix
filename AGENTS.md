@@ -93,6 +93,108 @@ design targets. Report which devices and backends you actually tested.
   pacing wait interruptible, update VSync pacing when the window changes
   monitors or resizes, and distinguish acquisition time from display latency.
 
+- M3.1 adds `ferrix_render::character` and `cube --character [model.glb]`.
+  Keep glTF decoding and sparse morph packing outside the frame loop. Apply
+  position morphs before four-weight skinning. Keep the 64-channel uniform
+  layout synchronized with WGSL and preserve asset target order. Test pose
+  blending, named facial changes, GPU readback and character resize. Profile
+  compute and raster separately from uninstrumented frame benchmarks.
+
+- M3.2 adds `cube --character --refit`. Keep the portable BVH topology fixed
+  across frames and resize. Refit unprojected skinned positions before any
+  traversal. Synchronize the CPU node layout and four-way shader reduction.
+  Validate every GPU bound after animation and morph changes. Profile refit
+  separately against the 0.15 ms target and distinguish portable BVH timings
+  from native hardware acceleration structure updates.
+
+- M3.3 adds `cube --portrait [model.glb]`. Preserve the M3.1 skinned vertex
+  stride and the separate UV and material stream. Keep skin depth rejection
+  and diffusion before spatial upscaling. Test pupil, diffusion and hair
+  controls independently, including unaffected pixels. Check portrait resize
+  and five-pass profiling with `--refit --upscale` on supported devices.
+
+- M3.4 adds the opt-in cube `blend` feature. Keep file watching, Blender
+  export, validation, meshlet packing and replacement uploads off the frame
+  loop. Preserve the previous model and cache on failed or superseded saves.
+  Run cube tests and Clippy with `--features blend`, plus
+  `python3 -B tools/test_bundle_assets.py`. On Blender hosts, test a live
+  save, failure recovery and resize. Keep raw Blender projects out of bundles.
+
+- M3.5 adds the optional Blender MCP add-on under `tools/blender`. Keep
+  the listener opt-in, loopback-only and session-authenticated. Run bpy on
+  the main thread. Regenerate `tools.json` with `schema.py` when changing
+  tools. Use `python3 -B tools/blender/smoke.py` and its `--window` variant
+  with Blender 5 and the Node dependencies installed. Keep the add-on and
+  Node packages out of runtime builds and asset bundles.
+
+- M4.1 adds the project-local `ferrix_mcp` stdio server. Reserve stdout for
+  MCP, keep the bridge out of game dependencies and use stable scene IDs.
+  Validate staged transactions before swapping state. Preserve undo, stale
+  revision rejection and external change detection. Only explicit save writes
+  the sandbox scene. Run the stdio tests and the ignored PNG capture test
+  in README.md on a supported adapter.
+
+- M4.2 adds declarative TOML/RON workspace hot reload (`.ferrix/editor.toml`
+  or `.ferrix/editor.ron`) and live WGSL viewport shader recompilation
+  (`.ferrix/viewport.wgsl`) in `ferrix_editor`, backed by `CubeProgram::compile`
+  in `ferrix_render`. Keep file polling, parsing and shader compilation off
+  the UI and viewport frame loops. Validate configs atomically and retain the
+  last working workspace and pipeline on error; deleting overrides restores
+  defaults. Keep viewport picking and extent calculations synchronized when
+  docks, toolbar or status bar change visibility. Run editor tests, Clippy
+  with `--features editor`, the `viewport_shader_replacement_and_recovery` GPU
+  test, `--smoke-test` and `--bench-viewport` when changing hot reload.
+
+- M4.3 adds `crates/ferrix_ui` (`taffy` 0.16.1 flexbox layout + triple-buffered
+  instanced `wgpu 31` SDF vector renderer) and `cube --ui`. Keep `ferrix_ui`
+  free of `gpui`, editor and MCP dependencies, preserve Rust 1.87 compatibility
+  and `unsafe_code = "forbid"`, and always composite HUD passes post-upscale at
+  native display resolution. Reuse `LayoutEngine` buffers and only re-solve on
+  tree or viewport/scale changes. Run `ferrix_ui` tests, the
+  `ui_renders_crisp_post_upscale_at_native_resolution` GPU test, and `--upscale --ui`
+  smoke/benchmark checks when changing UI layout or rendering.
+
+- M4.4 adds the Figma-style visual UI canvas in `ferrix_editor`
+  (`canvas.rs` / `canvas_ui.rs`), backed by `ferrix_ui::UiTree` and
+  `LayoutEngine`. Keep all drag/resize math, 8px grid snapping, margin anchor
+  conversions, `%`/`px` constraint toggles, undo/redo, and atomic
+  `.ferrix/hud.ron` + `.ferrix/hud.json` synchronization testable without a
+  window. Keep file watching and parsing off the UI frame loop and default to
+  3D viewport mode so `--smoke-test` and `--bench-viewport` stay unaffected.
+
+- M5.1 adds `crates/ferrix_storage` for deterministic `assets.lock` manifests,
+  SHA-256 zero-copy hardlink deduplication (`~/.cache/ferrix_assets/<sha256>`),
+  sparse scene pulls, and sub-10 GB geometry/animation codecs (cluster-local
+  16-bit positions, 8-bit octahedral normals/tangents, byte-grouped Zstandard,
+  Smallest-Three 32-bit quaternions, and keyframe tolerance reduction). Keep
+  `ferrix_storage` headless, Rust 1.87+ compatible, `unsafe_code = "forbid"`,
+  and free of GPU, `gpui`, editor and MCP dependencies.
+
+- M5.2 adds `crates/ferrix_hub` with the headless `ferrix` CLI (project
+  scaffolding, discovery, `.ferrix/project.ron` engine version pinning, sparse
+  asset sync, `gh` auth probing, Blender MCP add-on installer) and the opt-in
+  GPUI desktop launcher (`--features hub --bin ferrix_hub`). Keep `gpui` gated
+  behind the `hub` feature so default workspace builds remain headless and Rust
+  1.87+ compatible. Never log or persist raw GitHub/R2 tokens.
+
+- M5.3 adds `crates/horror_kit` as an isolated vertical-slice gameplay crate
+  (120 Hz fixed ECS simulation, procedural corridor renderer with atmospheric
+  fog and dynamic flashlight frustum, and post-upscale `ferrix_ui` HUD). Keep
+  `horror_kit` Rust 1.87+ compatible, `unsafe_code = "forbid"`, and strictly
+  free of `gpui`, `ferrix_editor`, `ferrix_mcp`, `ferrix_hub`, and `rmcp`
+  dependencies and symbols (`cargo build -p horror_kit --release --no-default-features`).
+
+- M6.1 adds `crates/ferrix_script` (Rhai-powered Godot-style `.fx` scripting
+  with `_ready`/`_process` callbacks and LSP diagnostics/completions/hover/symbols),
+  `ferrix_render::scene::SceneRenderer` (GGX PBR multi-primitive renderer with
+  8 point lights, focused `SceneSpotlight`, wet-concrete detail, fog, and ACES),
+  1:1 live `--scene` + `.ferrix/hud.ron` Play Mode in `horror_kit` with grounded
+  120 Hz AABB collision, and the upgraded `ferrix_editor` (`Scene | UI | Code`
+  top bar + dedicated Play button, collapsible `res://` Assets tree, editable
+  `Visual`/`PointLight`/`Script` components, and multi-tab Code Editor with
+  inline ghost autocomplete, per-tab undo/redo, revert, and find). Keep
+  `ferrix_script` headless, Rust 1.87+ compatible, and `unsafe_code = "forbid"`.
+
 Keep `ferrix_core` genre-independent and usable headlessly. Keep rendering,
 editor dependencies, platform UI and game logic outside the core. The PDFs in
 `docs/` describe the target architecture. Keep this guide and `README.md`
