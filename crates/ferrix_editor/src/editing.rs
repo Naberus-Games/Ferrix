@@ -589,6 +589,26 @@ impl Editor {
         }
     }
     pub fn history(&mut self, redo: bool) {
+        if self.material_mode {
+            if redo {
+                self.material_graph.redo();
+            } else {
+                self.material_graph.undo();
+            }
+            return;
+        }
+        if self.canvas_mode {
+            self.canvas.history(redo);
+            return;
+        }
+        if self.dcc.is_active() {
+            if redo {
+                self.dcc.redo();
+            } else {
+                self.dcc.undo();
+            }
+            return;
+        }
         if let Some(id) = self.controls.step_history(&mut self.scene.world, redo) {
             self.playing = None;
             self.angle = 0.;
@@ -628,6 +648,7 @@ impl Editor {
         }
         self.commit();
         self.canvas_mode = false;
+        self.material_mode = false;
         self.code_mode = false;
         let outgoing = std::mem::replace(
             &mut self.scene,
@@ -1620,11 +1641,24 @@ impl Editor {
             }
             return;
         }
+        if self.material_mode {
+            if let Err(err) = self.material_graph.save(&self.project_root) {
+                self.controls.notice = format!("Material save failed · {err}");
+            }
+            return;
+        }
         let dir = self.ferrix_dir();
         if self.canvas_mode {
             if let Err(err) = self.canvas.save_sync(&dir) {
                 self.canvas.notice = format!("Sync failed · {err}");
             }
+            return;
+        }
+        if self.dcc.is_active() {
+            self.controls.notice = match self.dcc.save_glb(&self.project_root) {
+                Ok(path) => format!("Exported DCC mesh · {}", path.display()),
+                Err(err) => format!("DCC export failed · {err}"),
+            };
             return;
         }
         self.commit();
@@ -1642,12 +1676,18 @@ impl Editor {
         }
     }
     pub fn status(&self) -> String {
+        if self.material_mode {
+            return self.material_graph.status_text();
+        }
         if self.canvas_mode {
             if !self.canvas.notice.is_empty() {
                 return self.canvas.notice.clone();
             }
             return "UI Canvas · Two-finger swipe Pan · Cmd/Ctrl+Scroll Zoom · Drag to move · 8 handles to resize"
                 .into();
+        }
+        if self.dcc.is_active() {
+            return self.dcc.status_text();
         }
         if self.fly_mode || self.fly_drag.is_some() {
             return "Fly Camera · WASD Move · Q/E Down/Up · Shift Boost · Drag or Two-finger Swipe Look · Esc Exit"
@@ -1843,6 +1883,7 @@ impl Editor {
         changed
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn key(&mut self, event: &KeyDownEvent, window: &Window) -> bool {
         let stroke = &event.keystroke;
         let key = stroke.key.as_str();
@@ -1856,6 +1897,26 @@ impl Editor {
         }
         if self.code_mode {
             return self.code_editor.handle_key(event);
+        }
+        if self.material_mode {
+            if command {
+                match self.workspace.keys.action(key, true).unwrap_or_default() {
+                    "z" => {
+                        return if shift {
+                            self.material_graph.redo()
+                        } else {
+                            self.material_graph.undo()
+                        };
+                    }
+                    "y" => return self.material_graph.redo(),
+                    "s" => {
+                        self.save();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return self.material_key_down(event);
         }
         if self.canvas_mode {
             return self.canvas_input(event, command);
@@ -1895,6 +1956,9 @@ impl Editor {
                     _ => return false,
                 },
             }
+            return true;
+        }
+        if self.dcc.is_active() && self.dcc_key_down(key, shift) {
             return true;
         }
         if self.controls.edit.is_none() && matches!(key, "backspace" | "delete") {

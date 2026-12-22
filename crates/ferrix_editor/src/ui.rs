@@ -220,22 +220,29 @@ impl Editor {
             .border_1()
             .border_color(rgb(theme.border))
             .child(
-                seg("top-3d", "Scene", !self.canvas_mode && !self.code_mode).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.cancel();
-                        this.canvas.cancel_drag();
-                        this.canvas_mode = false;
-                        this.code_mode = false;
-                        cx.notify();
-                    },
-                )),
+                seg(
+                    "top-3d",
+                    "Scene",
+                    !self.canvas_mode && !self.code_mode && !self.material_mode,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel();
+                    this.canvas.cancel_drag();
+                    this.material_graph.cancel_drag();
+                    this.canvas_mode = false;
+                    this.code_mode = false;
+                    this.material_mode = false;
+                    cx.notify();
+                })),
             )
             .child(
                 seg("top-ui", "UI", self.canvas_mode).on_click(cx.listener(|this, _, _, cx| {
                     this.cancel();
                     this.canvas.cancel_drag();
+                    this.material_graph.cancel_drag();
                     this.canvas_mode = true;
                     this.code_mode = false;
+                    this.material_mode = false;
                     cx.notify();
                 })),
             )
@@ -243,10 +250,25 @@ impl Editor {
                 seg("top-code", "Code", self.code_mode).on_click(cx.listener(|this, _, _, cx| {
                     this.cancel();
                     this.canvas.cancel_drag();
+                    this.material_graph.cancel_drag();
                     this.canvas_mode = false;
                     this.code_mode = true;
+                    this.material_mode = false;
                     cx.notify();
                 })),
+            )
+            .child(
+                seg("top-materials", "Materials", self.material_mode).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.cancel();
+                        this.canvas.cancel_drag();
+                        this.material_graph.cancel_drag();
+                        this.canvas_mode = false;
+                        this.code_mode = false;
+                        this.material_mode = true;
+                        cx.notify();
+                    },
+                )),
             )
     }
 
@@ -1165,6 +1187,24 @@ impl Editor {
             .border_1()
             .border_color(rgb(self.workspace.palette.border))
             .child(title(self.workspace.palette, "Inspector"));
+        if self.dcc.is_active() {
+            let mut contents = div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .child(self.dcc_inspector_section(cx));
+            if let Some(Selection::Entity(id)) = self.selection {
+                contents = self.inspect_entity(contents, id, cx);
+            }
+            return panel.child(
+                div()
+                    .id("entity-inspector")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(contents),
+            );
+        }
         match self.selection {
             None => {
                 panel = panel.child(
@@ -2335,14 +2375,25 @@ impl Editor {
             header.child(self.code_toolbar(cx))
         } else if self.canvas_mode {
             header.child(self.canvas_toolbar(cx))
+        } else if self.material_mode {
+            header.child(self.material_toolbar(cx))
+        } else if self.dcc.is_active() {
+            header.child(self.dcc_mode_strip(cx)).child(fly_btn)
         } else {
-            header.child(self.tools(cx)).child(fly_btn)
+            header
+                .child(self.dcc_mode_strip(cx))
+                .child(self.tools(cx))
+                .child(fly_btn)
         };
         header.child(spacer()).when(self.extent.x > 520., |s| {
             s.child(div().text_color(rgb(muted)).child(if self.code_mode {
                 "Ferrix Script (.fx)"
             } else if self.canvas_mode {
                 "UI Artboard 640×360"
+            } else if self.material_mode {
+                "PBR Material Graph"
+            } else if self.dcc.is_active() {
+                self.dcc.mode.label()
             } else if self.fly_mode {
                 "Fly Camera"
             } else {
@@ -2375,6 +2426,7 @@ impl Editor {
         let grabbing = self.drag.is_some()
             || self.fly_drag.is_some()
             || self.orbit_drag.is_some()
+            || self.dcc.has_active_drag()
             || self
                 .controls
                 .edit
@@ -2403,6 +2455,10 @@ impl Editor {
                         this.orbit_drag = Some(e.position);
                     } else if this.fly_mode {
                         this.fly_drag = Some(e.position);
+                    } else if this.dcc.is_active() {
+                        let screen = this.screen();
+                        let pos = this.local(e.position);
+                        this.dcc.pointer_down(screen, pos);
                     } else {
                         this.press_view(e.position);
                     }
@@ -2422,7 +2478,9 @@ impl Editor {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    if this.controls.edit.is_some() {
+                    if this.dcc.has_active_drag() {
+                        this.dcc.cancel_interaction();
+                    } else if this.controls.edit.is_some() {
                         this.cancel();
                     } else {
                         this.controls.hover = None;
@@ -2432,7 +2490,21 @@ impl Editor {
                 }),
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                if e.pressed_button.is_none()
+                if this.dcc.is_active()
+                    && this.drag.is_none()
+                    && this.fly_drag.is_none()
+                    && this.orbit_drag.is_none()
+                {
+                    let screen = this.screen();
+                    let pos = this.local(e.position);
+                    if this.dcc.pointer_move(
+                        screen,
+                        pos,
+                        e.pressed_button == Some(MouseButton::Left),
+                    ) {
+                        cx.notify();
+                    }
+                } else if e.pressed_button.is_none()
                     && this.drag.is_none()
                     && this.fly_drag.is_none()
                     && this.orbit_drag.is_none()
@@ -2449,6 +2521,10 @@ impl Editor {
             self.code_view(cx)
         } else if self.canvas_mode {
             self.canvas_view(cx)
+        } else if self.material_mode {
+            self.material_view(cx)
+        } else if self.dcc.is_active() {
+            self.dcc_overlay(self.viewport_surface(view), cx)
         } else {
             self.overlay(self.viewport_surface(view))
         };
@@ -2472,9 +2548,10 @@ impl Editor {
                 self.workspace.palette.border
             }))
             .child(self.viewport_header(cx))
-            .when(!self.code_mode && !self.canvas_mode, |s| {
-                s.child(self.scene_tab_bar(cx))
-            })
+            .when(
+                !self.code_mode && !self.canvas_mode && !self.material_mode,
+                |s| s.child(self.scene_tab_bar(cx)),
+            )
             .child(content)
     }
 
@@ -3002,6 +3079,13 @@ impl Editor {
             self.dragging_asset = None;
             return true;
         }
+        if self.dcc.is_active() && self.dcc.has_active_drag() {
+            let screen = self.screen();
+            let pos = self.local(e.position);
+            return self
+                .dcc
+                .pointer_move(screen, pos, e.pressed_button == Some(MouseButton::Left));
+        }
         if self.controls.edit.is_some() {
             let snap_mod = e.modifiers.control || e.modifiers.platform;
             return self.motion(e.position, snap_mod);
@@ -3111,7 +3195,9 @@ impl Editor {
         if self.panels && self.workspace.layout.inspector {
             body = body
                 .child(self.divider(Side::Right, cx))
-                .child(if self.canvas_mode {
+                .child(if self.material_mode {
+                    self.material_inspector(cx)
+                } else if self.canvas_mode {
                     self.canvas_inspector(cx)
                 } else {
                     self.inspector(cx)
@@ -3168,16 +3254,25 @@ impl Editor {
             .on_action(cx.listener(|this, _: &super::SwitchSceneMode, _, cx| {
                 this.canvas_mode = false;
                 this.code_mode = false;
+                this.material_mode = false;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &super::SwitchUiMode, _, cx| {
                 this.canvas_mode = true;
                 this.code_mode = false;
+                this.material_mode = false;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &super::SwitchCodeMode, _, cx| {
                 this.code_mode = true;
                 this.canvas_mode = false;
+                this.material_mode = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::SwitchMaterialsMode, _, cx| {
+                this.material_mode = true;
+                this.canvas_mode = false;
+                this.code_mode = false;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &super::TogglePlayMode, _, cx| {
@@ -3192,6 +3287,13 @@ impl Editor {
                 cx.listener(|this, e: &MouseUpEvent, _, cx| {
                     if let Some((idx, _)) = this.dragging_asset.take() {
                         this.drop_asset_at_point(idx, e.position);
+                        cx.notify();
+                        return;
+                    }
+                    if this.dcc.is_active() && this.dcc.has_active_drag() {
+                        let screen = this.screen();
+                        let pos = this.local(e.position);
+                        this.dcc.pointer_up(screen, pos);
                         cx.notify();
                         return;
                     }
@@ -3251,7 +3353,7 @@ impl Editor {
             })
             .child(body)
             .when(
-                self.timeline_open && !self.canvas_mode && !self.code_mode,
+                self.timeline_open && !self.canvas_mode && !self.code_mode && !self.material_mode,
                 |s| s.child(self.timeline_dock(cx)),
             )
             .when(self.workspace.layout.status, |s| s.child(status))

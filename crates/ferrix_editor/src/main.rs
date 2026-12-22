@@ -2,8 +2,12 @@
 mod canvas;
 mod canvas_ui;
 mod code_editor;
+mod dcc_gizmo;
+mod dcc_gizmo_ui;
 mod editing;
 mod gizmo;
+mod material_graph;
+mod material_graph_ui;
 mod physics;
 mod surface;
 mod transform;
@@ -33,6 +37,7 @@ actions!(
         SwitchSceneMode,
         SwitchUiMode,
         SwitchCodeMode,
+        SwitchMaterialsMode,
         TogglePlayMode,
         QuitEditor,
     ]
@@ -337,6 +342,9 @@ struct Editor {
     canvas: canvas::Canvas,
     canvas_mode: bool,
     code_mode: bool,
+    material_mode: bool,
+    pub(crate) material_graph: material_graph::MaterialGraphEditor,
+    pub(crate) dcc: dcc_gizmo::DccViewportState,
     code_editor: code_editor::CodeEditor,
     left_tab: LeftTab,
     context_menu: Option<ContextMenu>,
@@ -1161,6 +1169,11 @@ impl Editor {
             inactive_scene: None,
             selection: initial_selection,
         }];
+        let material_graph = if auto {
+            material_graph::MaterialGraphEditor::default()
+        } else {
+            material_graph::MaterialGraphEditor::load_startup(&init.project_root)
+        };
         Self {
             project_root: init.project_root,
             project_name: gpui::SharedString::from(init.project_name),
@@ -1179,6 +1192,9 @@ impl Editor {
             },
             canvas_mode: init.view == "ui",
             code_mode: init.view == "code",
+            material_mode: init.view == "materials",
+            material_graph,
+            dcc: dcc_gizmo::DccViewportState::default(),
             code_editor: code_editor::CodeEditor::default(),
             left_tab: if matches!(init.view.as_str(), "assets" | "code") {
                 LeftTab::Assets
@@ -1284,7 +1300,7 @@ fn main() -> Result<(), String> {
     let view = option("--view")?.unwrap_or("editor").to_owned();
     if !matches!(
         view.as_str(),
-        "scene" | "editor" | "ui" | "code" | "assets" | "timeline"
+        "scene" | "editor" | "ui" | "code" | "materials" | "assets" | "timeline"
     ) {
         return Err(format!("unknown view {view}"));
     }
@@ -1367,6 +1383,7 @@ fn main() -> Result<(), String> {
                 MenuItem::action("3D Scene Mode", SwitchSceneMode),
                 MenuItem::action("UI Canvas Mode", SwitchUiMode),
                 MenuItem::action("Code Editor Mode", SwitchCodeMode),
+                MenuItem::action("Material Graph Mode", SwitchMaterialsMode),
             ]),
             Menu::new("View").items([
                 MenuItem::action("Toggle Timeline Dock", ToggleTimelineDock),
