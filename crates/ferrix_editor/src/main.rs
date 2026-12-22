@@ -1,4 +1,6 @@
 //! Ferrix's desktop scene preview. All authoring dependencies stay in this binary.
+mod anim_editor;
+mod anim_editor_ui;
 mod canvas;
 mod canvas_ui;
 mod code_editor;
@@ -8,6 +10,7 @@ mod editing;
 mod gizmo;
 mod material_graph;
 mod material_graph_ui;
+mod material_preview;
 mod physics;
 mod surface;
 mod transform;
@@ -344,6 +347,8 @@ struct Editor {
     code_mode: bool,
     material_mode: bool,
     pub(crate) material_graph: material_graph::MaterialGraphEditor,
+    pub(crate) material_preview: material_preview::MaterialPreviewState,
+    pub(crate) anim_editor: anim_editor::AnimEditorState,
     pub(crate) dcc: dcc_gizmo::DccViewportState,
     code_editor: code_editor::CodeEditor,
     left_tab: LeftTab,
@@ -795,7 +800,10 @@ impl Editor {
             }
             _ => self.scene.first_entity(),
         };
-        if self.timeline_playing {
+        if self.timeline_open && !self.anim_editor.is_dragging() {
+            self.anim_sync_from_scene();
+        }
+        if self.timeline_playing || self.anim_editor.playing {
             let now = Instant::now();
             let dt = self
                 .timeline_last_tick
@@ -804,27 +812,17 @@ impl Editor {
                 })
                 .min(0.1);
             self.timeline_last_tick = Some(now);
-            if let Some(host) = self.active_anim_entity()
-                && let Some(clip) = self
-                    .scene
-                    .world
-                    .get::<ferrix_anim::AnimationPlayer>(host)
-                    .map(|p| p.clip.clone())
-            {
-                let next = self.timeline_time + dt;
-                let dur = clip.duration.max(0.1);
-                if clip.looping {
-                    self.timeline_time = next.rem_euclid(dur);
-                } else if next >= dur {
-                    self.timeline_time = dur;
-                    self.timeline_playing = false;
-                } else {
-                    self.timeline_time = next;
-                }
+            self.anim_editor.playing = true;
+            if self.anim_editor.step_playback(dt) {
+                self.timeline_time = self.anim_editor.current_time;
+                self.timeline_playing = self.anim_editor.playing;
+                let clip = self.anim_editor.clip.clone();
                 ferrix_anim::apply_clip(&mut self.scene.world, &clip, self.timeline_time);
             } else {
-                self.timeline_playing = false;
+                self.timeline_playing = self.anim_editor.playing;
             }
+        } else {
+            self.timeline_last_tick = None;
         }
         let world_tfs = ferrix_core::hierarchy::propagate_transforms(&self.scene.world);
         let mut ordered: Vec<_> = self
@@ -924,8 +922,18 @@ impl Editor {
             env,
             camera: self.camera,
         };
+        if let Some((wgsl, selected_only)) = self.material_preview.take_pending_shader() {
+            self.viewport.set_material_wgsl(wgsl, selected_only);
+        }
         match self.viewport.update(request.clone()) {
             Ok((delivered, pending)) => {
+                if let Some(status) = self.viewport.take_material_status() {
+                    let is_err = status.is_err();
+                    self.material_preview.record_gpu_result(status);
+                    if is_err {
+                        self.controls.notice = self.material_preview.status_text();
+                    }
+                }
                 if let Some(frame) = delivered
                     && self.present_frame(frame, &request, window, cx)
                 {
@@ -1194,6 +1202,8 @@ impl Editor {
             code_mode: init.view == "code",
             material_mode: init.view == "materials",
             material_graph,
+            material_preview: material_preview::MaterialPreviewState::default(),
+            anim_editor: anim_editor::AnimEditorState::default(),
             dcc: dcc_gizmo::DccViewportState::default(),
             code_editor: code_editor::CodeEditor::default(),
             left_tab: if matches!(init.view.as_str(), "assets" | "code") {

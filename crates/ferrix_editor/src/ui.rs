@@ -1638,149 +1638,14 @@ impl Editor {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.timeline_open = !this.timeline_open;
+                                if this.timeline_open {
+                                    this.anim_sync_from_scene();
+                                }
                                 cx.notify();
                             })),
                     ),
             ),
         )
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn timeline_dock(&self, cx: &mut Context<Self>) -> Div {
-        let theme = self.workspace.palette;
-        let clip = self
-            .active_anim_entity()
-            .and_then(|e| self.scene.world.get::<ferrix_anim::AnimationPlayer>(e))
-            .map(|p| p.clip.clone())
-            .unwrap_or_default();
-        let dur = clip.duration.max(0.1);
-        let pct = (self.timeline_time / dur).clamp(0.0, 1.0);
-
-        let ctl = |id: &'static str, label: &'static str, active: bool| {
-            div()
-                .id(id)
-                .cursor_pointer()
-                .rounded(px(5.))
-                .px(px(8.))
-                .py(px(3.))
-                .bg(rgb(if active { theme.accent } else { theme.bar }))
-                .text_size(px(11.))
-                .text_color(rgb(if active { 0xff_ff_ff } else { theme.text }))
-                .hover(|s| s.bg(rgb(theme.border)))
-                .child(label)
-        };
-
-        let mut scrub_steps = row().flex_1().gap(px(2.)).items_center();
-        for step in 0usize..=16 {
-            #[allow(clippy::cast_precision_loss)]
-            let t = dur * (step as f32 / 16.0);
-            let near = (self.timeline_time - t).abs() <= dur / 32.0;
-            scrub_steps = scrub_steps.child(
-                div()
-                    .id(("tl-tick", step))
-                    .flex_1()
-                    .h(px(14.))
-                    .cursor_pointer()
-                    .rounded(px(3.))
-                    .bg(rgb(if near { theme.accent } else { theme.bar }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.timeline_playing = false;
-                        this.anim_scrub(t);
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let mut tracks_el = div().flex().flex_col().gap(px(3.)).px(px(12.)).pb(px(6.));
-        if clip.tracks.is_empty() {
-            tracks_el =
-                tracks_el.child(div().text_size(px(11.)).text_color(rgb(theme.muted)).child(
-                    "No keyframes yet — select an entity and click + Key to author a track.",
-                ));
-        } else {
-            for (ti, track) in clip.tracks.iter().take(4).enumerate() {
-                tracks_el = tracks_el.child(
-                    row()
-                        .id(("tl-track", ti))
-                        .gap(px(8.))
-                        .text_size(px(11.))
-                        .text_color(rgb(theme.text))
-                        .child(format!(
-                            "#{} · {} ({} keys)",
-                            track.target.0,
-                            track.property.label(),
-                            track.keyframes.len()
-                        )),
-                );
-            }
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .bg(rgb(theme.panel))
-            .border_t_1()
-            .border_color(rgb(theme.border))
-            .child(
-                row()
-                    .h(px(34.))
-                    .px(px(12.))
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.text))
-                            .child(format!("Timeline · {}", clip.name)),
-                    )
-                    .child(
-                        ctl(
-                            "tl-play",
-                            if self.timeline_playing {
-                                "Pause"
-                            } else {
-                                "Play"
-                            },
-                            self.timeline_playing,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.anim_toggle_play();
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        ctl("tl-stop", "Stop", false).on_click(cx.listener(|this, _, _, cx| {
-                            this.anim_stop();
-                            cx.notify();
-                        })),
-                    )
-                    .child(ctl("tl-loop", "Loop", clip.looping).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.anim_toggle_loop();
-                            cx.notify();
-                        },
-                    )))
-                    .child(
-                        ctl("tl-key", "+ Key", false).on_click(cx.listener(|this, _, _, cx| {
-                            this.anim_capture_selected_key();
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(theme.muted))
-                            .child(format!(
-                                "{:.2}s / {:.2}s ({:.0}%)",
-                                self.timeline_time,
-                                dur,
-                                pct * 100.0
-                            )),
-                    )
-                    .child(scrub_steps),
-            )
-            .child(tracks_el)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2075,6 +1940,90 @@ impl Editor {
                                     })),
                             ),
                     ),
+            )
+            .child(
+                row()
+                    .px(px(14.))
+                    .pt(px(8.))
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("insp-mat-live")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(3.))
+                            .text_size(px(10.))
+                            .when(self.material_preview.enabled, |s| {
+                                s.bg(rgb(theme.accent))
+                                    .text_color(rgb(0xff_ff_ff))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!self.material_preview.enabled, |s| {
+                                s.bg(rgb(theme.bar))
+                                    .text_color(rgb(theme.muted))
+                                    .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                            })
+                            .child(if self.material_preview.enabled {
+                                "WGSL Preview: On"
+                            } else {
+                                "WGSL Preview: Off"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_material_preview();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("insp-mat-scope")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(3.))
+                            .bg(rgb(theme.bar))
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.text))
+                            .hover(|s| s.bg(rgb(theme.border)))
+                            .child(self.material_preview.target.label())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_material_preview_target();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("insp-mat-edit")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(3.))
+                            .bg(rgb(theme.bar))
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                            .child("Graph")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.material_mode = true;
+                                this.canvas_mode = false;
+                                this.code_mode = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(
+                self.material_preview.enabled || self.material_preview.last_error.is_some(),
+                |s| {
+                    let has_err = self.material_preview.last_error.is_some();
+                    s.child(
+                        div()
+                            .px(px(14.))
+                            .pt(px(4.))
+                            .text_size(px(10.))
+                            .text_color(rgb(if has_err { 0xf8_71_71 } else { theme.muted }))
+                            .child(self.material_preview.status_text()),
+                    )
+                },
             )
     }
 
@@ -3240,6 +3189,9 @@ impl Editor {
             }))
             .on_action(cx.listener(|this, _: &super::ToggleTimelineDock, _, cx| {
                 this.timeline_open = !this.timeline_open;
+                if this.timeline_open {
+                    this.anim_sync_from_scene();
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &super::ToggleSidePanels, _, cx| {
@@ -3354,7 +3306,7 @@ impl Editor {
             .child(body)
             .when(
                 self.timeline_open && !self.canvas_mode && !self.code_mode && !self.material_mode,
-                |s| s.child(self.timeline_dock(cx)),
+                |s| s.child(self.anim_timeline_dock(cx)),
             )
             .when(self.workspace.layout.status, |s| s.child(status))
             .when(self.open_modal, |s| s.child(self.open_document_modal(cx)))

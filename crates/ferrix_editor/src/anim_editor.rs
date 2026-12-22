@@ -280,6 +280,7 @@ impl AnimEditorState {
     }
 
     /// Evaluate every track in the clip at `time` seconds.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn sample_pose(&self, time: f32) -> Vec<(SceneId, TrackProperty, [f32; 3])> {
         let t = self.clip.normalize_time(time);
@@ -522,6 +523,7 @@ impl AnimEditorState {
     }
 
     /// Return the dope-sheet summary rows from `ferrix_anim::sequencer::dope_sheet`.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn dope_sheet_rows(&self) -> Vec<DopeSheetRow> {
         dope_sheet(&self.clip)
@@ -555,11 +557,13 @@ impl AnimEditorState {
         true
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()

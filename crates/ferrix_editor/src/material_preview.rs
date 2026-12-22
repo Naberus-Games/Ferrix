@@ -216,6 +216,7 @@ impl MaterialPreviewState {
     }
 
     /// Disable live preview, clear active selection/errors, and queue restoring default PBR.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear(&mut self) {
         self.enabled = false;
         self.active_material = None;
@@ -241,12 +242,14 @@ impl MaterialPreviewState {
     }
 
     /// Retrieve the last validated WGSL cached for `name`, if present.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn cached_wgsl(&self, name: &str) -> Option<&str> {
         self.cache.get(name).map(String::as_str)
     }
 
     /// Retrieve the currently active validated WGSL snippet, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn active_wgsl(&self) -> Option<&str> {
         self.active_wgsl.as_deref()

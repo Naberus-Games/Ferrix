@@ -325,6 +325,70 @@ impl Editor {
         players.first().map(|(_, e)| *e)
     }
 
+    pub fn anim_selected_target_sid(&self) -> Option<SceneId> {
+        let Some(Selection::Entity(id)) = self.selection else {
+            return None;
+        };
+        self.scene.world.get::<SceneId>(id).copied()
+    }
+
+    #[allow(dead_code)]
+    pub fn anim_selected_transform(&self) -> Option<Transform> {
+        let Some(Selection::Entity(id)) = self.selection else {
+            return None;
+        };
+        self.scene.world.get::<Transform>(id).copied()
+    }
+
+    pub fn anim_sync_from_scene(&mut self) {
+        if let Some(host) = self.active_anim_entity()
+            && let Some(player) = self.scene.world.get::<ferrix_anim::AnimationPlayer>(host)
+        {
+            self.anim_editor.sync_clip_if_changed(&player.clip);
+        }
+    }
+
+    pub fn anim_commit_to_scene(&mut self) {
+        let clip = self.anim_editor.clip.clone();
+        self.timeline_time = self.anim_editor.current_time;
+        self.timeline_playing = self.anim_editor.playing;
+        if self.timeline_playing && self.timeline_last_tick.is_none() {
+            self.timeline_last_tick = Some(std::time::Instant::now());
+        } else if !self.timeline_playing {
+            self.timeline_last_tick = None;
+        }
+        let host = self.active_anim_entity().or(match self.selection {
+            Some(Selection::Entity(id)) => Some(id),
+            _ => self.scene.first_entity(),
+        });
+        if let Some(host) = host {
+            if let Some(player) = self
+                .scene
+                .world
+                .get_mut::<ferrix_anim::AnimationPlayer>(host)
+            {
+                player.clip = clip.clone();
+                player.time = self.timeline_time;
+                player.playing = self.timeline_playing;
+            } else if !clip.tracks.is_empty() {
+                self.scene.world.insert(
+                    host,
+                    ferrix_anim::AnimationPlayer {
+                        clip: clip.clone(),
+                        time: self.timeline_time,
+                        playing: self.timeline_playing,
+                        ..ferrix_anim::AnimationPlayer::default()
+                    },
+                );
+            }
+        }
+        ferrix_anim::apply_clip(&mut self.scene.world, &clip, self.timeline_time);
+        if !self.anim_editor.notice.is_empty() {
+            self.controls.notice.clone_from(&self.anim_editor.notice);
+        }
+        self.auto_save_scene();
+    }
+
     pub fn anim_capture_selected_key(&mut self) {
         let Some(Selection::Entity(target_e)) = self.selection else {
             self.controls.notice = "Select an entity to keyframe".into();
@@ -347,53 +411,19 @@ impl Editor {
                 .world
                 .insert(host, ferrix_anim::AnimationPlayer::default());
         }
-        let t = self.timeline_time;
+        let t = self.anim_editor.current_time;
         if let Some(player) = self
             .scene
             .world
             .get_mut::<ferrix_anim::AnimationPlayer>(host)
         {
             player.clip.capture_transform(target_sid, t, tf);
+            self.anim_editor.load_clip(player.clip.clone());
+            self.anim_editor.set_time(t);
         }
+        self.timeline_time = self.anim_editor.current_time;
         self.controls.notice = format!("Keyframed #{0} at {t:.2}s", target_sid.0);
         self.auto_save_scene();
-    }
-
-    pub fn anim_scrub(&mut self, time: f32) {
-        self.timeline_time = time.max(0.0);
-        if let Some(host) = self.active_anim_entity()
-            && let Some(clip) = self
-                .scene
-                .world
-                .get::<ferrix_anim::AnimationPlayer>(host)
-                .map(|p| p.clip.clone())
-        {
-            self.timeline_time = self.timeline_time.min(clip.duration.max(0.1));
-            ferrix_anim::apply_clip(&mut self.scene.world, &clip, self.timeline_time);
-        }
-    }
-
-    pub fn anim_toggle_play(&mut self) {
-        self.timeline_playing = !self.timeline_playing;
-        self.timeline_last_tick = self.timeline_playing.then(std::time::Instant::now);
-    }
-
-    pub fn anim_stop(&mut self) {
-        self.timeline_playing = false;
-        self.timeline_last_tick = None;
-        self.anim_scrub(0.0);
-    }
-
-    pub fn anim_toggle_loop(&mut self) {
-        if let Some(host) = self.active_anim_entity()
-            && let Some(player) = self
-                .scene
-                .world
-                .get_mut::<ferrix_anim::AnimationPlayer>(host)
-        {
-            player.clip.looping = !player.clip.looping;
-            self.auto_save_scene();
-        }
     }
 
     pub fn run_bmesh_action(&mut self, id: ferrix_core::Entity, action: BMeshAction) {
@@ -959,7 +989,78 @@ impl Editor {
                 }
             }
         }
+        if self.material_preview.enabled {
+            let name = self
+                .material_preview
+                .active_material
+                .clone()
+                .unwrap_or_else(|| self.material_graph.active_file.clone());
+            if let Some(res) = self
+                .material_preview
+                .poll_disk_material(&self.project_root, &name)
+            {
+                match res {
+                    Ok(true) => {
+                        self.controls.notice = format!("Hot-reloaded material '{name}' on GPU");
+                        changed = true;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.controls.notice = format!("Material hot-reload error: {err}");
+                        changed = true;
+                    }
+                }
+            }
+        }
         changed
+    }
+
+    pub fn sync_material_preview(&mut self) {
+        if self.material_graph.compile_error.is_some()
+            || self.material_graph.compiled_wgsl.is_empty()
+        {
+            if let Some(err) = &self.material_graph.compile_error {
+                self.material_preview.last_error = Some(err.clone());
+            }
+            return;
+        }
+        let name = self.material_graph.active_file.clone();
+        let wgsl = self.material_graph.compiled_wgsl.clone();
+        if let Err(err) = self.material_preview.update_from_wgsl(&name, &wgsl) {
+            self.controls.notice = format!("Material preview error: {err}");
+        }
+    }
+
+    pub fn toggle_material_preview(&mut self) {
+        let next = !self.material_preview.enabled;
+        if next {
+            let _ = self.material_graph.compile();
+            self.sync_material_preview();
+        }
+        self.material_preview.set_enabled(next);
+        self.controls.notice = self.material_preview.status_text();
+    }
+
+    pub fn apply_material_to_selected(&mut self) {
+        let _ = self.material_graph.compile();
+        self.sync_material_preview();
+        self.material_preview
+            .set_target(crate::material_preview::PreviewTarget::SelectedOnly);
+        self.material_preview.set_enabled(true);
+        self.controls.notice = self.material_preview.status_text();
+    }
+
+    pub fn toggle_material_preview_target(&mut self) {
+        let next = match self.material_preview.target {
+            crate::material_preview::PreviewTarget::SelectedOnly => {
+                crate::material_preview::PreviewTarget::All
+            }
+            crate::material_preview::PreviewTarget::All => {
+                crate::material_preview::PreviewTarget::SelectedOnly
+            }
+        };
+        self.material_preview.set_target(next);
+        self.controls.notice = self.material_preview.status_text();
     }
     pub fn spawn_entity(&mut self) -> ferrix_core::Entity {
         self.spawn_primitive(MeshShape::Box)
@@ -1642,8 +1743,14 @@ impl Editor {
             return;
         }
         if self.material_mode {
-            if let Err(err) = self.material_graph.save(&self.project_root) {
-                self.controls.notice = format!("Material save failed · {err}");
+            match self.material_graph.save(&self.project_root) {
+                Ok(_) => {
+                    self.sync_material_preview();
+                    self.controls.notice = self.material_graph.notice.clone();
+                }
+                Err(err) => {
+                    self.controls.notice = format!("Material save failed · {err}");
+                }
             }
             return;
         }
@@ -1920,6 +2027,12 @@ impl Editor {
         }
         if self.canvas_mode {
             return self.canvas_input(event, command);
+        }
+        if self.timeline_open
+            && self.controls.edit.is_none()
+            && self.anim_key_down(key, command, shift)
+        {
+            return true;
         }
         if key == "f2" && self.controls.edit.is_none() {
             self.start_rename_selected();

@@ -157,6 +157,50 @@ impl Editor {
                     .child("Compile WGSL")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let _ = this.material_graph.compile();
+                        this.sync_material_preview();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("mat-live-preview")
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .text_size(px(12.))
+                    .when(self.material_preview.enabled, |s| {
+                        s.bg(rgb(0x16_2a_3a)).text_color(rgb(theme.accent))
+                    })
+                    .when(!self.material_preview.enabled, |s| {
+                        s.bg(rgb(theme.bar))
+                            .text_color(rgb(theme.muted))
+                            .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                    })
+                    .child(if self.material_preview.enabled {
+                        "Live 3D: On"
+                    } else {
+                        "Live 3D: Off"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_material_preview();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("mat-apply-selected")
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .text_size(px(12.))
+                    .bg(rgb(theme.bar))
+                    .text_color(rgb(theme.text))
+                    .hover(|s| s.bg(rgb(theme.border)))
+                    .child("Apply Selected")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_material_to_selected();
                         cx.notify();
                     })),
             )
@@ -176,6 +220,7 @@ impl Editor {
                         let root = this.project_root.clone();
                         match this.material_graph.save(&root) {
                             Ok(_) => {
+                                this.sync_material_preview();
                                 this.controls.notice = this.material_graph.notice.clone();
                             }
                             Err(err) => {
@@ -509,6 +554,9 @@ impl Editor {
                 cx.listener(|this, e: &MouseUpEvent, _, cx| {
                     let pt = this.material_graph_pt(e.position);
                     if this.material_graph.release(pt) {
+                        if this.material_preview.enabled {
+                            this.sync_material_preview();
+                        }
                         cx.notify();
                     }
                 }),
@@ -647,6 +695,9 @@ impl Editor {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.material_graph
                                             .adjust_color_channel(id, secondary, ch, -0.05);
+                                        if this.material_preview.enabled {
+                                            this.sync_material_preview();
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -664,6 +715,9 @@ impl Editor {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.material_graph
                                             .adjust_color_channel(id, secondary, ch, 0.05);
+                                        if this.material_preview.enabled {
+                                            this.sync_material_preview();
+                                        }
                                         cx.notify();
                                     })),
                             ),
@@ -745,12 +799,18 @@ impl Editor {
                                 .child(self.mat_btn("mat-sc-m", "-0.05", false).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         this.material_graph.adjust_scalar(id, -0.05);
+                                        if this.material_preview.enabled {
+                                            this.sync_material_preview();
+                                        }
                                         cx.notify();
                                     }),
                                 ))
                                 .child(self.mat_btn("mat-sc-p", "+0.05", false).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         this.material_graph.adjust_scalar(id, 0.05);
+                                        if this.material_preview.enabled {
+                                            this.sync_material_preview();
+                                        }
                                         cx.notify();
                                     }),
                                 )),
@@ -781,12 +841,18 @@ impl Editor {
                                     .child(self.mat_btn("mat-chk-m", "-1", false).on_click(
                                         cx.listener(move |this, _, _, cx| {
                                             this.material_graph.adjust_checker_scale(id, -1.0);
+                                            if this.material_preview.enabled {
+                                                this.sync_material_preview();
+                                            }
                                             cx.notify();
                                         }),
                                     ))
                                     .child(self.mat_btn("mat-chk-p", "+1", false).on_click(
                                         cx.listener(move |this, _, _, cx| {
                                             this.material_graph.adjust_checker_scale(id, 1.0);
+                                            if this.material_preview.enabled {
+                                                this.sync_material_preview();
+                                            }
                                             cx.notify();
                                         }),
                                     )),
@@ -962,8 +1028,15 @@ impl Editor {
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let root = this.project_root.clone();
-                            if let Err(err) = this.material_graph.load_material(&root, &mat_name) {
-                                this.material_graph.notice = err;
+                            match this.material_graph.load_material(&root, &mat_name) {
+                                Ok(()) => {
+                                    if this.material_preview.enabled {
+                                        this.sync_material_preview();
+                                    }
+                                }
+                                Err(err) => {
+                                    this.material_graph.notice = err;
+                                }
                             }
                             cx.notify();
                         })),
