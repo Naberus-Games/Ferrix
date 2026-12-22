@@ -3,6 +3,7 @@
 mod authoring;
 mod capture;
 mod state;
+mod tools_dcc;
 mod tools_ext;
 use authoring::{
     GamePlayReq, HudTx, MeshCreateReq, PlayHost, PrefabReq, execute_hud_tx, execute_mesh_create,
@@ -28,6 +29,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+};
+use tools_dcc::{
+    IkAnimateReq, RigMeshReq, SculptMeshReq, execute_ik_animate, execute_rig_mesh,
+    execute_sculpt_mesh,
 };
 use tools_ext::{
     AnimEditReq, MaterialReq, PluginRunReq, TerrainReq, execute_anim_edit, execute_material,
@@ -134,6 +139,18 @@ pub fn tools() -> Vec<Tool> {
             "terrain_create",
             "Generate, sculpt, or sample procedural heightfield terrain (ferrix.terrain + .glb mesh) that collides with the 120 Hz player and renders in the editor and Play Mode.",
         ),
+        spec::<SculptMeshReq>(
+            "sculpt_mesh",
+            "Digital sculpting workspace (assets/dcc/<name>.bmesh.ron): create primitives, apply clay/flatten/pinch/grab/smooth/crease strokes with symmetry, dyntopo subdivision, Surface Nets voxel remesh, conformal UV unwrap, and export .glb.",
+        ),
+        spec::<RigMeshReq>(
+            "rig_mesh",
+            "Skeletal rigging (assets/dcc/<name>.rig.ron): author bone hierarchies, run heat-diffusion automatic weight skinning, apply normalized multi-bone weight painting brushes, and export skinned .glb.",
+        ),
+        spec::<IkAnimateReq>(
+            "ik_animate",
+            "Inverse kinematics & non-linear animation sequencer: solve Two-Bone IK or FABRIK chains, author Bézier bone keyframes, inspect/retime entity dope sheets, and bake animated skinned .glb files.",
+        ),
     ]
 }
 
@@ -201,6 +218,9 @@ impl Server {
                 execute_plugin_run(&root, &parse(args)?)?
             }
             "terrain_create" => execute_terrain(&mut guard.session, parse(args)?)?,
+            "sculpt_mesh" => execute_sculpt_mesh(&mut guard.session, parse(args)?)?,
+            "rig_mesh" => execute_rig_mesh(&mut guard.session, parse(args)?)?,
+            "ik_animate" => execute_ik_animate(&mut guard.session, parse(args)?)?,
             "game_play" => {
                 let root = guard.session.project_root().to_path_buf();
                 let default_scene = guard.session.scene_path().to_path_buf();

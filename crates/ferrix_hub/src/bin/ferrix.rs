@@ -24,6 +24,9 @@ fn usage() -> &'static str {
      ferrix anim query|set-clip|key|remove-key|sample --project DIR [--scene PATH] [--id ID] [--target ID] [--prop PROP] [--time T] [--value X,Y,Z] [--easing E] [--duration D] [--save]\n  \
      ferrix material list|create|compile --project DIR [--scene PATH] [--name NAME] [--preset solid|checker|mix] [--color R,G,B] [--secondary R,G,B] [--roughness R] [--metallic M] [--emissive E] [--apply ID] [--save]\n  \
      ferrix terrain create|sculpt|sample|meshlets --project DIR [--scene PATH] [--id ID] [--preset flat|hills|canyon|island|crater] [--out assets/terrain.glb] [--size S] [--height H] [--res N] [--brush raise|lower|flatten|smooth] [--pos X,Z] [--radius R] [--strength V] [--tolerance T] [--save]\n  \
+     ferrix sculpt create|stroke|dyntopo|remesh|unwrap|export|info --project DIR --name NAME [--shape cube|sphere|cylinder|plane] [--subdivide N] [--brush clay|flatten|pinch|grab|smooth|crease] [--center X,Y,Z] [--delta X,Y,Z] [--radius R] [--strength S] [--voxel V] [--out assets/NAME.glb] [--spawn ID] [--pos X,Y,Z] [--save]\n  \
+     ferrix rig init|add-bone|auto-weight|paint-weight|export-glb|info --project DIR --name NAME [--bone NAME] [--parent IDX] [--head X,Y,Z] [--tail X,Y,Z] [--op add|subtract|replace|smooth] [--center X,Y,Z] [--radius R] [--strength S] [--value V] [--out assets/NAME_rigged.glb] [--spawn ID] [--save]\n  \
+     ferrix ik solve-two-bone|solve-fabrik|key-bone|bake-glb|dope-sheet --project DIR [--name NAME] [--clip NAME] [--time T] [--target X,Y,Z] [--root X,Y,Z] [--pole X,Y,Z] [--easing step|linear|ease_in_out|bezier] [--fps N] [--out assets/NAME_anim.glb] [--spawn ID] [--save]\n  \
      ferrix open scene|ui|code|assets|timeline|editor --project DIR [--select ID]\n  \
      ferrix play --project DIR [--scene PATH] [--mute] [--upscale] [--smoke-test]\n  \
      ferrix play-test --project DIR [--scene PATH] [--script FILE.json] [--pov FILE.png]\n  \
@@ -286,8 +289,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(
             "hud" | "check" | "scene" | "prefab" | "mesh" | "anim" | "material" | "terrain"
-            | "preset" | "tools" | "mcp" | "open" | "play" | "play-test" | "build" | "install"
-            | "doctor",
+            | "sculpt" | "rig" | "ik" | "preset" | "tools" | "mcp" | "open" | "play" | "play-test"
+            | "build" | "install" | "doctor",
         ) => workflow::execute(args),
         Some("plugin") if matches!(args.get(1).map(String::as_str), Some("verify" | "run")) => {
             workflow::execute(args)

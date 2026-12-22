@@ -5,6 +5,8 @@
 pub mod glb;
 pub mod material;
 pub mod modifiers;
+pub mod rig;
+pub mod sculpt;
 pub mod usda;
 pub mod uv;
 

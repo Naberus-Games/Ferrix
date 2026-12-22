@@ -38,7 +38,7 @@ fn discover_and_call_over_stdio() {
     assert!(init["capabilities"]["tools"].is_object());
     let list = request(2, "tools/list", json!({}));
     let tools = list["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 18);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);

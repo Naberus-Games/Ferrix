@@ -907,6 +907,214 @@ fn install(mut args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn sculpt_cmd(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<()> {
+    let sub = args
+        .first()
+        .cloned()
+        .ok_or("expected sculpt create|stroke|dyntopo|remesh|unwrap|export|info")?;
+    args.remove(0);
+    let save = take(&mut args, "--save");
+    let name = option(&mut args, "--name")?.ok_or("missing --name")?;
+    let mut req = json!({"action": sub, "name": name});
+    if let Some(v) = option(&mut args, "--shape")? {
+        req["shape"] = json!(v);
+    }
+    if let Some(v) = option(&mut args, "--subdivide")? {
+        req["subdivide"] = json!(v.parse::<u8>()?);
+    }
+    if let Some(v) = option(&mut args, "--size")? {
+        req["size"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--height")? {
+        req["height"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--brush")? {
+        req["brush"] = json!(v);
+    }
+    if let Some(v) = option(&mut args, "--center")? {
+        req["center"] = json!(parse_vec3(&v)?);
+    }
+    if let Some(v) = option(&mut args, "--delta")? {
+        req["delta"] = json!(parse_vec3(&v)?);
+    }
+    if let Some(v) = option(&mut args, "--radius")? {
+        req["radius"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--strength")? {
+        req["strength"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--max-edge")? {
+        req["max_edge_length"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--voxel")? {
+        req["voxel_size"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--out")? {
+        req["out_path"] = json!(v);
+    }
+    let spawned = if let Some(v) = option(&mut args, "--spawn")? {
+        req["spawn_id"] = json!(v.parse::<u64>()?);
+        req["revision"] = json!(0);
+        true
+    } else {
+        false
+    };
+    if let Some(v) = option(&mut args, "--pos")? {
+        req["pos"] = json!(parse_vec3(&v)?);
+    }
+    empty(&args)?;
+    let mut batch = vec![json!({"name": "sculpt_mesh", "arguments": req})];
+    if save && spawned {
+        batch.push(
+            json!({"name": "scene_diff_sync", "arguments": {"action": "save", "revision": 1}}),
+        );
+    }
+    run_batch(root, scene_arg, &batch)
+}
+
+fn rig_cmd(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<()> {
+    let sub = args
+        .first()
+        .cloned()
+        .ok_or("expected rig init|add-bone|auto-weight|paint-weight|export-glb|info")?;
+    args.remove(0);
+    let action = sub.replace('-', "_");
+    let save = take(&mut args, "--save");
+    let name = option(&mut args, "--name")?.ok_or("missing --name")?;
+    let mut req = json!({"action": action, "name": name});
+    if let Some(v) = option(&mut args, "--bone")? {
+        req["bone_name"] = json!(v);
+    }
+    if let Some(v) = option(&mut args, "--bone-index")? {
+        req["bone_index"] = json!(v.parse::<u16>()?);
+    }
+    if let Some(v) = option(&mut args, "--parent")? {
+        req["parent"] = json!(v.parse::<usize>()?);
+    }
+    if let Some(v) = option(&mut args, "--head")? {
+        req["head"] = json!(parse_vec3(&v)?);
+    }
+    if let Some(v) = option(&mut args, "--tail")? {
+        req["tail"] = json!(parse_vec3(&v)?);
+    }
+    if let Some(v) = option(&mut args, "--iterations")? {
+        req["iterations"] = json!(v.parse::<usize>()?);
+    }
+    if let Some(v) = option(&mut args, "--op")? {
+        req["op"] = json!(v);
+    }
+    if let Some(v) = option(&mut args, "--center")? {
+        req["center"] = json!(parse_vec3(&v)?);
+    }
+    if let Some(v) = option(&mut args, "--radius")? {
+        req["radius"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--strength")? {
+        req["strength"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--value")? {
+        req["value"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--out")? {
+        req["out_path"] = json!(v);
+    }
+    let spawned = if let Some(v) = option(&mut args, "--spawn")? {
+        req["spawn_id"] = json!(v.parse::<u64>()?);
+        req["revision"] = json!(0);
+        true
+    } else {
+        false
+    };
+    if let Some(v) = option(&mut args, "--pos")? {
+        req["pos"] = json!(parse_vec3(&v)?);
+    }
+    empty(&args)?;
+    let mut batch = vec![json!({"name": "rig_mesh", "arguments": req})];
+    if save && spawned {
+        batch.push(
+            json!({"name": "scene_diff_sync", "arguments": {"action": "save", "revision": 1}}),
+        );
+    }
+    run_batch(root, scene_arg, &batch)
+}
+
+fn ik_cmd(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<()> {
+    let sub = args
+        .first()
+        .cloned()
+        .ok_or("expected ik solve-two-bone|solve-fabrik|key-bone|bake-glb|dope-sheet")?;
+    args.remove(0);
+    let action = sub.replace('-', "_");
+    let save = take(&mut args, "--save");
+    let mut req = json!({"action": action});
+    if let Some(v) = option(&mut args, "--name")? {
+        req["name"] = json!(v);
+    }
+    if let Some(v) = option(&mut args, "--clip")? {
+        req["clip_name"] = json!(v);
+    }
+    if let Some(v) = option(&mut args, "--root")? {
+        req["root"] = json!(parse_vec3(&v)?);
+    }
+    if let Some(v) = option(&mut args, "--target")? {
+        req["target"] = json!(parse_vec3(&v)?);
+    }
+    if let Some(v) = option(&mut args, "--pole")? {
+        req["pole"] = json!(parse_vec3(&v)?);
+    }
+    if let Some(v) = option(&mut args, "--upper-len")? {
+        req["upper_len"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--lower-len")? {
+        req["lower_len"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--bone-index")? {
+        req["bone_index"] = json!(v.parse::<usize>()?);
+    }
+    if let Some(v) = option(&mut args, "--time")? {
+        req["time"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--easing")? {
+        req["easing"] = json!(v);
+    }
+    if let Some(v) = option(&mut args, "--fps")? {
+        req["fps"] = json!(v.parse::<f32>()?);
+    }
+    if let Some(v) = option(&mut args, "--out")? {
+        req["out_path"] = json!(v);
+    }
+    if let Some(v) = option(&mut args, "--entity")? {
+        req["entity_id"] = json!(v.parse::<u64>()?);
+    }
+    if let Some(v) = option(&mut args, "--scale")? {
+        req["retime_scale"] = json!(v.parse::<f32>()?);
+        req["revision"] = json!(0);
+    }
+    if let Some(v) = option(&mut args, "--offset")? {
+        req["retime_offset"] = json!(v.parse::<f32>()?);
+        req["revision"] = json!(0);
+    }
+    let spawned = if let Some(v) = option(&mut args, "--spawn")? {
+        req["spawn_id"] = json!(v.parse::<u64>()?);
+        req["revision"] = json!(0);
+        true
+    } else {
+        false
+    };
+    if let Some(v) = option(&mut args, "--pos")? {
+        req["pos"] = json!(parse_vec3(&v)?);
+    }
+    empty(&args)?;
+    let mut batch = vec![json!({"name": "ik_animate", "arguments": req})];
+    if save && (spawned || req.get("retime_scale").is_some() || req.get("retime_offset").is_some())
+    {
+        batch.push(
+            json!({"name": "scene_diff_sync", "arguments": {"action": "save", "revision": 1}}),
+        );
+    }
+    run_batch(root, scene_arg, &batch)
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn execute(mut args: Vec<String>) -> Result<()> {
     let action = args.remove(0);
@@ -941,6 +1149,9 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
         "anim" => anim(&root, scene_arg.as_deref(), args),
         "material" => material(&root, scene_arg.as_deref(), args),
         "terrain" => terrain(&root, scene_arg.as_deref(), args),
+        "sculpt" => sculpt_cmd(&root, scene_arg.as_deref(), args),
+        "rig" => rig_cmd(&root, scene_arg.as_deref(), args),
+        "ik" => ik_cmd(&root, scene_arg.as_deref(), args),
         "hud" => hud(&root, args),
         "check" => {
             empty(&args)?;

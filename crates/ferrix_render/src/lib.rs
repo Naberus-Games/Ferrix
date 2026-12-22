@@ -5,6 +5,7 @@ pub mod cull;
 pub mod geometry;
 mod gi;
 pub mod scene;
+pub mod sculpt;
 pub mod upscale;
 pub mod visibility;
 pub mod vtex;

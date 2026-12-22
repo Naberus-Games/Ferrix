@@ -111,6 +111,10 @@ fn parse_easing(raw: Option<&str>) -> Result<Easing, String> {
         "step" => Ok(Easing::Step),
         "linear" => Ok(Easing::Linear),
         "ease_in_out" | "ease" | "smooth" => Ok(Easing::EaseInOut),
+        "bezier" => Ok(Easing::Bezier {
+            out_tangent: [0.42, 0.0],
+            in_tangent: [0.58, 1.0],
+        }),
         other => Err(format!("unknown easing {other:?}")),
     }
 }

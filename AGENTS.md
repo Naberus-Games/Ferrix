@@ -60,7 +60,9 @@ creation, inspection, edits, validation, presets or host builds.
   material graphs (`assets/materials/*.mat.ron` + `.wgsl`), and
   `ferrix plugin verify|run --project DIR` for sandboxed Wasm plugin execution, and
   `ferrix terrain create|sculpt|sample --project DIR` for procedural heightfield terrain
-  (`ferrix.terrain` + `.glb` mesh with 120 Hz heightfield collision).
+  (`ferrix.terrain` + `.glb` mesh with 120 Hz heightfield collision), and
+  `ferrix sculpt|rig|ik --project DIR` for M8 digital sculpting, skeletal rigging,
+  heat-diffusion skinning, weight painting, Two-Bone/FABRIK IK, and Bézier animation baking.
 - Use `ferrix scene render --project DIR --out FILE.png [--focus ID]` (or MCP
   `viewport_inspect` with `mode: "scene"`) for full PBR + GLB + light + HUD offscreen
   capture. Use `ferrix play-test --project DIR [--script FILE.json] [--pov FILE.png]`
@@ -83,7 +85,7 @@ creation, inspection, edits, validation, presets or host builds.
 | --- | --- | --- |
 | [Godot command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) | Standalone installable CLI (`ferrix install` / `ferrix doctor`), reusable `.ferrix/export.ron` presets, project creation, multi-scene `--scene` entry points, scene/prefab/mesh/HUD transactions, script syntax and HUD checks, headless 120 Hz `play-test` assertions, host builds and windowed Play Mode | Signed release installers/channels (Homebrew/winget/apt) and multi-target cross-compilation toolchains |
 | [Unreal BuildCookRun](https://dev.epicgames.com/documentation/en-us/unreal-engine/build-operations-cooking-packaging-deploying-and-running-projects-in-unreal-engine) | Asset locks, sparse sync, meshlet cooking, host runtime compilation and deterministic package manifests | Incremental dependency cooking, target SDK builds, signing, deployment and on-device test reports. Mobile bundle layouts alone do not verify mobile execution |
-| Automated authoring | Shared editor and MCP scene schema, full-scene PBR + GLB + HUD offscreen capture, headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, keyframe animation curve editing (`anim_edit`), PBR material graph authoring (`material_create`), sandboxed Wasm plugin execution (`plugin_run`), interactive focused views | Live WGSL material graph hot-binding into `SceneRenderer` drawables and visual node-graph editor panel |
+| Automated authoring | Shared editor and MCP scene schema, full-scene PBR + GLB + HUD offscreen capture, headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, digital sculpting + dyntopo + Surface Nets voxel remesh (`sculpt_mesh`), skeletal rigging + heat-diffusion auto-weight + weight painting (`rig_mesh`), Two-Bone/FABRIK IK + Bézier sequencer + animated skinned `.glb` baking (`ik_animate`), keyframe animation curve editing (`anim_edit`), live WGSL PBR material graphs (`material_create`), sandboxed Wasm plugin execution (`plugin_run`), interactive focused views | Visual node-graph material editor panel and interactive viewport sculpting/rigging gizmos |
 | Runtime coverage | PBR, shadows, physics, audio, navigation, animation, scripts, input, HUD, procedural heightfield terrain (`ferrix_terrain`) and chunked world streaming | Integrated multiplayer replication, streaming terrain GPU paging, accessibility and localization workflows, and platform-specific performance evidence |
 
 Distinguish the sandbox's 60 Hz velocity step and cube-only PNG from the
@@ -313,6 +315,25 @@ and update this table when the implementation and tests land.
   Canvas component variants & transition curves and editor B-Rep/plugin integration.
   Keep `ferrix_bmesh` and `ferrix_plugin` headless, Rust 1.87+ compatible,
   `unsafe_code = "forbid"`, and free of `gpui`, editor and MCP dependencies.
+
+- M8 adds full DCC parity over MCP and CLI:
+  - Digital sculpting (`ferrix_bmesh::sculpt` + GPU compute `ferrix_render::sculpt` /
+    `sculpt.wgsl`): Clay, Flatten, Pinch, Grab, Smooth, and Crease brushes with X/Y/Z
+    symmetry, crack-free dynamic topology spatial subdivision (`subdivide_region`),
+    and Surface Nets voxel remeshing (`voxel_remesh`).
+  - Skeletal rigging (`ferrix_bmesh::rig` + `ferrix_bmesh::glb::encode_skinned_glb`):
+    hierarchical bone authoring (`Skeleton`/`Bone`), screened-Poisson heat-diffusion
+    auto-skinning (`auto_weight_heat_diffusion`), multi-bone weight painting with
+    normalized 4-bone influences (`paint_weight`), and skinned + animated glTF 2.0
+    `.glb` export.
+  - Non-linear animation sequencer & IK (`ferrix_anim::ik`, `ferrix_anim::sequencer`,
+    `Easing::Bezier`): analytic Two-Bone IK with pole vector, iterative FABRIK for
+    arbitrary chains, cubic Bézier curve sampling, dope-sheet retiming, and
+    uniform skeletal channel baking.
+  - Structured MCP tools (`sculpt_mesh`, `rig_mesh`, `ik_animate`) and `ferrix`
+    CLI commands (`ferrix sculpt|rig|ik`), verified end-to-end by
+    `m8_end_to_end_agent_dcc_pipeline_via_mcp` and GPU compute test
+    `gpu_sculpt_grab_and_clay_displace_vertices`.
 
 Keep `ferrix_core` genre-independent and usable headlessly. Keep rendering,
 editor dependencies, platform UI and game logic outside the core. The PDFs in

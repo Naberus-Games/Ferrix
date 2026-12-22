@@ -4,6 +4,9 @@
 //! `ferrix_editor`, saved inside `.ferrix/sandbox.ron`, and played on the
 //! 120 Hz fixed clock in Play Mode.
 
+pub mod ik;
+pub mod sequencer;
+
 use ferrix_core::prelude::{Entity, Quat, SceneId, SceneRegistry, Transform, Vec3, World};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -12,12 +15,65 @@ use std::collections::BTreeMap;
 pub const ANIM_PLAYER_KEY: &str = "ferrix.anim";
 
 /// Interpolation curve between consecutive keyframes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub enum Easing {
     Step,
     #[default]
     Linear,
     EaseInOut,
+    /// Cubic Bézier curve from `(0, 0)` to `(1, 1)` with normalized control points
+    /// `out_tangent` (P1) and `in_tangent` (P2).
+    Bezier {
+        out_tangent: [f32; 2],
+        in_tangent: [f32; 2],
+    },
+}
+
+fn cubic_bezier_coord(p1: f32, p2: f32, u: f32) -> f32 {
+    let inv = 1.0 - u;
+    3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+}
+
+fn cubic_bezier_deriv(p1: f32, p2: f32, u: f32) -> f32 {
+    let inv = 1.0 - u;
+    3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+}
+
+/// Evaluate cubic Bézier Y at horizontal fraction `t` in `[0, 1]`.
+#[must_use]
+pub fn sample_cubic_bezier(out_tangent: [f32; 2], in_tangent: [f32; 2], t: f32) -> f32 {
+    let x1 = out_tangent[0].clamp(0.0, 1.0);
+    let y1 = out_tangent[1];
+    let x2 = in_tangent[0].clamp(0.0, 1.0);
+    let y2 = in_tangent[1];
+    let t = t.clamp(0.0, 1.0);
+
+    // Solve x(u) = t using Newton-Raphson with bisection safeguard.
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut u = t;
+    for _ in 0..8 {
+        let x = cubic_bezier_coord(x1, x2, u);
+        let err = x - t;
+        if err.abs() < 1e-5 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let d = cubic_bezier_deriv(x1, x2, u);
+        if d.abs() > 1e-5 {
+            let next = u - err / d;
+            if next > lo && next < hi {
+                u = next;
+                continue;
+            }
+        }
+        u = f32::midpoint(lo, hi);
+    }
+    cubic_bezier_coord(y1, y2, u)
 }
 
 impl Easing {
@@ -29,6 +85,10 @@ impl Easing {
             Self::Step => 0.0,
             Self::Linear => t,
             Self::EaseInOut => t * t * (3.0 - 2.0 * t),
+            Self::Bezier {
+                out_tangent,
+                in_tangent,
+            } => sample_cubic_bezier(out_tangent, in_tangent, t),
         }
     }
 }
