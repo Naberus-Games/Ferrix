@@ -11,6 +11,12 @@ use gpui::{
     MouseUpEvent, Path, PathBuilder, Pixels, Point, Rgba, ScrollEvent, canvas, div, point,
     prelude::*, px, rgb, rgba,
 };
+use std::cell::Cell;
+
+thread_local! {
+    /// Captured screen-space `(origin, size)` of `material_view` from GPUI canvas prepaint.
+    static MATERIAL_VIEW_BOUNDS: Cell<Option<(Vec2, Vec2)>> = const { Cell::new(None) };
+}
 
 fn color_f32_to_u32(c: [f32; 3]) -> u32 {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -52,20 +58,36 @@ fn build_bezier_wire(
 }
 
 impl Editor {
+    fn material_view_size(&self) -> Vec2 {
+        MATERIAL_VIEW_BOUNDS.with(|c| {
+            c.get().map_or(self.extent, |(_, size)| {
+                Vec2::new(size.x.max(1.0), size.y.max(1.0))
+            })
+        })
+    }
+
     fn material_graph_pt(&self, pos: Point<Pixels>) -> Vec2 {
-        self.material_graph.screen_to_graph(self.local(pos))
+        let local = MATERIAL_VIEW_BOUNDS.with(|c| {
+            c.get().map_or_else(
+                || self.local(pos),
+                |(origin, _)| Vec2::new(f32::from(pos.x), f32::from(pos.y)) - origin,
+            )
+        });
+        self.material_graph.screen_to_graph(local)
     }
 
     fn mat_btn(&self, id: &'static str, label: &'static str, active: bool) -> gpui::Stateful<Div> {
         let theme = self.workspace.palette;
         div()
             .id(id)
+            .flex_none()
+            .whitespace_nowrap()
             .cursor_pointer()
             .rounded(px(5.))
             .border_1()
             .border_color(rgb(if active { theme.accent } else { theme.border }))
-            .px(px(8.))
-            .py(px(3.))
+            .px(px(7.))
+            .py(px(2.))
             .text_size(px(11.))
             .when(active, |s| {
                 s.bg(rgb(0x16_2a_3a)).text_color(rgb(theme.accent))
@@ -87,51 +109,60 @@ impl Editor {
 
         div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(6.))
+            .gap(px(4.))
             .child(
                 div()
                     .id("mat-add-color")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .bg(rgb(0x21_40_3f))
                     .text_color(rgb(theme.accent))
                     .child("+ Color")
                     .on_click(cx.listener(|this, _, _, cx| {
+                        let size = this.material_view_size();
                         this.material_graph
-                            .add_node_near_center(NodeKind::ConstantColor, this.extent);
+                            .add_node_near_center(NodeKind::ConstantColor, size);
                         cx.notify();
                     })),
             )
             .child(
                 div()
                     .id("mat-add-mix")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .bg(rgb(theme.bar))
                     .text_color(rgb(theme.text))
                     .hover(|s| s.bg(rgb(theme.border)))
                     .child("+ Mix")
                     .on_click(cx.listener(|this, _, _, cx| {
+                        let size = this.material_view_size();
                         this.material_graph
-                            .add_node_near_center(NodeKind::MixColor, this.extent);
+                            .add_node_near_center(NodeKind::MixColor, size);
                         cx.notify();
                     })),
             )
             .child(
                 div()
                     .id("mat-snap")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .when(snap, |s| s.bg(rgb(0x3b_33_1c)).text_color(rgb(0xec_cb_5b)))
                     .when(!snap, |s| {
                         s.text_color(rgb(theme.muted))
@@ -146,15 +177,17 @@ impl Editor {
             .child(
                 div()
                     .id("mat-compile")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .bg(rgb(theme.bar))
                     .text_color(rgb(theme.text))
                     .hover(|s| s.bg(rgb(theme.border)))
-                    .child("Compile WGSL")
+                    .child("Compile")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let _ = this.material_graph.compile();
                         this.sync_material_preview();
@@ -164,11 +197,13 @@ impl Editor {
             .child(
                 div()
                     .id("mat-live-preview")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .when(self.material_preview.enabled, |s| {
                         s.bg(rgb(0x16_2a_3a)).text_color(rgb(theme.accent))
                     })
@@ -178,9 +213,9 @@ impl Editor {
                             .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
                     })
                     .child(if self.material_preview.enabled {
-                        "Live 3D: On"
+                        "3D: On"
                     } else {
-                        "Live 3D: Off"
+                        "3D: Off"
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_material_preview();
@@ -190,15 +225,17 @@ impl Editor {
             .child(
                 div()
                     .id("mat-apply-selected")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .bg(rgb(theme.bar))
                     .text_color(rgb(theme.text))
                     .hover(|s| s.bg(rgb(theme.border)))
-                    .child("Apply Selected")
+                    .child("Apply")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.apply_material_to_selected();
                         cx.notify();
@@ -207,15 +244,17 @@ impl Editor {
             .child(
                 div()
                     .id("mat-save")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .bg(rgb(0x1b_3a_2f))
                     .text_color(rgb(0x68_df_d3))
                     .hover(|s| s.bg(rgb(0x25_4e_40)))
-                    .child("Save .mat.ron")
+                    .child("Save")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let root = this.project_root.clone();
                         match this.material_graph.save(&root) {
@@ -234,11 +273,13 @@ impl Editor {
             .child(
                 div()
                     .id("mat-reset-view")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .text_color(rgb(theme.muted))
                     .hover(|s| s.bg(rgb(theme.border)))
                     .child(zoom_pct)
@@ -252,8 +293,9 @@ impl Editor {
     fn draw_material_grid(&self, mut container: Div) -> Div {
         let zoom = self.material_graph.zoom;
         let step = (32.0 * zoom).max(16.0);
-        let w = self.extent.x.max(640.0);
-        let h = self.extent.y.max(360.0);
+        let view = self.material_view_size();
+        let w = view.x.max(640.0);
+        let h = view.y.max(360.0);
         let offset_x = self.material_graph.pan.x.rem_euclid(step);
         let offset_y = self.material_graph.pan.y.rem_euclid(step);
 
@@ -293,7 +335,14 @@ impl Editor {
         zoom: f32,
     ) -> impl IntoElement {
         canvas(
-            |_, _, _| {},
+            |bounds, _, _| {
+                MATERIAL_VIEW_BOUNDS.with(|c| {
+                    c.set(Some((
+                        Vec2::new(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                        Vec2::new(f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                    )));
+                });
+            },
             move |bounds, (), window, _| {
                 let origin = bounds.origin;
                 let to_screen = |p: Vec2| p * zoom + pan;
@@ -321,6 +370,7 @@ impl Editor {
         )
         .absolute()
         .inset_0()
+        .size_full()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -339,18 +389,29 @@ impl Editor {
 
         let header = div()
             .flex()
+            .flex_none()
             .items_center()
             .justify_between()
+            .gap(px(4.))
             .h(px(NODE_HEADER_H * zoom))
             .px(px(8.0 * zoom))
+            .overflow_hidden()
+            .whitespace_nowrap()
             .bg(rgb(kind.header_rgb()))
             .text_size(px((11.0 * zoom).clamp(8.0, 16.0)))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(0xf8_fa_fc))
-            .child(format!("{} #{id}", kind.label()))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(format!("{} #{id}", kind.label())),
+            )
             .when(is_output, |h| {
                 h.child(
                     div()
+                        .flex_none()
                         .rounded(px(3.))
                         .px(px(4.))
                         .bg(rgba(0x00_00_00_55))
@@ -381,10 +442,12 @@ impl Editor {
                 row = row.child(
                     div()
                         .flex()
+                        .min_w_0()
                         .items_center()
                         .gap(px(5.0 * zoom))
                         .child(
                             div()
+                                .flex_none()
                                 .size(px((8.0 * zoom).clamp(5.0, 12.0)))
                                 .rounded(px(8.0 * zoom))
                                 .border_1()
@@ -393,6 +456,9 @@ impl Editor {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_color(rgb(if inp.connected.is_some() {
                                     theme.text
                                 } else {
@@ -413,11 +479,18 @@ impl Editor {
                 row = row.child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap(px(5.0 * zoom))
-                        .child(div().text_color(rgb(theme.text)).child(out.label))
                         .child(
                             div()
+                                .whitespace_nowrap()
+                                .text_color(rgb(theme.text))
+                                .child(out.label),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
                                 .size(px((8.0 * zoom).clamp(5.0, 12.0)))
                                 .rounded(px(8.0 * zoom))
                                 .bg(rgb(dot_col)),
@@ -496,6 +569,7 @@ impl Editor {
     }
 
     /// Interactive node-graph canvas view (handles mouse/scroll events).
+    #[allow(clippy::too_many_lines)]
     pub fn material_view(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
         let wires = self.material_graph.wires();
@@ -575,6 +649,7 @@ impl Editor {
         }
 
         // Floating live WGSL / diagnostic status bar along bottom edge.
+        let show_hint = self.material_view_size().x >= 680.0;
         let status_strip = div()
             .absolute()
             .left(px(10.))
@@ -582,7 +657,9 @@ impl Editor {
             .bottom(px(10.))
             .h(px(28.))
             .px(px(10.))
+            .gap(px(8.))
             .rounded(px(6.))
+            .overflow_hidden()
             .flex()
             .items_center()
             .justify_between()
@@ -595,12 +672,22 @@ impl Editor {
             .border_color(rgb(if has_err { 0xef_44_44 } else { theme.border }))
             .text_size(px(11.))
             .text_color(rgb(if has_err { 0xfc_a5_a5 } else { 0x94_a3_b8 }))
-            .child(self.material_graph.status_text())
             .child(
                 div()
-                    .text_color(rgb(theme.muted))
-                    .child("Drag output -> input to wire · Click input to unlink · Scroll to pan"),
-            );
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(self.material_graph.status_text()),
+            )
+            .when(show_hint, |s| {
+                s.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(rgb(theme.muted))
+                        .child("Drag out->in · Click in to unlink · Scroll pan"),
+                )
+            });
 
         canvas_div.child(status_strip)
     }
@@ -624,7 +711,8 @@ impl Editor {
                     .hover(|s| s.bg(rgb(theme.border)))
                     .child(kind.short_label())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.material_graph.add_node_near_center(kind, this.extent);
+                        let size = this.material_view_size();
+                        this.material_graph.add_node_near_center(kind, size);
                         cx.notify();
                     })),
             );
@@ -976,6 +1064,8 @@ impl Editor {
                             .cursor_pointer()
                             .rounded(px(5.))
                             .p(px(6.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .bg(rgb(0x0b_0d_11))
                             .border_1()
                             .border_color(rgb(if name_active {
@@ -1113,6 +1203,8 @@ impl Editor {
                     div()
                         .rounded(px(6.))
                         .p(px(8.))
+                        .min_w_0()
+                        .overflow_hidden()
                         .bg(rgb(0x09_0b_10))
                         .border_1()
                         .border_color(rgb(if is_err { 0x99_1b_1b } else { theme.border }))
@@ -1165,13 +1257,18 @@ impl Editor {
         let key = event.keystroke.key.as_str();
         if let Some(mut draft) = self.material_graph.draft_name.take() {
             match key {
-                "enter" => {
+                "enter" | "return" => {
                     self.material_graph.set_material_name(&draft);
                     return true;
                 }
                 "escape" => return true,
                 "backspace" => {
                     draft.pop();
+                    self.material_graph.draft_name = Some(draft);
+                    return true;
+                }
+                "space" | " " => {
+                    draft.push('_');
                     self.material_graph.draft_name = Some(draft);
                     return true;
                 }

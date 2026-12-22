@@ -13,8 +13,8 @@ use crate::{
 use ferrix_core::prelude::Vec3;
 use glam::Vec2;
 use gpui::{
-    Context, Div, FontWeight, Path, PathBuilder, Pixels, Point, Rgba, canvas, div, point,
-    prelude::*, px, rgb, rgba,
+    Context, Div, FontWeight, MouseButton, Path, PathBuilder, Pixels, Point, Rgba, canvas, div,
+    point, prelude::*, px, rgb, rgba,
 };
 use std::f32::consts::TAU;
 
@@ -399,36 +399,39 @@ impl Editor {
         }
     }
 
-    /// Compact mode toggle strip (`Object | Sculpt | Rig | Weight | IK Pose`) for `viewport_header`.
+    /// Compact mode toggle strip (`Obj | Sculpt | Rig | Weight | IK`) for `viewport_header`.
     pub fn dcc_mode_strip(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
         let mut strip = div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(2.))
+            .gap(px(1.))
             .p(px(2.))
-            .rounded(px(7.))
+            .rounded(px(6.))
             .bg(rgb(0x0c_0e_12))
             .border_1()
             .border_color(rgb(theme.border));
 
         for mode in ViewportDccMode::ALL {
             let active = self.dcc.mode == mode;
-            let id = match mode {
-                ViewportDccMode::Object => "dcc-mode-object",
-                ViewportDccMode::Sculpt => "dcc-mode-sculpt",
-                ViewportDccMode::Rig => "dcc-mode-rig",
-                ViewportDccMode::WeightPaint => "dcc-mode-weight",
-                ViewportDccMode::IkPose => "dcc-mode-ik",
+            let (id, label) = match mode {
+                ViewportDccMode::Object => ("dcc-mode-object", "Obj"),
+                ViewportDccMode::Sculpt => ("dcc-mode-sculpt", "Sculpt"),
+                ViewportDccMode::Rig => ("dcc-mode-rig", "Rig"),
+                ViewportDccMode::WeightPaint => ("dcc-mode-weight", "Weight"),
+                ViewportDccMode::IkPose => ("dcc-mode-ik", "IK"),
             };
             strip = strip.child(
                 div()
                     .id(id)
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
-                    .rounded(px(5.))
-                    .px(px(7.))
+                    .rounded(px(4.))
+                    .px(px(5.))
                     .py(px(2.))
-                    .text_size(px(11.))
+                    .text_size(px(10.5))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -441,7 +444,7 @@ impl Editor {
                         s.text_color(rgb(theme.muted))
                             .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
                     })
-                    .child(mode.label())
+                    .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.dcc.set_mode(mode);
                         this.controls.notice = this.dcc.status_text();
@@ -474,14 +477,25 @@ impl Editor {
         .size_full();
         view = view.child(draw_canvas);
 
-        if self.dcc.mode == ViewportDccMode::WeightPaint {
-            view = view.child(self.dcc_weight_legend());
-        }
+        let mut bottom_stack = div()
+            .absolute()
+            .left(px(10.))
+            .right(px(10.))
+            .bottom(px(10.))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(6.));
 
-        view.child(self.dcc_floating_strip(cx))
+        if self.dcc.mode == ViewportDccMode::WeightPaint {
+            bottom_stack = bottom_stack.child(self.dcc_weight_legend(cx));
+        }
+        bottom_stack = bottom_stack.child(self.dcc_floating_strip(cx));
+
+        view.child(bottom_stack)
     }
 
-    fn dcc_weight_legend(&self) -> Div {
+    fn dcc_weight_legend(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
         let stops: [(&str, u32); 5] = [
             ("0.0", 0x14_40_ff),
@@ -491,10 +505,8 @@ impl Editor {
             ("1.0", 0xff_26_0d),
         ];
         let mut row = div()
-            .absolute()
-            .left(px(12.))
-            .bottom(px(52.))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(6.))
             .px(px(8.))
@@ -505,6 +517,14 @@ impl Editor {
             .border_color(rgb(theme.border))
             .text_size(px(10.))
             .text_color(rgb(theme.muted))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
             .child("Weight:");
         for (lbl, col) in stops {
             row = row.child(
@@ -523,20 +543,27 @@ impl Editor {
     fn dcc_floating_strip(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
         let mut bar = div()
-            .absolute()
-            .left(px(12.))
-            .bottom(px(12.))
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(6.))
-            .px(px(10.))
+            .max_w_full()
+            .gap(px(4.))
+            .px(px(8.))
             .py(px(5.))
             .rounded(px(8.))
             .bg(rgba(0x10_14_1c_e8))
             .border_1()
             .border_color(rgb(theme.border))
-            .text_size(px(11.))
-            .text_color(rgb(theme.text));
+            .text_size(px(10.5))
+            .text_color(rgb(theme.text))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            );
 
         match self.dcc.mode {
             ViewportDccMode::Sculpt => {
@@ -857,11 +884,21 @@ impl Editor {
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(4.))
+            .min_w_0()
             .text_size(px(11.))
-            .child(div().text_color(rgb(theme.muted)).child(label))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(rgb(theme.muted))
+                    .child(label),
+            )
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(4.))
                     .child(
@@ -915,6 +952,8 @@ impl Editor {
         let mut col = div()
             .flex()
             .flex_col()
+            .min_w_0()
+            .overflow_hidden()
             .gap(px(8.))
             .p(px(10.))
             .rounded(px(8.))
@@ -1052,13 +1091,22 @@ impl Editor {
             }
             ViewportDccMode::Rig | ViewportDccMode::WeightPaint => {
                 // Bone list selector
-                let mut bones_box = div().flex().flex_col().gap(px(3.));
+                let mut bones_box = div()
+                    .id("dcc-bones-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .max_h(px(160.))
+                    .overflow_y_scroll();
                 for (i, bone) in self.dcc.skeleton.bones.iter().enumerate() {
                     let selected = self.dcc.selected_bone == Some(i);
                     let label = format!("{} ({:.2}m)", bone.name, bone.length());
                     bones_box = bones_box.child(
                         div()
                             .id(("dcc-bone-row", i))
+                            .flex_none()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .px(px(6.))
                             .py(px(3.))

@@ -7,8 +7,14 @@ use ferrix_ui::{Dim, UiNode, Widget};
 use glam::Vec2;
 use gpui::{
     Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollEvent, div, prelude::*, px, rgb, rgba,
+    ScrollEvent, canvas, div, prelude::*, px, rgb, rgba,
 };
+use std::cell::Cell;
+
+thread_local! {
+    /// Captured screen-space `(origin, size)` of `canvas_view` from GPUI canvas prepaint.
+    static UI_CANVAS_BOUNDS: Cell<Option<(Vec2, Vec2)>> = const { Cell::new(None) };
+}
 
 fn rgba_u32(c: [f32; 4], opacity: f32) -> u32 {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -24,16 +30,31 @@ fn find_node<'a>(root: &'a UiNode, id: &str) -> Option<&'a UiNode> {
 }
 
 impl Editor {
+    fn canvas_view_size(&self) -> Vec2 {
+        UI_CANVAS_BOUNDS.with(|c| {
+            c.get().map_or(self.extent, |(_, size)| {
+                Vec2::new(size.x.max(1.0), size.y.max(1.0))
+            })
+        })
+    }
+
     pub fn canvas_origin(&self) -> Vec2 {
+        let view = self.canvas_view_size();
         let board = self.canvas.artboard * self.canvas.zoom;
         Vec2::new(
-            ((self.extent.x - board.x) * 0.5).floor() + self.canvas.pan.x,
-            ((self.extent.y - board.y) * 0.5).floor() + self.canvas.pan.y,
+            ((view.x - board.x) * 0.5).floor() + self.canvas.pan.x,
+            ((view.y - board.y) * 0.5).floor() + self.canvas.pan.y,
         )
     }
 
     pub fn canvas_local(&self, p: Point<Pixels>) -> Vec2 {
-        (self.local(p) - self.canvas_origin()) / self.canvas.zoom.max(0.1)
+        let local = UI_CANVAS_BOUNDS.with(|c| {
+            c.get().map_or_else(
+                || self.local(p),
+                |(origin, _)| Vec2::new(f32::from(p.x), f32::from(p.y)) - origin,
+            )
+        });
+        (local - self.canvas_origin()) / self.canvas.zoom.max(0.1)
     }
 
     pub fn canvas_toolbar(&self, cx: &mut Context<Self>) -> Div {
@@ -43,16 +64,19 @@ impl Editor {
         let snap = self.canvas.snap_grid;
         div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(6.))
+            .gap(px(4.))
             .child(
                 div()
                     .id("canvas-add")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .bg(rgb(0x21_40_3f))
                     .text_color(rgb(accent))
                     .child("+ Panel")
@@ -65,11 +89,13 @@ impl Editor {
             .child(
                 div()
                     .id("canvas-snap")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .when(snap, |s| s.bg(rgb(0x3b_33_1c)).text_color(rgb(0xec_cb_5b)))
                     .when(!snap, |s| {
                         s.text_color(rgb(muted)).hover(|s| s.bg(rgb(border)))
@@ -83,13 +109,15 @@ impl Editor {
             .child(
                 div()
                     .id("canvas-sync")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .hover(|s| s.bg(rgb(border)))
-                    .child("Sync RON/JSON")
+                    .child("Sync")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let root = this.ferrix_dir();
                         if let Err(err) = this.canvas.save_sync(&root) {
@@ -101,11 +129,13 @@ impl Editor {
             .child(
                 div()
                     .id("canvas-reset-view")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .rounded(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
                     .text_color(rgb(muted))
                     .hover(|s| s.bg(rgb(border)))
                     .child(format!("{:.0}%", self.canvas.zoom * 100.0))
@@ -161,7 +191,7 @@ impl Editor {
         match &node.widget {
             Widget::Panel => el,
             Widget::Button(s) | Widget::Label(s) => el.child(s.clone()),
-            Widget::Menu(items) => el.child(items[0].clone()),
+            Widget::Menu(items) => el.child(items.first().cloned().unwrap_or_default()),
             Widget::Slider(v) => {
                 let h = node.font_size * zoom * 0.25;
                 let d = h * 3.;
@@ -193,6 +223,7 @@ impl Editor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn canvas_view(&self, cx: &mut Context<Self>) -> Div {
         let origin = self.canvas_origin();
         let zoom = self.canvas.zoom;
@@ -245,6 +276,21 @@ impl Editor {
             artboard = self.draw_canvas_selection(artboard, sel_id, rect, zoom, accent);
         }
 
+        let bounds_tracker = canvas(
+            |bounds, _, _| {
+                UI_CANVAS_BOUNDS.with(|c| {
+                    c.set(Some((
+                        Vec2::new(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                        Vec2::new(f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                    )));
+                });
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
         div()
             .relative()
             .flex_1()
@@ -296,6 +342,7 @@ impl Editor {
                     }
                 }),
             )
+            .child(bounds_tracker)
             .child(artboard)
     }
 
@@ -431,6 +478,7 @@ impl Editor {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(4.))
                     .child(
                         self.inspector_btn("ah-l", "Left", h_cur == AnchorH::Left)
@@ -463,6 +511,7 @@ impl Editor {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(4.))
                     .child(
                         self.inspector_btn("av-t", "Top", v_cur == AnchorV::Top)
@@ -507,6 +556,7 @@ impl Editor {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(6.))
                     .child(
                         self.inspector_btn("sz-w", if w_pct { "W: %" } else { "W: px" }, w_pct)
@@ -750,6 +800,7 @@ impl Editor {
         panel.child(
             div()
                 .id("widget-inspector")
+                .flex_1()
                 .overflow_y_scroll()
                 .min_h_0()
                 .p(px(14.))
