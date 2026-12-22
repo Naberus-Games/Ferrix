@@ -25,10 +25,12 @@ design targets. Report which devices and backends you actually tested.
 ## Working with agents and focused windows
 
 Start with the CLI. Build it in this checkout with
-`cargo build --locked -p ferrix_hub --bin ferrix`. Use `target/debug/ferrix`
-below. The workflow commands run Cargo from this engine checkout. Keep the
-checkout available. Neither the Hub window nor GPUI is required for project
-creation, inspection, edits, validation or host builds.
+`cargo build --locked -p ferrix_hub --bin ferrix` or install standalone
+companion binaries once with `target/debug/ferrix install [--dir DIR] [--with-editor]`
+so `ferrix` invokes sibling `ferrix_mcp`, `horror_kit`, and `ferrix_editor`
+directly without Cargo overhead (check with `ferrix doctor`, or override via
+`FERRIX_BIN_DIR`). Neither the Hub window nor GPUI is required for project
+creation, inspection, edits, validation, presets or host builds.
 
 - Inspect `ferrix --help` and `ferrix tools` for commands and JSON schemas.
   Run `ferrix scene query --project DIR` before editing. Use stable IDs.
@@ -46,10 +48,22 @@ creation, inspection, edits, validation or host builds.
   Use Tab for panels. Editor autosave settings apply to manual edits.
   Use `open ui|code|assets|timeline` for the requested workspace or
   `play --project DIR` for gameplay. Only use `open editor` for the full layout.
-- Use `hud query --project DIR` for the runtime HUD. Feed edited JSON into
-  `hud apply --project DIR` and add `--save` to synchronize RON and JSON.
-- Run `ferrix check --project DIR`, then `ferrix build --project DIR --out NEW_DIR`
-  for a native desktop package. Check assets separately with `assets verify`.
+- Use `hud query --project DIR` for the runtime HUD, `hud edit --project DIR [--save]`
+  for individual widget transactions (`add`/`update`/`remove`), or `hud apply --project DIR`
+  for full-tree replacement (with `--save` syncing both RON and JSON).
+- Use `ferrix mesh create --project DIR --shape cube|plane|cylinder|sphere --out assets/NAME.glb`
+  (with optional `--subdivide`, `--color`, `--spawn ID --pos X,Y,Z --save`) to generate
+  procedural B-Rep `.glb` assets that render directly in the scene editor and Play Mode.
+  Use `ferrix prefab save|spawn|list --project DIR` for reusable entity hierarchies.
+- Use `ferrix scene render --project DIR --out FILE.png [--focus ID]` (or MCP
+  `viewport_inspect` with `mode: "scene"`) for full PBR + GLB + light + HUD offscreen
+  capture. Use `ferrix play-test --project DIR [--script FILE.json] [--pov FILE.png]`
+  or MCP `game_play` (`start`/`step`/`state`/`stop` with `capture_pov: true`) to play
+  and assert gameplay headlessly at 120 Hz. Pass `--scene PATH` for non-default scenes.
+- Run `ferrix check --project DIR`, save reusable or custom export presets with
+  `ferrix preset save --project DIR --name NAME [--target TARGET|custom:SLUG] [--out DIR] [--app-name APP] [--bundle-id ID] [--data-dir SUBDIR] [--include PATH] [--exclude PAT] [--meta K=V] [--hook CMD] [--no-binary]`,
+  then `ferrix build --project DIR --preset NAME` (or `--out NEW_DIR`) for a
+  native desktop or custom package. Check assets separately with `assets verify`.
   Smoke-test the packaged executable with `--smoke-test --mute` on a display.
 - Implement new authoring operations as window-independent functions with
   validation, a scriptable entry point, machine-readable output and tests.
@@ -61,9 +75,9 @@ creation, inspection, edits, validation or host builds.
 
 | Workflow | Ferrix today | Next capability to verify |
 | --- | --- | --- |
-| [Godot command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) | Project creation, scene transactions, script syntax and HUD checks, host builds and windowed Play Mode | Installed CLI independent of the source checkout, arbitrary scene entry points, headless gameplay tests and reusable export presets |
+| [Godot command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) | Standalone installable CLI (`ferrix install` / `ferrix doctor`), reusable `.ferrix/export.ron` presets, project creation, multi-scene `--scene` entry points, scene/prefab/mesh/HUD transactions, script syntax and HUD checks, headless 120 Hz `play-test` assertions, host builds and windowed Play Mode | Signed release installers/channels (Homebrew/winget/apt) and multi-target cross-compilation toolchains |
 | [Unreal BuildCookRun](https://dev.epicgames.com/documentation/en-us/unreal-engine/build-operations-cooking-packaging-deploying-and-running-projects-in-unreal-engine) | Asset locks, sparse sync, meshlet cooking, host runtime compilation and deterministic package manifests | Incremental dependency cooking, target SDK builds, signing, deployment and on-device test reports. Mobile bundle layouts alone do not verify mobile execution |
-| Automated authoring | Shared editor and MCP scene schema, typed transactions, history, component RON, interactive views | Full-scene offscreen capture, individual HUD widget transactions, prefab workflows, animation curve editing, mesh and material operations and plugin commands through typed tools |
+| Automated authoring | Shared editor and MCP scene schema, full-scene PBR + GLB + HUD offscreen capture, headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, interactive focused views | Animation curve editing, PBR material graph node editing, and Wasm plugin commands through typed tools |
 | Runtime coverage | PBR, shadows, physics, audio, navigation, animation, scripts, input and HUD | Integrated multiplayer replication, large-world streaming, terrain tools, accessibility and localization workflows, and platform-specific performance evidence |
 
 Distinguish the sandbox's 60 Hz velocity step and cube-only PNG from the

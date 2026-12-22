@@ -268,6 +268,7 @@ struct Frame {
 }
 
 pub struct Session {
+    project_root: PathBuf,
     registry: SceneRegistry,
     path: PathBuf,
     baseline: Option<String>,
@@ -304,11 +305,12 @@ fn decode(registry: &SceneRegistry, source: Option<&str>) -> Result<World> {
 }
 
 impl Session {
-    pub fn open(path: PathBuf) -> Result<Self> {
+    pub fn open_scene(project_root: PathBuf, path: PathBuf) -> Result<Self> {
         let registry = ferrix_scene::registry()?;
         let baseline = read(&path)?;
         let world = decode(&registry, baseline.as_deref())?;
         Ok(Self {
+            project_root,
             registry,
             path,
             baseline,
@@ -321,6 +323,77 @@ impl Session {
             undo: None,
             redo: None,
         })
+    }
+
+    pub fn project_root(&self) -> &std::path::Path {
+        &self.project_root
+    }
+
+    pub fn scene_path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn registry(&self) -> &SceneRegistry {
+        &self.registry
+    }
+
+    pub fn world(&self) -> &World {
+        &self.current.world
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn panels(&self) -> &[Panel] {
+        &self.current.panels
+    }
+
+    pub fn has_scene_visuals(&self) -> bool {
+        let w = &self.current.world;
+        w.query::<ferrix_scene::Visual>().next().is_some()
+            || w.query::<ferrix_render::scene::MeshAsset>()
+                .next()
+                .is_some()
+            || w.query::<ferrix_scene::PointLight>().next().is_some()
+    }
+
+    pub fn mutate_world<T, F>(&mut self, revision: u64, f: F) -> Result<(Value, T)>
+    where
+        F: FnOnce(&SceneRegistry, &mut World) -> Result<T>,
+    {
+        let mut next = self.stage(revision)?;
+        let out = f(&self.registry, &mut next.world)?;
+        verify(&next.world)?;
+        let status = self.commit(next)?;
+        Ok((status, out))
+    }
+
+    pub fn inspect_scene(
+        &self,
+        focus_id: Option<u64>,
+        width: u32,
+        height: u32,
+    ) -> Result<(Value, Option<Vec3>)> {
+        let world = &self.current.world;
+        let focus = if let Some(id) = focus_id {
+            let e = find(world, id)?;
+            world.get::<Transform>(e).map(|tf| tf.translation)
+        } else {
+            None
+        };
+        Ok((
+            json!({
+                "revision": self.revision,
+                "tick": self.current.tick,
+                "mode": "scene",
+                "focus_id": focus_id,
+                "entities": rows(&self.registry, world)?.into_values().collect::<Vec<_>>(),
+                "width": width,
+                "height": height
+            }),
+            focus,
+        ))
     }
 
     fn check(&self, revision: u64) -> Result<()> {

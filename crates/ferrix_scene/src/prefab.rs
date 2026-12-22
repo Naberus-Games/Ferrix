@@ -1,6 +1,8 @@
 //! Prefab save and instantiation helpers shared by the CLI, MCP server, and editor.
 
-use ferrix_core::prelude::{DocumentKind, Entity, Name, Parent, SceneId, SceneRegistry, Transform, Vec3, World};
+use ferrix_core::prelude::{
+    DocumentKind, Entity, Name, Parent, SceneId, SceneRegistry, Transform, Vec3, World,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,

@@ -1,7 +1,11 @@
 use rmcp::ServiceExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{error::Error, path::Path};
+use std::{
+    error::Error,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,12 +14,12 @@ struct Request {
     arguments: Value,
 }
 
-fn batch(root: &Path) -> Result<(), Box<dyn Error>> {
+fn batch(root: &Path, scene: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let requests: Vec<Request> = serde_json::from_reader(std::io::stdin().lock())?;
     if requests.is_empty() {
         return Err("expected a nonempty JSON array of requests".into());
     }
-    let server = ferrix_mcp::Server::open(root)?;
+    let server = ferrix_mcp::Server::open_scene(root, scene)?;
     let mut out = Vec::new();
     let count = requests.len();
     for (i, r) in requests.into_iter().enumerate() {
@@ -23,7 +27,7 @@ fn batch(root: &Path) -> Result<(), Box<dyn Error>> {
             return Err("save must be the last request".into());
         }
         let result = server.execute(&r.name, r.arguments)?;
-        if r.name == "viewport_inspect" {
+        if r.name == "viewport_inspect" || r.name == "game_play" {
             out.push(json!(result));
         } else {
             out.push(result.structured_content.ok_or("missing tool response")?);
@@ -50,10 +54,15 @@ fn check_scripts(dir: &Path, vm: &ferrix_script::ScriptVm) -> Result<usize, Box<
     Ok(count)
 }
 
-fn validate(root: &Path) -> Result<(), Box<dyn Error>> {
+fn validate(root: &Path, scene: Option<&Path>) -> Result<(), Box<dyn Error>> {
     use ferrix_ui::UiTree;
     let dir = root.join(".ferrix");
-    let world = ferrix_scene::registry()?.load(dir.join("sandbox.ron"))?;
+    let scene_path = match scene {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => root.join(p),
+        None => dir.join("sandbox.ron"),
+    };
+    let world = ferrix_scene::registry()?.load(&scene_path)?;
     ferrix_core::hierarchy::validate_hierarchy(&world)?;
     let ron = dir.join("hud.ron");
     let json = dir.join("hud.json");
@@ -82,13 +91,60 @@ fn validate(root: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn play_test(
+    root: &Path,
+    scene: Option<&Path>,
+    pov_out: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let scene_path = match scene {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => root.join(p),
+        None => root.join(".ferrix/sandbox.ron"),
+    };
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw)?;
+    let script: ferrix_mcp::PlayTestScript = if raw.trim().is_empty() {
+        ferrix_mcp::PlayTestScript::default()
+    } else {
+        serde_json::from_str(&raw)?
+    };
+    let report = ferrix_mcp::run_play_test(&scene_path, &script, pov_out)?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args_os().skip(1);
-    let root = args
-        .next()
-        .map_or_else(std::env::current_dir, |s| Ok(s.into()))?;
-    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let root = if args.is_empty() {
+        std::env::current_dir()?
+    } else {
+        PathBuf::from(args.remove(0))
+    };
+
+    // Extract optional `--scene <path>` anywhere in remaining args.
+    let scene: Option<PathBuf> = if let Some(i) = args.iter().position(|a| a == "--scene") {
+        args.remove(i);
+        if i >= args.len() {
+            return Err("missing value for --scene".into());
+        }
+        Some(PathBuf::from(args.remove(i)))
+    } else {
+        None
+    };
+
+    // Extract optional `--pov <path>` for `--play-test`.
+    let pov: Option<PathBuf> = if let Some(i) = args.iter().position(|a| a == "--pov") {
+        args.remove(i);
+        if i >= args.len() {
+            return Err("missing value for --pov".into());
+        }
+        Some(PathBuf::from(args.remove(i)))
+    } else {
+        None
+    };
+
+    match args.first().map(String::as_str) {
         Some("--hud-query") => {
             let path = root.join(".ferrix/hud.ron");
             let tree = ferrix_ui::UiTree::from_ron(&std::fs::read_to_string(path)?)?;
@@ -109,9 +165,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         Some("--validate") => {
-            return validate(&root);
+            return validate(&root, scene.as_deref());
         }
-        Some("--batch") => return batch(&root),
+        Some("--batch") => return batch(&root, scene.as_deref()),
+        Some("--play-test") => return play_test(&root, scene.as_deref(), pov.as_deref()),
         Some("--tools") => {
             println!("{}", serde_json::to_string(&ferrix_mcp::tools())?);
             return Ok(());
@@ -119,7 +176,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(_) => return Err("unknown mode".into()),
         None => {}
     }
-    ferrix_mcp::Server::open(&root)?
+    ferrix_mcp::Server::open_scene(&root, scene.as_deref())?
         .serve(rmcp::transport::stdio())
         .await?
         .waiting()

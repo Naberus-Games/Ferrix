@@ -1,19 +1,80 @@
-use serde_json::json;
+use ferrix_hub::{
+    CustomExport, ExportPreset, ExportTarget, load_export_presets, remove_export_preset,
+    upsert_export_preset,
+};
+use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     env,
     error::Error,
-    io::Write,
+    fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn cargo(action: &str, package: &str) -> Command {
+fn exe_name(base: &str) -> String {
+    format!("{base}{}", env::consts::EXE_SUFFIX)
+}
+
+fn checkout_root() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    root.join("Cargo.toml").is_file().then_some(root)
+}
+
+/// Locate a prebuilt standalone companion binary without invoking Cargo.
+/// Search order: `FERRIX_BIN_DIR` -> sibling of `ferrix` executable -> `PATH`.
+pub fn find_standalone_binary(bin_name: &str) -> Option<PathBuf> {
+    let file = exe_name(bin_name);
+    if let Some(dir) = env::var_os("FERRIX_BIN_DIR") {
+        let candidate = PathBuf::from(dir).join(&file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(&file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let candidate = dir.join(&file);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn cargo_in_checkout(action: &str, package: &str) -> Result<Command> {
+    let root = checkout_root().ok_or(
+        "engine source checkout unavailable; install companion binaries with `ferrix install` or set FERRIX_BIN_DIR",
+    )?;
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    cmd.current_dir(root)
         .args([action, "--quiet", "--locked", "-p", package]);
-    cmd
+    Ok(cmd)
+}
+
+/// Build a command targeting a companion tool (`ferrix_mcp`, `ferrix_editor`, `horror_kit`).
+/// Prefers a standalone sibling/installed binary and falls back to `cargo run` in a source checkout.
+fn tool_cmd(bin_name: &str, package: &str, features: &[&str]) -> Result<Command> {
+    if let Some(bin) = find_standalone_binary(bin_name) {
+        return Ok(Command::new(bin));
+    }
+    let mut cmd = cargo_in_checkout("run", package)?;
+    if !features.is_empty() {
+        cmd.arg("--features").arg(features.join(","));
+    }
+    cmd.arg("--");
+    Ok(cmd)
 }
 
 fn run(cmd: &mut Command) -> Result<()> {
@@ -44,6 +105,29 @@ fn option(args: &mut Vec<String>, key: &str) -> Result<Option<String>> {
     Ok(Some(args.remove(i)))
 }
 
+fn options_all(args: &mut Vec<String>, key: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    while let Some(v) = option(args, key)? {
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn parse_meta(pairs: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for item in pairs {
+        let (k, v) = item
+            .split_once('=')
+            .ok_or_else(|| format!("expected KEY=VALUE for --meta, got {item:?}"))?;
+        let key = k.trim();
+        if key.is_empty() {
+            return Err("empty key in --meta".into());
+        }
+        map.insert(key.to_owned(), v.to_owned());
+    }
+    Ok(map)
+}
+
 fn empty(args: &[String]) -> Result<()> {
     if args.is_empty() {
         Ok(())
@@ -52,12 +136,103 @@ fn empty(args: &[String]) -> Result<()> {
     }
 }
 
-fn scene(root: &Path, mut args: Vec<String>) -> Result<()> {
-    let mut cmd = cargo("run", "ferrix_mcp");
-    cmd.arg("--").arg(root).arg("--batch");
+fn parse_vec3(raw: &str) -> Result<[f32; 3]> {
+    let parts: Vec<f32> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<f32>())
+        .collect::<std::result::Result<_, _>>()?;
+    let [x, y, z] = parts.as_slice() else {
+        return Err(format!("expected X,Y,Z triple, got {raw:?}").into());
+    };
+    if ![*x, *y, *z].iter().all(|v| v.is_finite()) {
+        return Err("expected finite coordinates".into());
+    }
+    Ok([*x, *y, *z])
+}
+
+fn run_batch(root: &Path, scene_arg: Option<&str>, requests: &[Value]) -> Result<()> {
+    let mut cmd = tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?;
+    cmd.arg(root);
+    if let Some(s) = scene_arg {
+        cmd.args(["--scene", s]);
+    }
+    cmd.arg("--batch");
+    let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+    let sent = child
+        .stdin
+        .take()
+        .ok_or("missing stdin")?
+        .write_all(&serde_json::to_vec(requests)?);
+    let status = child.wait()?;
+    sent?;
+    if !status.success() {
+        return Err("scene operation failed".into());
+    }
+    Ok(())
+}
+
+fn scene(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<()> {
     let save = take(&mut args, "--save");
+    if args.first().map(String::as_str) == Some("render") {
+        args.remove(0);
+        let out = option(&mut args, "--out")?.ok_or("missing --out FILE.png")?;
+        let eye = option(&mut args, "--eye")?
+            .map(|s| parse_vec3(&s))
+            .transpose()?;
+        let target = option(&mut args, "--target")?
+            .map(|s| parse_vec3(&s))
+            .transpose()?;
+        let focus_id = option(&mut args, "--focus")?
+            .map(|s| s.parse::<u64>())
+            .transpose()?;
+        let width = option(&mut args, "--width")?
+            .map(|s| s.parse::<u32>())
+            .transpose()?;
+        let height = option(&mut args, "--height")?
+            .map(|s| s.parse::<u32>())
+            .transpose()?;
+        let no_hud = take(&mut args, "--no-hud");
+        let no_grid = take(&mut args, "--no-grid");
+        empty(&args)?;
+        let out_abs = env::current_dir()?.join(out);
+        let mut req = json!({
+            "mode": "scene",
+            "output_path": out_abs.to_string_lossy(),
+            "include_hud": !no_hud,
+            "show_grid": !no_grid,
+        });
+        if let Some(v) = eye {
+            req["eye"] = json!(v);
+        }
+        if let Some(v) = target {
+            req["target"] = json!(v);
+        }
+        if let Some(id) = focus_id {
+            req["focus_id"] = json!(id);
+        }
+        if let Some(w) = width {
+            req["width"] = json!(w);
+        }
+        if let Some(h) = height {
+            req["height"] = json!(h);
+        }
+        return run_batch(
+            root,
+            scene_arg,
+            &[json!({"name": "viewport_inspect", "arguments": req})],
+        );
+    }
+
     let mut requests = match args.as_slice() {
-        [action] if action == "batch" && !save => return run(&mut cmd),
+        [action] if action == "batch" && !save => {
+            let mut cmd = tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?;
+            cmd.arg(root);
+            if let Some(s) = scene_arg {
+                cmd.args(["--scene", s]);
+            }
+            cmd.arg("--batch");
+            return run(&mut cmd);
+        }
         [action] if action == "query" && !save => vec![],
         [action, id, x, y, z] if action == "move" => {
             let pos = [x.parse::<f32>()?, y.parse()?, z.parse()?];
@@ -69,60 +244,431 @@ fn scene(root: &Path, mut args: Vec<String>) -> Result<()> {
                 json!({"name":"scene_diff_sync","arguments":{"action":"diff"}}),
             ]
         }
-        _ => return Err("expected scene query | batch | move ID X Y Z [--save]".into()),
+        _ => {
+            return Err(
+                "expected scene query | batch | move ID X Y Z [--save] | render --out FILE.png"
+                    .into(),
+            );
+        }
     };
     requests.push(json!({"name":"ecs_query","arguments":{}}));
     if save {
         requests.push(json!({"name":"scene_diff_sync","arguments":{"action":"save","revision":1}}));
     }
-    let mut child = cmd.stdin(Stdio::piped()).spawn()?;
-    let sent = child
-        .stdin
-        .take()
-        .ok_or("missing stdin")?
-        .write_all(&serde_json::to_vec(&requests)?);
-    let status = child.wait()?;
-    sent?;
-    if !status.success() {
-        return Err("scene operation failed".into());
+    run_batch(root, scene_arg, &requests)
+}
+
+fn prefab(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<()> {
+    let sub = args
+        .first()
+        .cloned()
+        .ok_or("expected prefab list|save|spawn")?;
+    args.remove(0);
+    let save = take(&mut args, "--save");
+    match sub.as_str() {
+        "list" => {
+            empty(&args)?;
+            run_batch(
+                root,
+                scene_arg,
+                &[json!({"name":"prefab_tool","arguments":{"action":"list"}})],
+            )
+        }
+        "save" => {
+            let name = option(&mut args, "--name")?.ok_or("missing --name")?;
+            let id: u64 = option(&mut args, "--id")?.ok_or("missing --id")?.parse()?;
+            empty(&args)?;
+            run_batch(
+                root,
+                scene_arg,
+                &[json!({"name":"prefab_tool","arguments":{"action":"save","name":name,"id":id}})],
+            )
+        }
+        "spawn" => {
+            let name = option(&mut args, "--name")?.ok_or("missing --name")?;
+            let pos = option(&mut args, "--pos")?
+                .map(|s| parse_vec3(&s))
+                .transpose()?;
+            let rename = option(&mut args, "--rename")?;
+            empty(&args)?;
+            let mut arg = json!({"action":"instantiate","name":name,"revision":0});
+            if let Some(p) = pos {
+                arg["translation"] = json!(p);
+            }
+            if let Some(r) = rename {
+                arg["name_override"] = json!(r);
+            }
+            let mut reqs = vec![json!({"name":"prefab_tool","arguments":arg})];
+            if save {
+                reqs.push(
+                    json!({"name":"scene_diff_sync","arguments":{"action":"save","revision":1}}),
+                );
+            }
+            run_batch(root, scene_arg, &reqs)
+        }
+        _ => Err("expected prefab list | save | spawn".into()),
     }
+}
+
+fn mesh(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<()> {
+    let sub = args.first().cloned().ok_or("expected mesh create")?;
+    if sub != "create" {
+        return Err("expected mesh create".into());
+    }
+    args.remove(0);
+    let save = take(&mut args, "--save");
+    let shape = option(&mut args, "--shape")?.unwrap_or_else(|| "cube".into());
+    let file = option(&mut args, "--out")?.ok_or("missing --out assets/NAME.glb")?;
+    let size: f32 = option(&mut args, "--size")?
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(1.0);
+    let height: f32 = option(&mut args, "--height")?
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(1.0);
+    let subdivide: Option<u8> = option(&mut args, "--subdivide")?
+        .map(|s| s.parse())
+        .transpose()?;
+    let color = option(&mut args, "--color")?
+        .map(|s| parse_vec3(&s))
+        .transpose()?;
+    let spawn_id: Option<u64> = option(&mut args, "--spawn")?
+        .map(|s| s.parse())
+        .transpose()?;
+    let spawn_name = option(&mut args, "--name")?;
+    let pos = option(&mut args, "--pos")?
+        .map(|s| parse_vec3(&s))
+        .transpose()?;
+    empty(&args)?;
+
+    let mut arg = json!({
+        "shape": shape,
+        "file": file,
+        "size": size,
+        "height": height,
+    });
+    if let Some(levels) = subdivide {
+        arg["modifiers"] = json!([{"op": "subdivide", "levels": levels}]);
+    }
+    if let Some(c) = color {
+        arg["color"] = json!(c);
+    }
+    if let Some(id) = spawn_id {
+        arg["spawn_id"] = json!(id);
+        arg["revision"] = json!(0);
+        if let Some(n) = spawn_name {
+            arg["spawn_name"] = json!(n);
+        }
+        if let Some(p) = pos {
+            arg["translation"] = json!(p);
+        }
+    }
+    let mut reqs = vec![json!({"name": "mesh_create", "arguments": arg})];
+    if save && spawn_id.is_some() {
+        reqs.push(
+            json!({"name": "scene_diff_sync", "arguments": {"action": "save", "revision": 1}}),
+        );
+    }
+    run_batch(root, scene_arg, &reqs)
+}
+
+fn hud(root: &Path, mut args: Vec<String>) -> Result<()> {
+    let save = take(&mut args, "--save");
+    match args.as_slice() {
+        [a] if a == "query" && !save => run(tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?
+            .arg(root)
+            .arg("--hud-query")),
+        [a] if a == "apply" => {
+            let mode = if save { "--hud-save" } else { "--hud-check" };
+            run(tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?
+                .arg(root)
+                .arg(mode))
+        }
+        [a] if a == "edit" => {
+            let mut raw = String::new();
+            std::io::stdin().read_to_string(&mut raw)?;
+            let ops: Value = serde_json::from_str(&raw)?;
+            run_batch(
+                root,
+                None,
+                &[json!({"name": "hud_apply_tx", "arguments": {"operations": ops, "save": save}})],
+            )
+        }
+        _ => Err("expected hud query | apply [--save] | edit [--save]".into()),
+    }
+}
+
+fn preset(root: &Path, mut args: Vec<String>) -> Result<()> {
+    let sub = args
+        .first()
+        .cloned()
+        .ok_or("expected preset list | save | remove")?;
+    args.remove(0);
+    match sub.as_str() {
+        "list" => {
+            empty(&args)?;
+            let store = load_export_presets(root)?;
+            println!("{}", serde_json::to_string(&store)?);
+            Ok(())
+        }
+        "save" => {
+            let name = option(&mut args, "--name")?.ok_or("missing --name")?;
+            let (target, custom_name) = match option(&mut args, "--target")? {
+                Some(raw) => ExportTarget::parse_with_custom(&raw)
+                    .ok_or_else(|| format!("unknown export target {raw:?}"))?,
+                None => (ExportTarget::host_default(), None),
+            };
+            let app_name = option(&mut args, "--app-name")?
+                .or(option(&mut args, "--app")?)
+                .unwrap_or_else(|| "FerrixGame".into());
+            let bundle_id = option(&mut args, "--bundle-id")?.unwrap_or_default();
+            let version = option(&mut args, "--version")?.unwrap_or_else(|| "0.1.0".into());
+            let out_dir = option(&mut args, "--out")?.unwrap_or_else(|| format!("dist/{name}"));
+            let icon_path = option(&mut args, "--icon")?;
+            let data_subdir = option(&mut args, "--data-dir")?;
+            let include_paths = options_all(&mut args, "--include")?;
+            let exclude_patterns = options_all(&mut args, "--exclude")?;
+            let metadata = parse_meta(&options_all(&mut args, "--meta")?)?;
+            let post_export_hook = option(&mut args, "--hook")?;
+            let include_runtime = !take(&mut args, "--no-binary");
+            let debug = take(&mut args, "--debug");
+            empty(&args)?;
+            let store = upsert_export_preset(
+                root,
+                ExportPreset {
+                    name: name.clone(),
+                    target,
+                    app_name,
+                    bundle_id,
+                    version,
+                    out_dir,
+                    debug,
+                    include_runtime,
+                    icon_path,
+                    custom: CustomExport {
+                        target_name: custom_name,
+                        data_subdir,
+                        include_paths,
+                        exclude_patterns,
+                        metadata,
+                        post_export_hook,
+                    },
+                },
+            )?;
+            println!(
+                "{}",
+                json!({"saved": name, "count": store.presets.len(), "preset": store.presets.get(&name)})
+            );
+            Ok(())
+        }
+        "remove" => {
+            let name = option(&mut args, "--name")?.ok_or("missing --name")?;
+            empty(&args)?;
+            let store = remove_export_preset(root, &name)?;
+            println!("{}", json!({"removed": name, "count": store.presets.len()}));
+            Ok(())
+        }
+        _ => Err("expected preset list | save | remove".into()),
+    }
+}
+
+fn doctor() {
+    let checkout = checkout_root();
+    let probe = |bin: &str| {
+        if let Some(path) = find_standalone_binary(bin) {
+            json!({"mode": "standalone", "path": path.display().to_string()})
+        } else if let Some(root) = &checkout {
+            json!({"mode": "cargo_fallback", "checkout": root.display().to_string()})
+        } else {
+            json!({"mode": "missing"})
+        }
+    };
+    let exe = env::current_exe().ok().map(|p| p.display().to_string());
+    println!(
+        "{}",
+        json!({
+            "ferrix": exe,
+            "ferrix_bin_dir": env::var_os("FERRIX_BIN_DIR").map(|s| PathBuf::from(s).display().to_string()),
+            "binaries": {
+                "ferrix_mcp": probe("ferrix_mcp"),
+                "horror_kit": probe("horror_kit"),
+                "ferrix_editor": probe("ferrix_editor"),
+            }
+        })
+    );
+}
+
+fn default_install_dir() -> Result<PathBuf> {
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        return Ok(PathBuf::from(home).join(".local").join("bin"));
+    }
+    Err("could not determine home directory; pass --dir <path>".into())
+}
+
+fn cargo_build_binary(
+    package: &str,
+    bin_name: &str,
+    features: &[&str],
+    no_default_features: bool,
+    debug: bool,
+) -> Result<PathBuf> {
+    let mut build = cargo_in_checkout("build", package)?;
+    build.arg("--message-format=json-render-diagnostics");
+    if no_default_features {
+        build.arg("--no-default-features");
+    }
+    if !features.is_empty() {
+        build.arg("--features").arg(features.join(","));
+    }
+    if !debug {
+        build.arg("--release");
+    }
+    build.args(["--bin", bin_name]);
+    let result = build.output()?;
+    std::io::stderr().write_all(&result.stderr)?;
+    if !result.status.success() {
+        return Err(format!("build failed for {bin_name}").into());
+    }
+    result
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|v| v["target"]["name"] == bin_name && v["executable"].is_string())
+        .and_then(|v| v["executable"].as_str().map(PathBuf::from))
+        .ok_or_else(|| format!("missing built binary for {bin_name}").into())
+}
+
+fn install(mut args: Vec<String>) -> Result<()> {
+    let dir = match option(&mut args, "--dir")? {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                env::current_dir()?.join(p)
+            }
+        }
+        None => default_install_dir()?,
+    };
+    let debug = take(&mut args, "--debug");
+    let with_editor = take(&mut args, "--with-editor");
+    empty(&args)?;
+    fs::create_dir_all(&dir)?;
+
+    let mut targets: Vec<(&str, &str, Vec<&str>, bool)> = vec![
+        ("ferrix_hub", "ferrix", vec![], false),
+        ("ferrix_mcp", "ferrix_mcp", vec![], false),
+        ("horror_kit", "horror_kit", vec![], true),
+    ];
+    if with_editor {
+        targets.push(("ferrix_editor", "ferrix_editor", vec!["editor"], false));
+    }
+
+    let mut installed = Vec::new();
+    for (pkg, bin, feats, no_default) in targets {
+        let src = cargo_build_binary(pkg, bin, &feats, no_default, debug)?;
+        let dst = dir.join(exe_name(bin));
+        let tmp = dir.join(format!(".{}.tmp", exe_name(bin)));
+        fs::copy(&src, &tmp)?;
+        fs::rename(&tmp, &dst)?;
+        installed.push(json!({"name": bin, "path": dst.display().to_string()}));
+    }
+
+    println!(
+        "{}",
+        json!({
+            "installed_dir": dir.display().to_string(),
+            "profile": if debug { "debug" } else { "release" },
+            "binaries": installed,
+        })
+    );
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn execute(mut args: Vec<String>) -> Result<()> {
     let action = args.remove(0);
     if action == "tools" {
         empty(&args)?;
-        return run(cargo("run", "ferrix_mcp").args(["--", ".", "--tools"]));
+        return run(tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?.args([".", "--tools"]));
+    }
+    if action == "doctor" {
+        empty(&args)?;
+        doctor();
+        return Ok(());
+    }
+    if action == "install" {
+        return install(args);
     }
     let root = PathBuf::from(option(&mut args, "--project")?.ok_or("missing --project")?)
         .canonicalize()?;
-    let path = root.join(".ferrix/sandbox.ron");
-    if !path.is_file() {
-        return Err(format!("missing {}", path.display()).into());
+    let scene_arg = option(&mut args, "--scene")?;
+    let scene_path = match &scene_arg {
+        Some(s) => {
+            let p = PathBuf::from(s);
+            if p.is_absolute() { p } else { root.join(p) }
+        }
+        None => root.join(".ferrix/sandbox.ron"),
+    };
+    if action != "preset" && !scene_path.is_file() {
+        return Err(format!("missing {}", scene_path.display()).into());
     }
     match action.as_str() {
-        "hud" => {
-            let save = take(&mut args, "--save");
-            let mode = match args.as_slice() {
-                [a] if a == "query" && !save => "--hud-query",
-                [a] if a == "apply" && save => "--hud-save",
-                [a] if a == "apply" => "--hud-check",
-                _ => return Err("expected hud query or hud apply [--save]".into()),
-            };
-            run(cargo("run", "ferrix_mcp").arg("--").arg(root).arg(mode))
-        }
+        "preset" => preset(&root, args),
+        "hud" => hud(&root, args),
         "check" => {
             empty(&args)?;
-            run(cargo("run", "ferrix_mcp")
-                .arg("--")
-                .arg(root)
-                .arg("--validate"))
+            let mut cmd = tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?;
+            cmd.arg(&root);
+            if let Some(s) = &scene_arg {
+                cmd.args(["--scene", s]);
+            }
+            cmd.arg("--validate");
+            run(&mut cmd)
         }
-        "scene" => scene(&root, args),
+        "scene" => scene(&root, scene_arg.as_deref(), args),
+        "prefab" => prefab(&root, scene_arg.as_deref(), args),
+        "mesh" => mesh(&root, scene_arg.as_deref(), args),
         "mcp" => {
             empty(&args)?;
-            run(cargo("run", "ferrix_mcp").arg("--").arg(root))
+            let mut cmd = tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?;
+            cmd.arg(&root);
+            if let Some(s) = &scene_arg {
+                cmd.args(["--scene", s]);
+            }
+            run(&mut cmd)
+        }
+        "play-test" => {
+            let script = option(&mut args, "--script")?;
+            let pov = option(&mut args, "--pov")?;
+            empty(&args)?;
+            let mut cmd = tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?;
+            cmd.arg(&root);
+            if let Some(s) = &scene_arg {
+                cmd.args(["--scene", s]);
+            }
+            if let Some(p) = pov {
+                let abs = env::current_dir()?.join(p);
+                cmd.arg("--pov").arg(abs);
+            }
+            cmd.arg("--play-test");
+            if let Some(script_path) = script {
+                let bytes = std::fs::read(script_path)?;
+                let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+                child
+                    .stdin
+                    .take()
+                    .ok_or("missing stdin")?
+                    .write_all(&bytes)?;
+                let status = child.wait()?;
+                if !status.success() {
+                    return Err(format!("play-test failed ({status})").into());
+                }
+                Ok(())
+            } else {
+                run(&mut cmd)
+            }
         }
         "open" => {
             let selected = option(&mut args, "--select")?
@@ -137,10 +683,11 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
             ) {
                 return Err("unknown view".into());
             }
-            let mut cmd = cargo("run", "ferrix_editor");
-            cmd.args(["--features", "editor", "--", "--project"])
-                .arg(root)
-                .args(["--view", view]);
+            let mut cmd = tool_cmd("ferrix_editor", "ferrix_editor", &["editor"])?;
+            cmd.arg("--project").arg(root).args(["--view", view]);
+            if let Some(s) = &scene_arg {
+                cmd.args(["--scene", s]);
+            }
             if let Some(id) = selected {
                 cmd.arg("--select").arg(id.to_string());
             }
@@ -160,9 +707,9 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
             }) {
                 return Err("unknown play option".into());
             }
-            run(cargo("run", "horror_kit")
-                .args(["--", "--scene"])
-                .arg(path)
+            run(tool_cmd("horror_kit", "horror_kit", &[])?
+                .arg("--scene")
+                .arg(scene_path)
                 .args(args))
         }
         "build" => build_project(&root, args),
@@ -170,49 +717,169 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_project(root: &Path, mut args: Vec<String>) -> Result<()> {
-    let output = option(&mut args, "--out")?.ok_or("missing --out (new directory)")?;
-    let debug = take(&mut args, "--debug");
+    let preset_name = option(&mut args, "--preset")?;
+    let loaded_preset = if let Some(name) = preset_name.as_deref() {
+        let store = load_export_presets(root)?;
+        Some(
+            store
+                .presets
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown export preset {name:?}"))?,
+        )
+    } else {
+        None
+    };
+
+    let output = option(&mut args, "--out")?
+        .or_else(|| {
+            loaded_preset
+                .as_ref()
+                .map(|p| p.out_dir.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or("missing --out (new directory) or preset out_dir")?;
+    let target = option(&mut args, "--target")?.or_else(|| {
+        loaded_preset.as_ref().map(|p| {
+            if p.target == ExportTarget::Custom {
+                format!(
+                    "custom:{}",
+                    p.custom.target_name.as_deref().unwrap_or("custom")
+                )
+            } else {
+                p.target.slug().to_owned()
+            }
+        })
+    });
+    let app_name = option(&mut args, "--name")?
+        .or_else(|| loaded_preset.as_ref().map(|p| p.app_name.clone()))
+        .unwrap_or_else(|| "FerrixGame".into());
+    let bundle_id = option(&mut args, "--bundle-id")?.or_else(|| {
+        loaded_preset
+            .as_ref()
+            .map(|p| p.bundle_id.clone())
+            .filter(|s| !s.is_empty())
+    });
+    let version = option(&mut args, "--version")?.or_else(|| {
+        loaded_preset
+            .as_ref()
+            .map(|p| p.version.clone())
+            .filter(|s| !s.is_empty())
+    });
+    let icon = option(&mut args, "--icon")?
+        .or_else(|| loaded_preset.as_ref().and_then(|p| p.icon_path.clone()));
+    let data_dir = option(&mut args, "--data-dir")?.or_else(|| {
+        loaded_preset
+            .as_ref()
+            .and_then(|p| p.custom.data_subdir.clone())
+    });
+    let mut includes = loaded_preset
+        .as_ref()
+        .map(|p| p.custom.include_paths.clone())
+        .unwrap_or_default();
+    includes.extend(options_all(&mut args, "--include")?);
+    let mut excludes = loaded_preset
+        .as_ref()
+        .map(|p| p.custom.exclude_patterns.clone())
+        .unwrap_or_default();
+    excludes.extend(options_all(&mut args, "--exclude")?);
+    let mut metadata = loaded_preset
+        .as_ref()
+        .map(|p| p.custom.metadata.clone())
+        .unwrap_or_default();
+    metadata.extend(parse_meta(&options_all(&mut args, "--meta")?)?);
+    let hook = option(&mut args, "--hook")?.or_else(|| {
+        loaded_preset
+            .as_ref()
+            .and_then(|p| p.custom.post_export_hook.clone())
+    });
+    let no_binary = take(&mut args, "--no-binary")
+        || loaded_preset.as_ref().is_some_and(|p| !p.include_runtime);
+    let debug = take(&mut args, "--debug") || loaded_preset.as_ref().is_some_and(|p| p.debug);
+    let rebuild = take(&mut args, "--rebuild");
     empty(&args)?;
-    let out = env::current_dir()?.join(output);
+
+    let out = {
+        let p = PathBuf::from(&output);
+        if p.is_absolute() {
+            p
+        } else {
+            env::current_dir()?.join(p)
+        }
+    };
     if out.try_exists()? {
         return Err("choose a new output directory".into());
     }
-    run(cargo("run", "ferrix_mcp")
-        .arg("--")
+    run(tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?
         .arg(root)
         .arg("--validate"))?;
-    let mut build = cargo("build", "horror_kit");
-    build.args([
-        "--no-default-features",
-        "--message-format=json-render-diagnostics",
-    ]);
-    if !debug {
-        build.arg("--release");
-    }
-    let result = build.output()?;
-    std::io::stderr().write_all(&result.stderr)?;
-    if !result.status.success() {
-        return Err("runtime build failed".into());
-    }
-    let binary = result
-        .stdout
-        .split(|b| *b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
-        .find(|v| v["target"]["name"] == "horror_kit" && v["executable"].is_string())
-        .and_then(|v| v["executable"].as_str().map(String::from))
-        .ok_or("missing runtime artifact")?;
+
+    let binary = if no_binary {
+        None
+    } else if !rebuild && let Some(prebuilt) = find_standalone_binary("horror_kit") {
+        Some(prebuilt)
+    } else {
+        Some(cargo_build_binary(
+            "horror_kit",
+            "horror_kit",
+            &[],
+            true,
+            debug,
+        )?)
+    };
+
     std::fs::create_dir_all(out.parent().ok_or("invalid output")?)?;
     std::fs::create_dir(&out)?;
-    super::cmd_export(&[
+    let mut export_args = vec![
         "export".into(),
         "--project".into(),
         root.to_str().ok_or("invalid project path")?.into(),
         "--out".into(),
         out.to_str().ok_or("invalid output path")?.into(),
         "--name".into(),
-        "FerrixGame".into(),
-        "--binary".into(),
-        binary,
-    ])
+        app_name,
+    ];
+    if let Some(bin) = binary {
+        export_args.push("--binary".into());
+        export_args.push(bin.to_str().ok_or("invalid binary path")?.into());
+    }
+    if let Some(t) = target {
+        export_args.push("--target".into());
+        export_args.push(t);
+    }
+    if let Some(bid) = bundle_id {
+        export_args.push("--bundle-id".into());
+        export_args.push(bid);
+    }
+    if let Some(ver) = version {
+        export_args.push("--version".into());
+        export_args.push(ver);
+    }
+    if let Some(ic) = icon {
+        export_args.push("--icon".into());
+        export_args.push(ic);
+    }
+    if let Some(dd) = data_dir {
+        export_args.push("--data-dir".into());
+        export_args.push(dd);
+    }
+    for inc in includes {
+        export_args.push("--include".into());
+        export_args.push(inc);
+    }
+    for exc in excludes {
+        export_args.push("--exclude".into());
+        export_args.push(exc);
+    }
+    for (k, v) in metadata {
+        export_args.push("--meta".into());
+        export_args.push(format!("{k}={v}"));
+    }
+    if let Some(h) = hook {
+        export_args.push("--hook".into());
+        export_args.push(h);
+    }
+    super::cmd_export(&export_args)
 }

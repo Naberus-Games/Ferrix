@@ -2,33 +2,40 @@
 #[path = "ferrix/workflow.rs"]
 mod workflow;
 use ferrix_hub::{
-    ExportOptions, ExportTarget, ProjectTemplate, ReleaseChannel, create_project,
+    CustomExport, ExportOptions, ExportTarget, ProjectTemplate, ReleaseChannel, create_project,
     detect_blender_addon, detect_gh_auth, discover_projects, export_project, install_plugin,
     list_installed_plugins, load_updater_state, pin_engine_version,
     project::DEFAULT_ENGINE_VERSION, pull_project_scene, remove_plugin, rollback_toolchain,
     search_catalog, summarize_cache, switch_channel, verify_project_assets,
 };
 use ferrix_storage::AssetCache;
-use std::{env, path::PathBuf};
+use std::{collections::BTreeMap, env, path::PathBuf};
 
 fn usage() -> &'static str {
     "Usage:\n  \
      ferrix new <dir> [--name <name>] [--template starter|horror|empty] [--engine <ver>]\n  \
      ferrix tools\n  \
-     ferrix mcp --project DIR\n  \
-     ferrix scene query|batch --project DIR\n  \
-     ferrix scene move ID X Y Z --project DIR [--save]\n  \
+     ferrix mcp --project DIR [--scene PATH]\n  \
+     ferrix scene query|batch --project DIR [--scene PATH]\n  \
+     ferrix scene move ID X Y Z --project DIR [--scene PATH] [--save]\n  \
+     ferrix scene render --project DIR [--scene PATH] --out FILE.png [--eye X,Y,Z] [--target X,Y,Z] [--focus ID] [--width W] [--height H] [--no-hud] [--no-grid]\n  \
+     ferrix prefab list|save|spawn --project DIR [--scene PATH] [--name NAME] [--id ID] [--pos X,Y,Z] [--rename NEW] [--save]\n  \
+     ferrix mesh create --project DIR [--scene PATH] --shape cube|plane|cylinder|sphere --out assets/NAME.glb [--size S] [--height H] [--subdivide N] [--color R,G,B] [--spawn ID] [--name NAME] [--pos X,Y,Z] [--save]\n  \
      ferrix open scene|ui|code|assets|timeline|editor --project DIR [--select ID]\n  \
-     ferrix play --project DIR [--mute] [--upscale] [--smoke-test]\n  \
-     ferrix hud query|apply [--save] --project DIR\n  \
-     ferrix check --project DIR\n  \
-     ferrix build --project DIR --out NEW_DIR [--debug]\n  \
+     ferrix play --project DIR [--scene PATH] [--mute] [--upscale] [--smoke-test]\n  \
+     ferrix play-test --project DIR [--scene PATH] [--script FILE.json] [--pov FILE.png]\n  \
+     ferrix hud query|apply|edit [--save] --project DIR\n  \
+     ferrix check --project DIR [--scene PATH]\n  \
+     ferrix preset list|save|remove --project DIR [--name NAME] [--target TARGET|custom:NAME] [--out DIR] [--app-name APP] [--bundle-id ID] [--version VER] [--icon PATH] [--data-dir SUBDIR] [--include PATH]... [--exclude PAT]... [--meta K=V]... [--hook CMD] [--no-binary] [--debug]\n  \
+     ferrix build --project DIR [--preset NAME] [--out NEW_DIR] [--target TARGET|custom:NAME] [--name APP] [--bundle-id ID] [--icon PATH] [--data-dir SUBDIR] [--include PATH]... [--exclude PAT]... [--meta K=V]... [--hook CMD] [--no-binary] [--debug] [--rebuild]\n  \
+     ferrix install [--dir DIR] [--debug] [--with-editor]\n  \
+     ferrix doctor\n  \
      ferrix list [root_dir]\n  \
      ferrix pin <project_dir> <engine_version>\n  \
      ferrix assets pull --project <dir> --scene <scene_id|*> [--cache <dir>]\n  \
      ferrix assets verify --project <dir> [--scene <scene_id>]\n  \
      ferrix cache status [--cache <dir>]\n  \
-     ferrix export --project <dir> [--target macos-app|linux-bundle|windows-bundle|ios-bundle|android-bundle] [--out <dir>] [--name <app>] [--bundle-id <id>] [--icon <path>] [--binary <path>]\n  \
+     ferrix export --project <dir> [--target macos-app|linux-bundle|windows-bundle|ios-bundle|android-bundle|custom:<name>] [--out <dir>] [--name <app>] [--bundle-id <id>] [--icon <path>] [--binary <path>] [--data-dir <subdir>] [--include <path>]... [--exclude <pat>]... [--meta <k=v>]... [--hook <cmd>]\n  \
      ferrix plugin search [query] | list --project <dir> | install --project <dir> --from <dir> | remove --project <dir> --id <id>\n  \
      ferrix update status|switch <stable|beta|nightly> <version>|rollback [--dir <state_dir>]\n  \
      ferrix auth status\n  \
@@ -37,6 +44,30 @@ fn usage() -> &'static str {
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn flags_all(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| w[0] == name)
+        .map(|w| w[1].clone())
+        .collect()
+}
+
+fn parse_meta_pairs(
+    pairs: &[String],
+) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    let mut map = BTreeMap::new();
+    for item in pairs {
+        let (k, v) = item
+            .split_once('=')
+            .ok_or_else(|| format!("expected KEY=VALUE for --meta, got {item:?}"))?;
+        let key = k.trim();
+        if key.is_empty() {
+            return Err("empty key in --meta".into());
+        }
+        map.insert(key.to_owned(), v.to_owned());
+    }
+    Ok(map)
 }
 
 fn cmd_new(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -93,13 +124,14 @@ fn cmd_assets(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let project_dir = PathBuf::from(flag(args, "--project").ok_or("missing --project")?);
-    let target = flag(args, "--target").map_or(Ok(ExportTarget::host_default()), |raw| {
-        ExportTarget::parse(&raw).ok_or_else(|| {
-            format!(
-                "unknown target {raw:?} (use macos-app|linux-bundle|windows-bundle|ios-bundle|android-bundle)"
-            )
-        })
-    })?;
+    let (target, custom_target_name) =
+        flag(args, "--target").map_or(Ok((ExportTarget::host_default(), None)), |raw| {
+            ExportTarget::parse_with_custom(&raw).ok_or_else(|| {
+                format!(
+                    "unknown target {raw:?} (use macos-app|linux-bundle|windows-bundle|ios-bundle|android-bundle|custom:<name>)"
+                )
+            })
+        })?;
     let app_name = flag(args, "--name").unwrap_or_else(|| {
         project_dir
             .file_name()
@@ -110,6 +142,14 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let version = flag(args, "--version").unwrap_or_else(|| "0.1.0".into());
     let runtime_binary = flag(args, "--binary").map(PathBuf::from);
     let icon_path = flag(args, "--icon").map(PathBuf::from);
+    let custom = CustomExport {
+        target_name: custom_target_name,
+        data_subdir: flag(args, "--data-dir"),
+        include_paths: flags_all(args, "--include"),
+        exclude_patterns: flags_all(args, "--exclude"),
+        metadata: parse_meta_pairs(&flags_all(args, "--meta"))?,
+        post_export_hook: flag(args, "--hook"),
+    };
     let report = export_project(&ExportOptions {
         project_dir,
         output_dir,
@@ -119,6 +159,7 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         version,
         runtime_binary,
         icon_path,
+        custom,
     })?;
     println!(
         "Exported {} bundle to {} ({} files, {} B, {} excluded, binary={}, sha256={})",
@@ -240,9 +281,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", usage());
             Ok(())
         }
-        Some("hud" | "check" | "scene" | "tools" | "mcp" | "open" | "play" | "build") => {
-            workflow::execute(args)
-        }
+        Some(
+            "hud" | "check" | "scene" | "prefab" | "mesh" | "preset" | "tools" | "mcp" | "open"
+            | "play" | "play-test" | "build" | "install" | "doctor",
+        ) => workflow::execute(args),
         Some("new") => cmd_new(&args),
         Some("list") => {
             let root = args

@@ -14,15 +14,21 @@ uses a fresh project directory and a new output directory.
 ```sh
 cargo build --locked -p ferrix_hub --bin ferrix
 fx=target/debug/ferrix
+"$fx" install --dir ~/.local/bin                   # optional: standalone fast CLI
+"$fx" doctor                                       # check standalone vs cargo fallback
 "$fx" new MyGame --template starter
 "$fx" scene query --project MyGame
 "$fx" scene move 2 1 2 0 --project MyGame          # dry run
 "$fx" scene move 2 1 2 0 --project MyGame --save
 "$fx" check --project MyGame
-"$fx" build --project MyGame --out MyBuild
+"$fx" preset save --project MyGame --name mac-release --app-name MyGame --out MyBuild
+"$fx" build --project MyGame --preset mac-release
 ```
 
-The CLI invokes Cargo in the checkout where it was built. Check validates
+When companion binaries (`ferrix_mcp`, `horror_kit`, `ferrix_editor`) are
+installed beside `ferrix` (via `ferrix install` or `FERRIX_BIN_DIR` / `PATH`),
+`ferrix` runs them directly with zero Cargo overhead; otherwise it falls back to
+Cargo in the source checkout. Check validates
 the saved scene and hierarchy, HUD RON and any JSON mirror, and syntax of
 `.fx` files under `scripts/`. Asset verification and gameplay testing are
 separate. Build checks the project and packages the host desktop runtime
@@ -30,10 +36,17 @@ with game data. Use `--debug` for faster iteration. The runtime finds bundled
 data beside the executable or under macOS Resources. An explicit `--scene`
 takes precedence. Use `export` for other package layouts.
 
-Use `ferrix hud query --project DIR` to print the saved runtime HUD as JSON.
-Pipe a complete edited tree to `ferrix hud apply --project DIR` to validate it.
-Add `--save` to replace both HUD files. This is separate from the MCP session
-overlay. For visual review, run one command in a separate terminal. Each stays open
+Use `ferrix hud query --project DIR` to print the saved runtime HUD as JSON,
+`ferrix hud edit --project DIR [--save]` to apply individual widget `add`/`update`/`remove`
+operations over stdin, or `ferrix hud apply --project DIR [--save]` to replace the
+whole tree. Use `ferrix mesh create` to generate procedural `.glb` meshes under `assets/`
+(visible directly in the editor and Play Mode), `ferrix prefab save|spawn|list` for
+reusable prefabs, `ferrix scene render --project DIR --out scene.png` for full PBR + HUD
+offscreen capture, and `ferrix play-test --project DIR --script play.json --pov pov.png`
+to run headless 120 Hz gameplay assertions with first-person POV capture. Pass `--scene PATH`
+to target any scene file beyond `.ferrix/sandbox.ron`.
+
+For visual review, run one command in a separate terminal. Each stays open
 until its window closes. The focused views reuse the GPUI editor binary.
 The scene view starts without the activity rail, main toolbar or side panels.
 It tracks saved changes and uses the project's autosave setting for gizmo edits.
@@ -48,7 +61,8 @@ target/debug/ferrix play --project MyGame --mute
 ```
 
 Use `ferrix tools` for JSON schemas or `ferrix mcp --project MyGame` for stdio.
-The same seven tools accept a JSON array over stdin in one batch. Results
+The same eleven tools (including `viewport_inspect`, `hud_apply_tx`, `prefab_tool`,
+`mesh_create`, and `game_play`) accept a JSON array over stdin in one batch. Results
 follow request order. Errors exit nonzero. A save must be last. Omit it to
 discard the session. This example previews a rename and a local move.
 

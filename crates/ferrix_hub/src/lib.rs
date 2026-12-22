@@ -13,8 +13,9 @@ pub mod updater;
 pub use auth::{AuthStatus, detect_gh_auth};
 pub use blender::{BlenderAddonStatus, detect_blender_addon, install_blender_addon};
 pub use export::{
-    ExportError, ExportFileEntry, ExportManifest, ExportOptions, ExportReport, ExportTarget,
-    export_project, is_excluded_path,
+    CustomExport, ExportError, ExportFileEntry, ExportManifest, ExportOptions, ExportPreset,
+    ExportPresetStore, ExportReport, ExportTarget, export_project, is_excluded_path,
+    load_export_presets, remove_export_preset, save_export_presets, upsert_export_preset,
 };
 pub use plugins::{
     CatalogEntry, InstalledPlugin, PluginManagerError, install_plugin, list_installed_plugins,

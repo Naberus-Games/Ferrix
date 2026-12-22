@@ -302,14 +302,9 @@ pub fn drawables_png(
             && let Ok(tree) = UiTree::from_ron(&src)
         {
             let mut layout = LayoutEngine::new();
-            let mut instances = Vec::new();
-            if layout
-                .solve(&tree, width as f32, height as f32, 1.0)
-                .is_ok()
-            {
-                layout.collect_instances(&mut instances);
+            if layout.solve(&tree, width, height, 1.0).is_ok() {
                 let mut ui = UiRenderer::new(&device, format);
-                ui.prepare(&device, &queue, width, height, &instances);
+                ui.prepare(&device, &queue, width, height, layout.instances());
                 ui.encode(&mut encoder, &target_view);
             }
         }

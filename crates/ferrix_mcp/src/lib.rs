@@ -1,7 +1,16 @@
-//! Native sandbox MCP service. A single session serializes mutations and owns its world.
+//! Native Ferrix MCP service. A single session serializes mutations and owns its world
+//! and optional headless 120 Hz gameplay session.
+mod authoring;
 mod capture;
 mod state;
+use authoring::{
+    GamePlayReq, HudTx, MeshCreateReq, PlayHost, PrefabReq, execute_hud_tx, execute_mesh_create,
+    execute_prefab,
+};
+pub use authoring::{PlayTestScript, run_play_test};
 use base64::{Engine, engine::general_purpose::STANDARD};
+pub use capture::{SceneCaptureOptions, scene_png};
+use ferrix_core::prelude::Vec3;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
@@ -15,13 +24,35 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use state::{History, Layout, Query, Session, Step, Sync, Transaction};
 use std::{
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Inspect {}
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+struct Inspect {
+    /// `"scene"` for full PBR `SceneRenderer` + GLBs + lights + HUD, or `"sandbox"` for legacy cube.
+    mode: Option<String>,
+    /// Optional camera eye position `[x, y, z]`.
+    eye: Option<[f32; 3]>,
+    /// Optional camera look-at target `[x, y, z]`.
+    target: Option<[f32; 3]>,
+    /// Optional `SceneId` to frame automatically.
+    focus_id: Option<u64>,
+    /// Vertical field of view in degrees (default 54).
+    fov: Option<f32>,
+    /// Output width in pixels (64..=2048, default 768).
+    width: Option<u32>,
+    /// Output height in pixels (64..=2048, default 512).
+    height: Option<u32>,
+    /// Show reference floor grid (default true).
+    show_grid: Option<bool>,
+    /// Composite `.ferrix/hud.ron` over the scene (default true).
+    include_hud: Option<bool>,
+    /// Optional file path to save the rendered PNG on disk.
+    output_path: Option<String>,
+}
 
 fn spec<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
     Tool::new(
@@ -33,6 +64,7 @@ fn spec<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
             .clone(),
     )
 }
+
 /// Machine-readable schemas for the CLI and MCP transport.
 #[must_use]
 pub fn tools() -> Vec<Tool> {
@@ -51,11 +83,11 @@ pub fn tools() -> Vec<Tool> {
         ),
         spec::<Sync>(
             "scene_diff_sync",
-            "Diff in-memory ECS against disk or starter scene. Explicit save or reload requires revision. Save writes .ferrix/sandbox.ron only. UI and ticks are session-local.",
+            "Diff in-memory ECS against disk or starter scene. Explicit save or reload requires revision. Save writes the active scene file only.",
         ),
         spec::<Step>(
             "playtest_step",
-            "Run 1 to 600 fixed 60 Hz velocity integration ticks. Optional cube_velocity replaces cube input in units per second.",
+            "Run 1 to 600 fixed 60 Hz velocity integration ticks on the sandbox world. For full 120 Hz gameplay with physics, scripts and player controls, use game_play.",
         ),
         spec::<Layout>(
             "ui_apply_tx",
@@ -63,7 +95,23 @@ pub fn tools() -> Vec<Tool> {
         ),
         spec::<Inspect>(
             "viewport_inspect",
-            "Capture the current sandbox cube (ID 2), grid and session panels as a 768x512 PNG with scene metadata. Other entities are metadata only.",
+            "Render the scene offscreen to a PNG with metadata. Uses full PBR SceneRenderer (GLBs, lights, shadows, .ferrix/hud.ron) when mode='scene', camera options are set, or scene visuals exist; otherwise renders the legacy sandbox cube.",
+        ),
+        spec::<HudTx>(
+            "hud_apply_tx",
+            "Apply individual add/update/remove widget operations to .ferrix/hud.ron without replacing the whole tree. Set save=true to atomically sync .ferrix/hud.ron and .ferrix/hud.json.",
+        ),
+        spec::<PrefabReq>(
+            "prefab_tool",
+            "Save an entity subtree to prefabs/<name>.ron, list saved prefabs, or instantiate a prefab into the scene with optional translation and name overrides.",
+        ),
+        spec::<MeshCreateReq>(
+            "mesh_create",
+            "Generate a procedural B-Rep mesh (cube/plane/cylinder/sphere + modifiers + UV unwrap), export a standard .glb under assets/, and optionally spawn/attach ferrix.mesh so it renders in the editor and runtime.",
+        ),
+        spec::<GamePlayReq>(
+            "game_play",
+            "Play any saved scene headlessly at 120 Hz with real physics, scripts, collision, and player controls (start/step/state/stop) with optional first-person POV PNG capture.",
         ),
     ]
 }
@@ -72,16 +120,35 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| e.to_string())
 }
 
+struct ServerState {
+    session: Session,
+    play: PlayHost,
+}
+
 #[derive(Clone)]
-pub struct Server(Arc<Mutex<Session>>);
+pub struct Server(Arc<Mutex<ServerState>>);
+
 impl Server {
-    /// Open the editor's saved scene, falling back to the bundled sandbox.
+    /// Open the editor's saved scene (`.ferrix/sandbox.ron`), falling back to the bundled sandbox.
     /// # Errors
     /// Returns an error for an unreadable or invalid saved scene.
     pub fn open(root: &Path) -> Result<Self, String> {
-        Ok(Self(Arc::new(Mutex::new(Session::open(
-            root.join(".ferrix/sandbox.ron"),
-        )?))))
+        Self::open_scene(root, None)
+    }
+
+    /// Open a specific scene file within `root` (defaults to `.ferrix/sandbox.ron`).
+    /// # Errors
+    /// Returns an error for an unreadable or invalid saved scene.
+    pub fn open_scene(root: &Path, scene: Option<&Path>) -> Result<Self, String> {
+        let scene_path = match scene {
+            Some(p) if p.is_absolute() => p.to_path_buf(),
+            Some(p) => root.join(p),
+            None => root.join(".ferrix/sandbox.ron"),
+        };
+        Ok(Self(Arc::new(Mutex::new(ServerState {
+            session: Session::open_scene(root.to_path_buf(), scene_path)?,
+            play: PlayHost::default(),
+        }))))
     }
 
     /// Execute a typed tool request in this session without a transport.
@@ -91,18 +158,88 @@ impl Server {
         if !args.is_object() {
             return Err("expected an argument object".into());
         }
-        let mut session = self.0.lock().map_err(|_| "session unavailable")?;
+        let mut guard = self.0.lock().map_err(|_| "session unavailable")?;
         let result = match name {
-            "ecs_query" => session.query(&parse(args)?)?,
-            "ecs_apply_tx" => session.edit(parse(args)?)?,
-            "scene_history" => session.history(&parse(args)?)?,
-            "scene_diff_sync" => session.sync(&parse(args)?)?,
-            "playtest_step" => session.step(&parse(args)?)?,
-            "ui_apply_tx" => session.layout(parse(args)?)?,
+            "ecs_query" => guard.session.query(&parse(args)?)?,
+            "ecs_apply_tx" => guard.session.edit(parse(args)?)?,
+            "scene_history" => guard.session.history(&parse(args)?)?,
+            "scene_diff_sync" => guard.session.sync(&parse(args)?)?,
+            "playtest_step" => guard.session.step(&parse(args)?)?,
+            "ui_apply_tx" => guard.session.layout(parse(args)?)?,
+            "hud_apply_tx" => {
+                let root = guard.session.project_root().to_path_buf();
+                execute_hud_tx(&root, parse(args)?)?
+            }
+            "prefab_tool" => execute_prefab(&mut guard.session, parse(args)?)?,
+            "mesh_create" => execute_mesh_create(&mut guard.session, parse(args)?)?,
+            "game_play" => {
+                let root = guard.session.project_root().to_path_buf();
+                let default_scene = guard.session.scene_path().to_path_buf();
+                let (meta, png) = guard.play.execute(root, default_scene, parse(args)?)?;
+                let mut out = CallToolResult::structured(meta);
+                if let Some(bytes) = png {
+                    out.content
+                        .push(Content::image(STANDARD.encode(bytes), "image/png"));
+                }
+                return Ok(out);
+            }
             "viewport_inspect" => {
-                let _: Inspect = parse(args)?;
-                let (meta, model, panels) = session.inspect()?;
-                drop(session);
+                let req: Inspect = parse(args)?;
+                let explicit_scene = req.mode.as_deref() == Some("scene")
+                    || req.eye.is_some()
+                    || req.target.is_some()
+                    || req.focus_id.is_some()
+                    || req.width.is_some()
+                    || req.height.is_some()
+                    || req.output_path.is_some();
+                let use_scene = match req.mode.as_deref() {
+                    Some("sandbox") => false,
+                    Some("scene") => true,
+                    Some(other) => return Err(format!("unknown inspect mode {other:?}")),
+                    None => explicit_scene || guard.session.has_scene_visuals(),
+                };
+                if use_scene {
+                    let width = req.width.unwrap_or(768);
+                    let height = req.height.unwrap_or(512);
+                    let (meta, focus) = guard.session.inspect_scene(req.focus_id, width, height)?;
+                    let default_target = focus.unwrap_or(Vec3::new(0.0, 0.8, 0.0));
+                    let target = req.target.map_or(default_target, Vec3::from_array);
+                    let eye = req
+                        .eye
+                        .map_or(target + Vec3::new(5.0, 3.6, 6.5), Vec3::from_array);
+                    let opts = SceneCaptureOptions {
+                        width,
+                        height,
+                        eye,
+                        target,
+                        fov_deg: req.fov.unwrap_or(54.0),
+                        show_grid: req.show_grid.unwrap_or(true),
+                        include_hud: req.include_hud.unwrap_or(true),
+                        spotlight: None,
+                    };
+                    let bytes = capture::scene_png(
+                        guard.session.world(),
+                        guard.session.project_root(),
+                        &opts,
+                        guard.session.panels(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let Some(out_path) = req.output_path {
+                        let p = PathBuf::from(&out_path);
+                        if let Some(parent) = p.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        fs::write(&p, &bytes).map_err(|e| e.to_string())?;
+                    }
+                    let mut out = CallToolResult::structured(meta);
+                    out.content
+                        .push(Content::image(STANDARD.encode(bytes), "image/png"));
+                    return Ok(out);
+                }
+                let (meta, model, panels) = guard.session.inspect()?;
+                drop(guard);
                 let bytes = capture::png(model, &panels).map_err(|e| e.to_string())?;
                 let mut out = CallToolResult::structured(meta);
                 out.content
@@ -117,7 +254,7 @@ impl Server {
 
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerInfo {
-        let instructions = "Use ecs_query first. Edits stay in memory until scene_diff_sync save.";
+        let instructions = "Use ecs_query first. Edits stay in memory until scene_diff_sync save. Use viewport_inspect to see the scene and game_play to playtest headlessly at 120 Hz.";
         ServerInfo {
             capabilities: ServerCapabilities::builder().enable_tools().build(),
             instructions: Some(instructions.into()),

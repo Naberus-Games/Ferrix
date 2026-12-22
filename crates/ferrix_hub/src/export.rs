@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Supported desktop and mobile distribution bundle targets.
+/// Supported desktop, mobile, and custom distribution bundle targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExportTarget {
     MacosApp,
@@ -19,18 +19,36 @@ pub enum ExportTarget {
     WindowsBundle,
     IosBundle,
     AndroidBundle,
+    Custom,
 }
 
 impl ExportTarget {
-    /// Parse a CLI target string.
+    /// Parse a CLI target string (`macos-app`, `linux-bundle`, `windows-bundle`,
+    /// `ios-bundle`, `android-bundle`, `custom`, or `custom:<name>`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "macos" | "macos-app" | "mac" => Some(Self::MacosApp),
-            "linux" | "linux-bundle" => Some(Self::LinuxBundle),
-            "windows" | "windows-bundle" | "win" => Some(Self::WindowsBundle),
-            "ios" | "ios-bundle" => Some(Self::IosBundle),
-            "android" | "android-bundle" => Some(Self::AndroidBundle),
+        Self::parse_with_custom(raw).map(|(target, _)| target)
+    }
+
+    /// Parse a CLI target string, returning the optional custom target name for `custom:<name>`.
+    #[must_use]
+    pub fn parse_with_custom(raw: &str) -> Option<(Self, Option<String>)> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("custom:") {
+            let name = rest.trim();
+            if name.is_empty() {
+                return None;
+            }
+            return Some((Self::Custom, Some(sanitize_slug(name))));
+        }
+        match lower.as_str() {
+            "macos" | "macos-app" | "mac" => Some((Self::MacosApp, None)),
+            "linux" | "linux-bundle" => Some((Self::LinuxBundle, None)),
+            "windows" | "windows-bundle" | "win" => Some((Self::WindowsBundle, None)),
+            "ios" | "ios-bundle" => Some((Self::IosBundle, None)),
+            "android" | "android-bundle" => Some((Self::AndroidBundle, None)),
+            "custom" => Some((Self::Custom, Some("custom".into()))),
             _ => None,
         }
     }
@@ -60,7 +78,8 @@ impl ExportTarget {
             Self::LinuxBundle => Self::WindowsBundle,
             Self::WindowsBundle => Self::IosBundle,
             Self::IosBundle => Self::AndroidBundle,
-            Self::AndroidBundle => Self::MacosApp,
+            Self::AndroidBundle => Self::Custom,
+            Self::Custom => Self::MacosApp,
         }
     }
 
@@ -72,6 +91,7 @@ impl ExportTarget {
             Self::WindowsBundle => "windows-bundle",
             Self::IosBundle => "ios-bundle",
             Self::AndroidBundle => "android-bundle",
+            Self::Custom => "custom",
         }
     }
 
@@ -83,8 +103,27 @@ impl ExportTarget {
             Self::WindowsBundle => "Windows",
             Self::IosBundle => "iOS",
             Self::AndroidBundle => "Android",
+            Self::Custom => "Custom",
         }
     }
+}
+
+/// Customization options for custom export targets and project-specific bundle layouts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomExport {
+    /// Custom target identifier (e.g. `"steam-deck"`, `"itch-release"`, `"mod-pack"`).
+    pub target_name: Option<String>,
+    /// Optional custom subdirectory inside the bundle where game data is placed.
+    pub data_subdir: Option<String>,
+    /// Extra project-relative files or directories to include in the bundle.
+    pub include_paths: Vec<String>,
+    /// Extra project-relative prefixes or `*.ext` patterns to exclude from the bundle.
+    pub exclude_patterns: Vec<String>,
+    /// Custom key-value metadata written into `export_manifest.ron`.
+    pub metadata: BTreeMap<String, String>,
+    /// Optional post-export shell command run after packaging with `FERRIX_EXPORT_*` env vars.
+    pub post_export_hook: Option<String>,
 }
 
 /// Parameters controlling an export packaging run.
@@ -100,6 +139,8 @@ pub struct ExportOptions {
     /// Optional custom game icon (`.png`, `.icns`, or `.ico`). Falls back to
     /// `.ferrix/project.ron`'s `icon` field, then the default Ferrix game icon.
     pub icon_path: Option<PathBuf>,
+    /// Optional custom target layout, file filters, manifest metadata, and post-export hook.
+    pub custom: CustomExport,
 }
 
 /// Deterministic manifest written into every exported bundle (`export_manifest.ron`).
@@ -109,7 +150,11 @@ pub struct ExportManifest {
     pub bundle_id: String,
     pub version: String,
     pub target: ExportTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_target: Option<String>,
     pub scene_entry: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     pub files: BTreeMap<String, ExportFileEntry>,
 }
 
@@ -140,6 +185,12 @@ pub enum ExportError {
     Io(#[from] std::io::Error),
     #[error("manifest serialization failed: {0}")]
     Ron(#[from] ron::Error),
+    #[error("preset parse failed: {0}")]
+    RonRead(#[from] ron::error::SpannedError),
+    #[error("invalid export preset: {0}")]
+    InvalidPreset(String),
+    #[error("post-export hook failed: {0}")]
+    HookFailed(String),
 }
 
 fn sanitize_slug(name: &str) -> String {
@@ -180,7 +231,11 @@ pub fn is_excluded_path(rel: &Path) -> bool {
     let normalized = rel.to_string_lossy().replace('\\', "/");
     matches!(
         normalized.as_str(),
-        ".ferrix/editor.toml" | ".ferrix/editor.ron" | ".ferrix/viewport.wgsl" | ".ferrix/mcp.json"
+        ".ferrix/editor.toml"
+            | ".ferrix/editor.ron"
+            | ".ferrix/export.ron"
+            | ".ferrix/viewport.wgsl"
+            | ".ferrix/mcp.json"
     )
 }
 
@@ -197,6 +252,7 @@ fn should_package_file(rel: &Path) -> bool {
         || normalized.starts_with("assets/")
         || normalized.starts_with("scripts/")
         || normalized.starts_with("scenes/")
+        || normalized.starts_with("prefabs/")
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -209,9 +265,29 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn matches_custom_pattern(normalized: &str, pattern: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    let pat = pat.trim_start_matches("./");
+    if pat.is_empty() {
+        return false;
+    }
+    if let Some(ext) = pat.strip_prefix("*.") {
+        return Path::new(normalized)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    }
+    let clean = pat.trim_end_matches('/');
+    normalized == clean
+        || normalized
+            .strip_prefix(clean)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn collect_files(
     root: &Path,
     dir: &Path,
+    custom: &CustomExport,
     out: &mut Vec<PathBuf>,
     excluded: &mut usize,
 ) -> Result<(), std::io::Error> {
@@ -225,15 +301,26 @@ fn collect_files(
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
-        if is_excluded_path(rel) {
+        let normalized = rel.to_string_lossy().replace('\\', "/");
+        if is_excluded_path(rel)
+            || custom
+                .exclude_patterns
+                .iter()
+                .any(|p| matches_custom_pattern(&normalized, p))
+        {
             *excluded += 1;
             continue;
         }
         let ft = entry.file_type()?;
         if ft.is_dir() {
-            collect_files(root, &path, out, excluded)?;
+            collect_files(root, &path, custom, out, excluded)?;
         } else if ft.is_file() {
-            if should_package_file(rel) {
+            let included = should_package_file(rel)
+                || custom
+                    .include_paths
+                    .iter()
+                    .any(|p| matches_custom_pattern(&normalized, p));
+            if included {
                 out.push(rel.to_path_buf());
             } else {
                 *excluded += 1;
@@ -394,15 +481,36 @@ fn write_platform_metadata(
             );
             fs::write(bundle_root.join(format!("{slug}.desktop")), desktop)?;
         }
+        ExportTarget::Custom => {}
     }
     Ok(())
+}
+
+fn validate_relative_subdir(raw: &str) -> Result<PathBuf, ExportError> {
+    let p = PathBuf::from(raw.trim());
+    if raw.trim().is_empty() || p.is_absolute() {
+        return Err(ExportError::InvalidPreset(
+            "custom data_subdir must be a relative path".into(),
+        ));
+    }
+    if !p.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return Err(ExportError::InvalidPreset(
+            "custom data_subdir must not contain '..' segments".into(),
+        ));
+    }
+    Ok(p)
 }
 
 fn resolve_bundle_paths(
     options: &ExportOptions,
     slug: &str,
-) -> (PathBuf, PathBuf, Option<PathBuf>) {
-    match options.target {
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>), ExportError> {
+    Ok(match options.target {
         ExportTarget::MacosApp => {
             let root = options.output_dir.join(format!("{}.app", options.app_name));
             let contents = root.join("Contents");
@@ -432,13 +540,25 @@ fn resolve_bundle_paths(
             let root = options.output_dir.join(format!("{slug}-android"));
             (root.clone(), root.join("assets"), None)
         }
-    }
+        ExportTarget::Custom => {
+            let tag = sanitize_slug(options.custom.target_name.as_deref().unwrap_or("custom"));
+            let root = options.output_dir.join(format!("{slug}-{tag}"));
+            let data = if let Some(sub) = options.custom.data_subdir.as_deref() {
+                root.join(validate_relative_subdir(sub)?)
+            } else {
+                root.clone()
+            };
+            let bin = root.join(format!("{slug}{}", std::env::consts::EXE_SUFFIX));
+            (root, data, Some(bin))
+        }
+    })
 }
 
 /// Package a Ferrix project into a self-contained desktop or mobile bundle.
 ///
 /// # Errors
 /// Returns [`ExportError`] if the project directory is missing or writing fails.
+#[allow(clippy::too_many_lines)]
 pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportError> {
     if !options.project_dir.exists() {
         return Err(ExportError::MissingProject(options.project_dir.clone()));
@@ -450,7 +570,7 @@ pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportErr
         options.bundle_id.clone()
     };
 
-    let (bundle_root, data_root, bin_dest) = resolve_bundle_paths(options, &slug);
+    let (bundle_root, data_root, bin_dest) = resolve_bundle_paths(options, &slug)?;
 
     if bundle_root.exists() {
         fs::remove_dir_all(&bundle_root)?;
@@ -462,6 +582,7 @@ pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportErr
     collect_files(
         &options.project_dir,
         &options.project_dir,
+        &options.custom,
         &mut rel_files,
         &mut excluded_count,
     )?;
@@ -516,7 +637,10 @@ pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportErr
         bundle_id,
         version: options.version.clone(),
         target: options.target,
+        custom_target: (options.target == ExportTarget::Custom)
+            .then(|| sanitize_slug(options.custom.target_name.as_deref().unwrap_or("custom"))),
         scene_entry: ".ferrix/sandbox.ron".into(),
+        metadata: options.custom.metadata.clone(),
         files: manifest_files,
     };
     let pretty = ron::ser::PrettyConfig::new()
@@ -525,7 +649,49 @@ pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportErr
     let mut manifest_ron = ron::ser::to_string_pretty(&manifest, pretty)?;
     manifest_ron.push('\n');
     let manifest_sha256 = sha256_hex(manifest_ron.as_bytes());
-    fs::write(data_root.join("export_manifest.ron"), &manifest_ron)?;
+    let manifest_path = data_root.join("export_manifest.ron");
+    fs::write(&manifest_path, &manifest_ron)?;
+
+    if let Some(hook) = options
+        .custom
+        .post_export_hook
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let target_id = if options.target == ExportTarget::Custom {
+            format!(
+                "custom:{}",
+                sanitize_slug(options.custom.target_name.as_deref().unwrap_or("custom"))
+            )
+        } else {
+            options.target.slug().to_owned()
+        };
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", hook]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", hook]);
+            c
+        };
+        let status = cmd
+            .current_dir(&bundle_root)
+            .env("FERRIX_EXPORT_BUNDLE", &bundle_root)
+            .env("FERRIX_EXPORT_DATA", &data_root)
+            .env("FERRIX_EXPORT_MANIFEST", &manifest_path)
+            .env("FERRIX_EXPORT_PROJECT", &options.project_dir)
+            .env("FERRIX_EXPORT_TARGET", target_id)
+            .env("FERRIX_EXPORT_APP_NAME", &options.app_name)
+            .status()
+            .map_err(|e| ExportError::HookFailed(e.to_string()))?;
+        if !status.success() {
+            return Err(ExportError::HookFailed(format!(
+                "hook exited with {status}"
+            )));
+        }
+    }
 
     Ok(ExportReport {
         bundle_root,
@@ -536,6 +702,150 @@ pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportErr
         included_binary,
         manifest_sha256,
     })
+}
+
+/// Reusable named export configuration persisted in `.ferrix/export.ron`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportPreset {
+    pub name: String,
+    pub target: ExportTarget,
+    pub app_name: String,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default = "default_preset_version")]
+    pub version: String,
+    #[serde(default)]
+    pub out_dir: String,
+    #[serde(default)]
+    pub debug: bool,
+    #[serde(default = "default_include_runtime")]
+    pub include_runtime: bool,
+    #[serde(default)]
+    pub icon_path: Option<String>,
+    #[serde(default)]
+    pub custom: CustomExport,
+}
+
+const fn default_include_runtime() -> bool {
+    true
+}
+
+fn default_preset_version() -> String {
+    "0.1.0".into()
+}
+
+/// Versioned preset collection persisted at `<project>/.ferrix/export.ron`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportPresetStore {
+    pub version: u32,
+    pub presets: BTreeMap<String, ExportPreset>,
+}
+
+impl Default for ExportPresetStore {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            presets: BTreeMap::new(),
+        }
+    }
+}
+
+fn presets_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(".ferrix").join("export.ron")
+}
+
+/// Load `<project>/.ferrix/export.ron`, returning an empty store when absent.
+///
+/// # Errors
+/// Returns IO or RON parse errors.
+pub fn load_export_presets(project_dir: &Path) -> Result<ExportPresetStore, ExportError> {
+    let path = presets_path(project_dir);
+    if !path.is_file() {
+        return Ok(ExportPresetStore::default());
+    }
+    let raw = fs::read_to_string(&path)?;
+    let store: ExportPresetStore = ron::from_str(&raw)?;
+    if store.version != 1 {
+        return Err(ExportError::InvalidPreset(format!(
+            "unsupported export preset version {}",
+            store.version
+        )));
+    }
+    Ok(store)
+}
+
+/// Atomically persist `store` to `<project>/.ferrix/export.ron`.
+///
+/// # Errors
+/// Returns serialization or filesystem errors.
+pub fn save_export_presets(
+    project_dir: &Path,
+    store: &ExportPresetStore,
+) -> Result<(), ExportError> {
+    let path = presets_path(project_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let pretty = ron::ser::PrettyConfig::new()
+        .new_line("\n")
+        .compact_arrays(false);
+    let mut ron = ron::ser::to_string_pretty(store, pretty)?;
+    ron.push('\n');
+    let tmp = path.with_extension("ron.tmp");
+    fs::write(&tmp, ron)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Validate and insert/update one named export preset in `.ferrix/export.ron`.
+///
+/// # Errors
+/// Rejects blank or malformed preset names and returns IO/RON errors.
+pub fn upsert_export_preset(
+    project_dir: &Path,
+    mut preset: ExportPreset,
+) -> Result<ExportPresetStore, ExportError> {
+    let trimmed = preset.name.trim().to_owned();
+    preset.name = trimmed;
+    if preset.name.is_empty()
+        || preset.name.len() > 64
+        || !preset
+            .name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(ExportError::InvalidPreset(
+            "preset name must be 1..=64 ASCII alphanumeric, '-', '_', or '.' characters".into(),
+        ));
+    }
+    if preset.app_name.trim().is_empty() {
+        preset.app_name = "FerrixGame".into();
+    }
+    if preset.version.trim().is_empty() {
+        preset.version = default_preset_version();
+    }
+    let mut store = load_export_presets(project_dir)?;
+    store.presets.insert(preset.name.clone(), preset);
+    save_export_presets(project_dir, &store)?;
+    Ok(store)
+}
+
+/// Remove a named export preset from `.ferrix/export.ron`.
+///
+/// # Errors
+/// Returns an error if the preset does not exist or IO fails.
+pub fn remove_export_preset(
+    project_dir: &Path,
+    name: &str,
+) -> Result<ExportPresetStore, ExportError> {
+    let mut store = load_export_presets(project_dir)?;
+    if store.presets.remove(name.trim()).is_none() {
+        return Err(ExportError::InvalidPreset(format!(
+            "unknown preset {name:?}"
+        )));
+    }
+    save_export_presets(project_dir, &store)?;
+    Ok(store)
 }
 
 #[cfg(test)]
@@ -564,6 +874,7 @@ mod tests {
             version: "0.1.0".into(),
             runtime_binary: None,
             icon_path: None,
+            custom: CustomExport::default(),
         };
         let r1 = export_project(&opts).unwrap();
         let r2 = export_project(&opts).unwrap();
@@ -615,5 +926,111 @@ mod tests {
             .unwrap(),
             custom_png
         );
+    }
+
+    #[test]
+    fn export_presets_roundtrip_validate_and_stay_excluded_from_bundles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("demo");
+        create_project(&proj, "DemoGame", ProjectTemplate::Starter, "0.1.0").unwrap();
+
+        assert!(load_export_presets(&proj).unwrap().presets.is_empty());
+        assert!(
+            upsert_export_preset(
+                &proj,
+                ExportPreset {
+                    name: "bad name!".into(),
+                    target: ExportTarget::MacosApp,
+                    app_name: "DemoGame".into(),
+                    bundle_id: String::new(),
+                    version: "0.1.0".into(),
+                    out_dir: "dist/mac".into(),
+                    debug: false,
+                    include_runtime: true,
+                    icon_path: None,
+                    custom: CustomExport::default(),
+                },
+            )
+            .is_err()
+        );
+
+        let store = upsert_export_preset(
+            &proj,
+            ExportPreset {
+                name: "release-mac".into(),
+                target: ExportTarget::MacosApp,
+                app_name: "DemoGame".into(),
+                bundle_id: "com.ferrix.demogame".into(),
+                version: "1.2.0".into(),
+                out_dir: "dist/mac".into(),
+                debug: false,
+                include_runtime: true,
+                icon_path: None,
+                custom: CustomExport::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(store.presets.len(), 1);
+        let loaded = load_export_presets(&proj).unwrap();
+        assert_eq!(loaded, store);
+        assert!(is_excluded_path(Path::new(".ferrix/export.ron")));
+
+        let after_remove = remove_export_preset(&proj, "release-mac").unwrap();
+        assert!(after_remove.presets.is_empty());
+    }
+
+    #[test]
+    fn custom_export_supports_custom_layout_filters_metadata_and_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("demo");
+        create_project(&proj, "DemoGame", ProjectTemplate::Starter, "0.1.0").unwrap();
+        fs::create_dir_all(proj.join("assets/dev")).unwrap();
+        fs::write(proj.join("assets/hero.glb"), b"glb-bytes").unwrap();
+        fs::write(proj.join("assets/dev/scratch.glb"), b"dev-only").unwrap();
+        fs::write(proj.join("assets/concept.psd"), b"psd-only").unwrap();
+        fs::write(proj.join("README.txt"), b"custom extra readme").unwrap();
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("channel".into(), "itch-demo".into());
+        let report = export_project(&ExportOptions {
+            project_dir: proj.clone(),
+            output_dir: tmp.path().join("custom_out"),
+            target: ExportTarget::Custom,
+            app_name: "DemoGame".into(),
+            bundle_id: "com.ferrix.demo".into(),
+            version: "0.2.0".into(),
+            runtime_binary: None,
+            icon_path: None,
+            custom: CustomExport {
+                target_name: Some("itch-demo".into()),
+                data_subdir: Some("content".into()),
+                include_paths: vec!["README.txt".into()],
+                exclude_patterns: vec!["assets/dev/".into(), "*.psd".into()],
+                metadata,
+                post_export_hook: Some("echo \"$FERRIX_EXPORT_TARGET\" > hook_ran.txt".into()),
+            },
+        })
+        .unwrap();
+
+        assert!(report.bundle_root.ends_with("demogame-itch-demo"));
+        assert!(report.bundle_root.join("content/README.txt").is_file());
+        assert!(report.bundle_root.join("content/assets/hero.glb").is_file());
+        assert!(
+            !report
+                .bundle_root
+                .join("content/assets/dev/scratch.glb")
+                .exists()
+        );
+        assert!(
+            !report
+                .bundle_root
+                .join("content/assets/concept.psd")
+                .exists()
+        );
+        let manifest_src =
+            fs::read_to_string(report.bundle_root.join("content/export_manifest.ron")).unwrap();
+        assert!(manifest_src.contains("itch-demo"));
+        let hook_out = fs::read_to_string(report.bundle_root.join("hook_ran.txt")).unwrap();
+        assert_eq!(hook_out.trim(), "custom:itch-demo");
     }
 }

@@ -486,6 +486,7 @@ impl Editor {
                 .game_icon
                 .as_deref()
                 .map(std::path::PathBuf::from),
+            custom: ferrix_hub::CustomExport::default(),
         };
         match ferrix_hub::export_project(&opts) {
             Ok(report) => {

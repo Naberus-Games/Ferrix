@@ -237,3 +237,224 @@ fn project_edits_preserve_registered_components_and_validate_hierarchy() {
         ball["components"]["ferrix.visual"]
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn authoring_tools_create_glb_prefabs_hud_and_play_headlessly() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(".ferrix");
+    std::fs::create_dir(&dir).unwrap();
+    let scene_path = dir.join("sandbox.ron");
+    std::fs::write(
+        &scene_path,
+        include_str!("../../../examples/physics/.ferrix/sandbox.ron"),
+    )
+    .unwrap();
+    let server = Server::open(root.path()).unwrap();
+
+    // 1. Procedural B-Rep mesh -> .glb + spawn with ferrix.mesh
+    let mesh = call(
+        &server,
+        "mesh_create",
+        json!({
+            "shape": "cylinder",
+            "file": "assets/ai_pillar.glb",
+            "size": 1.2,
+            "height": 2.4,
+            "modifiers": [{"op": "subdivide", "levels": 1}],
+            "color": [0.9, 0.35, 0.2],
+            "spawn_id": 50,
+            "spawn_name": "AI Pillar",
+            "translation": [2.0, 1.2, -3.0],
+            "revision": 0
+        }),
+    );
+    assert_eq!(mesh["file"], "assets/ai_pillar.glb");
+    assert!(root.path().join("assets/ai_pillar.glb").is_file());
+    assert!(mesh["triangles"].as_u64().unwrap() > 0);
+
+    // 2. Save entity 50 as a prefab, list it, and instantiate a copy at a new position
+    let saved = call(
+        &server,
+        "prefab_tool",
+        json!({"action": "save", "name": "pillar", "id": 50}),
+    );
+    assert_eq!(saved["saved"], true);
+    let list = call(&server, "prefab_tool", json!({"action": "list"}));
+    assert_eq!(list["prefabs"], json!(["pillar"]));
+
+    let inst = call(
+        &server,
+        "prefab_tool",
+        json!({
+            "action": "instantiate",
+            "name": "pillar",
+            "revision": 1,
+            "translation": [-2.0, 1.2, -3.0],
+            "name_override": "AI Pillar Copy"
+        }),
+    );
+    assert_eq!(inst["spawned_ids"].as_array().unwrap().len(), 1);
+
+    // Save scene so headless play and editor see both pillars
+    call(
+        &server,
+        "scene_diff_sync",
+        json!({"revision": 2, "action": "save"}),
+    );
+
+    // 3. Individual HUD widget transactions (dry-run leaves disk clean, save syncs RON + JSON)
+    let hud_dry = call(
+        &server,
+        "hud_apply_tx",
+        json!({
+            "operations": [
+                {"op": "add", "id": "objective", "kind": "label", "text": "Reach the pillar", "x": 20, "y": 20, "width": 220, "height": 32}
+            ],
+            "save": false
+        }),
+    );
+    assert_eq!(hud_dry["saved"], false);
+    assert!(!dir.join("hud.ron").exists());
+
+    let hud_save = call(
+        &server,
+        "hud_apply_tx",
+        json!({
+            "operations": [
+                {"op": "add", "id": "objective", "kind": "label", "text": "Reach the pillar", "x": 20, "y": 20, "width": 220, "height": 32},
+                {"op": "update", "id": "objective", "text": "Explore!", "y": 24}
+            ],
+            "save": true
+        }),
+    );
+    assert_eq!(hud_save["saved"], true);
+    assert!(dir.join("hud.ron").is_file());
+    assert!(dir.join("hud.json").is_file());
+
+    // 4. Headless 120 Hz AI gameplay session
+    let started = call(&server, "game_play", json!({"action": "start"}));
+    assert_eq!(started["active"], true);
+    let start_z = started["state"]["player_pos"][2].as_f64().unwrap();
+
+    let stepped = call(
+        &server,
+        "game_play",
+        json!({
+            "action": "step",
+            "ticks": 120,
+            "input": {"forward": 1.0, "sprint": true}
+        }),
+    );
+    let end_z = stepped["state"]["player_pos"][2].as_f64().unwrap();
+    assert!(
+        (end_z - start_z).abs() > 0.25,
+        "player should move during 120 Hz headless play: start_z={start_z}, end_z={end_z}"
+    );
+    let ended = call(&server, "game_play", json!({"action": "stop"}));
+    assert_eq!(ended["active"], false);
+
+    // 5. Headless play-test script assertions (pass + fail)
+    let pass_script: ferrix_mcp::PlayTestScript = serde_json::from_value(json!({
+        "steps": [
+            {"ticks": 60, "input": {"forward": 1.0}, "assert": {"grounded": true}}
+        ]
+    }))
+    .unwrap();
+    let report = ferrix_mcp::run_play_test(&scene_path, &pass_script, None).unwrap();
+    assert_eq!(report["passed"], true);
+
+    let fail_script: ferrix_mcp::PlayTestScript = serde_json::from_value(json!({
+        "steps": [
+            {"ticks": 10, "input": {}, "assert": {"min_x": 999.0}}
+        ]
+    }))
+    .unwrap();
+    assert!(ferrix_mcp::run_play_test(&scene_path, &fail_script, None).is_err());
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn full_scene_capture_renders_glb_lights_and_hud() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(".ferrix");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("sandbox.ron"),
+        include_str!("../../../examples/physics/.ferrix/sandbox.ron"),
+    )
+    .unwrap();
+    let server = Server::open(root.path()).unwrap();
+    call(
+        &server,
+        "mesh_create",
+        json!({
+            "shape": "sphere",
+            "file": "assets/orb.glb",
+            "size": 1.4,
+            "color": [0.95, 0.4, 0.15],
+            "spawn_id": 60,
+            "spawn_name": "Orb",
+            "translation": [0.0, 1.0, 0.0],
+            "revision": 0
+        }),
+    );
+    call(
+        &server,
+        "scene_diff_sync",
+        json!({"revision": 1, "action": "save"}),
+    );
+    call(
+        &server,
+        "hud_apply_tx",
+        json!({
+            "operations": [
+                {"op": "add", "id": "banner", "kind": "label", "text": "AI VIEW", "x": 16, "y": 16, "width": 160, "height": 28, "fill": [0.1, 0.2, 0.35, 0.9]}
+            ],
+            "save": true
+        }),
+    );
+
+    let out_png = root.path().join("scene.png");
+    let res = server
+        .execute(
+            "viewport_inspect",
+            json!({
+                "mode": "scene",
+                "width": 512,
+                "height": 384,
+                "focus_id": 60,
+                "output_path": out_png.to_string_lossy()
+            }),
+        )
+        .unwrap();
+    assert!(out_png.is_file());
+    let img_b64 = res
+        .content
+        .iter()
+        .find_map(|c| c.as_image().map(|i| i.data.as_str()))
+        .unwrap();
+    let bytes = STANDARD.decode(img_b64).unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    // Also verify first-person POV PNG capture from headless 120 Hz gameplay
+    let pov_png = root.path().join("pov.png");
+    call(&server, "game_play", json!({"action": "start"}));
+    let pov_res = server
+        .execute(
+            "game_play",
+            json!({
+                "action": "step",
+                "ticks": 30,
+                "input": {"forward": 1.0},
+                "capture_pov": true,
+                "width": 512,
+                "height": 384,
+                "output_path": pov_png.to_string_lossy()
+            }),
+        )
+        .unwrap();
+    assert!(pov_png.is_file());
+    assert!(pov_res.content.iter().any(|c| c.as_image().is_some()));
+}

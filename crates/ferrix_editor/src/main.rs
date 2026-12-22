@@ -255,6 +255,7 @@ struct Smoke {
     frames: u32,
     phase: u8,
     max_exchange: Duration,
+    origin: Option<Vec3>,
 }
 
 struct Bench {
@@ -622,11 +623,12 @@ impl Editor {
         let Some(smoke) = &mut self.smoke else {
             return false;
         };
+        let origin = *smoke.origin.get_or_insert(model.translation);
         if smoke.phase == 2 && self.viewport.is_settled(request) {
             assert!(
-                (model.translation.x - 0.2).abs() < 0.0001
-                    && (model.translation.y - 1.0).abs() < 0.0001,
-                "move preview failed {model:?}"
+                (model.translation.x - (origin.x + 0.2)).abs() < 0.0001
+                    && (model.translation.y - origin.y).abs() < 0.0001,
+                "move preview failed {model:?} (origin {origin:?})"
             );
             assert!(
                 model
@@ -1254,10 +1256,10 @@ fn main() -> Result<(), String> {
     let start_play = args.iter().any(|a| a == "--play");
     let force_portable = args.iter().any(|a| a == "--portable")
         || std::env::var_os("FERRIX_VIEWPORT_PORTABLE").is_some();
+    let has_project = args.iter().any(|a| a == "--project");
     let (project_root, project_name) = parse_project(&args);
     let project_template = project_template(&project_root);
     let ferrix_dir = project_root.join(".ferrix");
-    let scene = Scene::startup_in(&ferrix_dir, smoke || bench)?;
     let option = |flag: &str| -> Result<Option<&str>, String> {
         args.iter()
             .position(|s| s == flag)
@@ -1267,6 +1269,17 @@ fn main() -> Result<(), String> {
                     .ok_or_else(|| format!("missing value for {flag}"))
             })
             .transpose()
+    };
+    let scene = if let Some(raw_scene) = option("--scene")? {
+        let p = PathBuf::from(raw_scene);
+        let full = if p.is_absolute() {
+            p
+        } else {
+            project_root.join(p)
+        };
+        Scene::open(&full)?
+    } else {
+        Scene::startup_in(&ferrix_dir, (smoke || bench) && !has_project)?
     };
     let view = option("--view")?.unwrap_or("editor").to_owned();
     if !matches!(

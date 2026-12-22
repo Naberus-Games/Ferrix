@@ -2220,11 +2220,14 @@ name = "ferrix_mcp"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ferrix_bmesh",
  "ferrix_core",
  "ferrix_render",
  "ferrix_scene",
  "ferrix_script",
  "ferrix_ui",
+ "glam 0.34.3",
+ "horror_kit",
  "png",
  "pollster 0.4.0",
  "rmcp",

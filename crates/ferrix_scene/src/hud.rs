@@ -215,8 +215,8 @@ fn apply_one(tree: &mut UiTree, op: &HudOp) -> Result<(), String> {
             opacity,
             font_size,
         } => {
-            let node = find_mut(&mut tree.root, id)
-                .ok_or_else(|| format!("unknown widget id {id:?}"))?;
+            let node =
+                find_mut(&mut tree.root, id).ok_or_else(|| format!("unknown widget id {id:?}"))?;
             if let Some(t) = text {
                 match &mut node.widget {
                     Widget::Label(cur) | Widget::Button(cur) => cur.clone_from(t),
