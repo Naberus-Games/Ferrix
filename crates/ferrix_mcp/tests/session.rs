@@ -185,3 +185,55 @@ fn capture_composites_relative_panels() {
     assert_eq!(pixel(25, 25), [255, 0, 0]);
     assert_ne!(pixel(384, 256), pixel(0, 0));
 }
+
+#[test]
+fn project_edits_preserve_registered_components_and_validate_hierarchy() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(".ferrix");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("sandbox.ron");
+    let src = include_str!("../../../examples/physics/.ferrix/sandbox.ron");
+    std::fs::write(&path, src).unwrap();
+    let server = Server::open(root.path()).unwrap();
+    let before = query(&server);
+    let ball = &before["entities"][1];
+    assert!(ball["components"]["ferrix.body"].is_string());
+    for op in [
+        json!({"op":"set_component","id":2,"key":"ferrix.parent","ron":"2"}),
+        json!({"op":"set_component","id":2,"key":"ferrix.body","ron":"bad"}),
+        json!({"op":"remove_component","id":2,"key":"unknown"}),
+    ] {
+        assert!(server.execute("ecs_apply_tx",json!({"revision":0,"operations":[{"op":"move","id":2,"translation":[1,2,3]},op]})).is_err());
+        assert_eq!(before, query(&server));
+    }
+    call(
+        &server,
+        "ecs_apply_tx",
+        json!({"revision":0,"operations":[
+            {"op":"move","id":2,"translation":[1,2,3]},
+            {"op":"remove_component","id":1,"key":"ferrix.visual"},
+            {"op":"set_component","id":3,"key":"ferrix.visual","ron":ball["components"]["ferrix.visual"]}
+        ]}),
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), src);
+    call(
+        &server,
+        "scene_diff_sync",
+        json!({"revision":1,"action":"save"}),
+    );
+    let after = query(&Server::open(root.path()).unwrap());
+    assert_eq!(ball["components"], after["entities"][1]["components"]);
+    assert_eq!(
+        ball["transform"]["scale"],
+        after["entities"][1]["transform"]["scale"]
+    );
+    assert_eq!(
+        after["entities"][1]["transform"]["translation"],
+        json!([1.0, 2.0, 3.0])
+    );
+    assert!(after["entities"][0]["components"]["ferrix.visual"].is_null());
+    assert_eq!(
+        after["entities"][2]["components"]["ferrix.visual"],
+        ball["components"]["ferrix.visual"]
+    );
+}

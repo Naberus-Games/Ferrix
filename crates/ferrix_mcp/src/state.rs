@@ -9,8 +9,7 @@ use std::{
 };
 
 pub type Result<T> = std::result::Result<T, String>;
-#[derive(Serialize, Deserialize)]
-struct Velocity(Vec3);
+use ferrix_scene::Velocity;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +49,19 @@ enum Edit {
     Rename {
         id: u64,
         name: String,
+    },
+    SetComponent {
+        id: u64,
+        key: String,
+        ron: String,
+    },
+    RemoveComponent {
+        id: u64,
+        key: String,
+    },
+    Move {
+        id: u64,
+        translation: [f32; 3],
     },
     Transform {
         id: u64,
@@ -153,26 +165,24 @@ fn find(world: &World, id: u64) -> Result<Entity> {
         .ok_or_else(|| format!("unknown scene id {id}"))
 }
 
-fn rows(world: &World) -> BTreeMap<u64, Value> {
+fn rows(registry: &SceneRegistry, world: &World) -> Result<BTreeMap<u64, Value>> {
     world
         .query::<SceneId>()
         .map(|(e, id)| {
             let row = json!({
                 "id": id.0,
+                "components": registry.extras(world,e).map_err(|e|e.to_string())?,
                 "name": world.get::<Name>(e),
                 "transform": world.get::<Transform>(e),
                 "sandbox.velocity": world.get::<Velocity>(e).map(|v| v.0)
             });
-            (id.0, row)
+            Ok((id.0, row))
         })
         .collect()
 }
 
 fn verify(world: &World) -> Result<()> {
-    let cube = find(world, 2)?;
-    if world.get::<Name>(cube).is_none() || world.get::<Transform>(cube).is_none() {
-        return Err("editor requires named cube 2 with transform".into());
-    }
+    ferrix_core::hierarchy::validate_hierarchy(world).map_err(|e| e.to_string())?;
     if world.len() > 4096
         || world
             .query::<SceneId>()
@@ -187,7 +197,7 @@ fn verify(world: &World) -> Result<()> {
     Ok(())
 }
 
-fn apply(world: &mut World, edit: Edit) -> Result<()> {
+fn apply(registry: &SceneRegistry, world: &mut World, edit: Edit) -> Result<()> {
     match edit {
         Edit::Spawn {
             id,
@@ -211,6 +221,18 @@ fn apply(world: &mut World, edit: Edit) -> Result<()> {
         }
         Edit::Rename { id, name } => {
             world.insert(find(world, id)?, Name(name));
+        }
+        Edit::SetComponent { id, key, ron } => registry
+            .edit_extra(world, find(world, id)?, &key, Some(&ron))
+            .map_err(|e| e.to_string())?,
+        Edit::RemoveComponent { id, key } => registry
+            .edit_extra(world, find(world, id)?, &key, None)
+            .map_err(|e| e.to_string())?,
+        Edit::Move { id, translation } => {
+            world
+                .get_mut::<Transform>(find(world, id)?)
+                .ok_or("missing transform")?
+                .translation = translation.into();
         }
         Edit::Transform {
             id,
@@ -283,10 +305,7 @@ fn decode(registry: &SceneRegistry, source: Option<&str>) -> Result<World> {
 
 impl Session {
     pub fn open(path: PathBuf) -> Result<Self> {
-        let mut registry = SceneRegistry::default();
-        registry
-            .register::<Velocity>("sandbox.velocity")
-            .map_err(|e| e.to_string())?;
+        let registry = ferrix_scene::registry()?;
         let baseline = read(&path)?;
         let world = decode(&registry, baseline.as_deref())?;
         Ok(Self {
@@ -319,9 +338,9 @@ impl Session {
             "redo": self.redo.is_some()
         })
     }
-    pub fn query(&self, q: &Query) -> Value {
+    pub fn query(&self, q: &Query) -> Result<Value> {
         let mut out = self.status();
-        let records: Vec<_> = rows(&self.current.world)
+        let records: Vec<_> = rows(&self.registry, &self.current.world)?
             .into_iter()
             .filter(|(id, v)| {
                 q.id.is_none_or(|i| i == *id)
@@ -339,7 +358,7 @@ impl Session {
             .collect();
         out["entities"] = Value::Array(records);
         out["panels"] = json!(self.current.panels);
-        out
+        Ok(out)
     }
 
     fn commit(&mut self, next: Frame) -> Result<Value> {
@@ -371,7 +390,10 @@ impl Session {
         }
         let mut next = self.stage(t.revision)?;
         for op in t.operations {
-            apply(&mut next.world, op)?;
+            if self.baseline.is_none() && matches!(op, Edit::Despawn { id: 2 }) {
+                return Err("starter cube is required".into());
+            }
+            apply(&self.registry, &mut next.world, op)?;
         }
         self.commit(next)
     }
@@ -387,7 +409,11 @@ impl Session {
         }
         let mut next = self.stage(t.revision)?;
         if let Some(value) = t.cube_velocity {
-            apply(&mut next.world, Edit::Velocity { id: 2, value })?;
+            apply(
+                &self.registry,
+                &mut next.world,
+                Edit::Velocity { id: 2, value },
+            )?;
         }
         for _ in 0..t.ticks {
             for (_, velocity, transform) in next.world.query_pair_mut::<Velocity, Transform>() {
@@ -411,8 +437,8 @@ impl Session {
     pub fn sync(&mut self, req: &Sync) -> Result<Value> {
         let disk = read(&self.path)?;
         if matches!(req.action, Action::Diff) {
-            let a = rows(&decode(&self.registry, disk.as_deref())?);
-            let b = rows(&self.current.world);
+            let a = rows(&self.registry, &decode(&self.registry, disk.as_deref())?)?;
+            let b = rows(&self.registry, &self.current.world)?;
             let ids: BTreeSet<_> = a.keys().chain(b.keys()).collect();
             let diff: Vec<_> = ids
                 .into_iter()
@@ -464,7 +490,7 @@ impl Session {
                 "revision": self.revision,
                 "tick": self.current.tick,
                 "rendered_id": 2,
-                "entities": rows(world).into_values().collect::<Vec<_>>(),
+                "entities": rows(&self.registry,world)?.into_values().collect::<Vec<_>>(),
                 "width": 768,
                 "height": 512
             }),

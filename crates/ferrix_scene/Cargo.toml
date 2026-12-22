@@ -1,0 +1,21 @@
+[package]
+name = "ferrix_scene"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrix_core.workspace = true
+ferrix_render.workspace = true
+ferrix_anim.workspace = true
+ferrix_audio.workspace = true
+ferrix_nav.workspace = true
+ferrix_physics.workspace = true
+serde.workspace = true
+ferrix_ui.workspace = true
+tempfile.workspace = true
+serde_json = "1"

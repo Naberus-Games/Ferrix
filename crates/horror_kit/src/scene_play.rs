@@ -118,6 +118,65 @@ fn scripts(world: &World, root: &Path) -> Vec<ScriptInstance> {
     list
 }
 
+/// Structured per-step player input for headless gameplay tests and AI play sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayInput {
+    pub forward: f32,
+    pub right: f32,
+    pub jump: bool,
+    pub turn_x: f32,
+    pub turn_y: f32,
+    pub sprint: bool,
+    pub toggle_flashlight: bool,
+    /// Immediate yaw delta in radians applied before stepping.
+    pub look_yaw_delta: f32,
+    /// Immediate pitch delta in radians applied before stepping.
+    pub look_pitch_delta: f32,
+}
+
+/// Serializable state of one scene entity during gameplay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EntitySnapshot {
+    pub id: u64,
+    pub name: String,
+    pub translation: [f32; 3],
+    pub collected: bool,
+}
+
+/// Serializable gameplay snapshot returned to headless tests and AI agents.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlaySnapshot {
+    pub elapsed: f32,
+    pub player_pos: [f32; 3],
+    pub player_vel: [f32; 3],
+    pub eye: [f32; 3],
+    pub look_dir: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub grounded: bool,
+    pub stamina: f32,
+    pub battery: f32,
+    pub flashlight_on: bool,
+    pub collected_count: u32,
+    pub entities: Vec<EntitySnapshot>,
+}
+
+fn resolve_project_root(scene_path: &Path) -> PathBuf {
+    let mut cur = scene_path.parent();
+    while let Some(dir) = cur {
+        if dir.join(".ferrix").is_dir() {
+            return dir.to_path_buf();
+        }
+        cur = dir.parent();
+    }
+    scene_path
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
 /// Runtime player + live-reloaded ECS scene state.
 pub struct LiveScene {
     path: PathBuf,
@@ -179,11 +238,7 @@ impl LiveScene {
                     normal: hit.normal,
                 })
         });
-        let project_root = path
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
+        let project_root = resolve_project_root(path);
         let mut live = Self {
             audio: None,
             render_order: render_order(&world),
@@ -220,6 +275,193 @@ impl LiveScene {
         };
         live.refresh_scripts();
         Ok(live)
+    }
+
+    /// Project root directory resolved from the loaded scene path.
+    #[must_use]
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+
+    /// Deterministic headless 120 Hz step loop for AI play sessions and automated gameplay tests.
+    pub fn step_headless(&mut self, ticks: u32, input: PlayInput) {
+        if input.look_yaw_delta.is_finite() && input.look_pitch_delta.is_finite() {
+            self.apply_look(input.look_yaw_delta, input.look_pitch_delta);
+        }
+        if input.toggle_flashlight {
+            self.flashlight_on = !self.flashlight_on;
+        }
+        let step = ferrix_physics::STEP;
+        let forward = if input.forward.is_finite() {
+            input.forward.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let right = if input.right.is_finite() {
+            input.right.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let turn_x = if input.turn_x.is_finite() {
+            input.turn_x.clamp(-4.0, 4.0)
+        } else {
+            0.0
+        };
+        let turn_y = if input.turn_y.is_finite() {
+            input.turn_y.clamp(-4.0, 4.0)
+        } else {
+            0.0
+        };
+        for i in 0..ticks {
+            // Jump is edge-triggered on the first tick of the batch.
+            self.step_fixed(
+                step,
+                forward,
+                right,
+                input.jump && i == 0,
+                turn_x,
+                turn_y,
+                input.sprint,
+            );
+        }
+    }
+
+    /// First-person camera `(eye, target, optional_spotlight)` for offscreen POV capture.
+    #[must_use]
+    pub fn pov_camera(&self) -> (Vec3, Vec3, Option<SceneSpotlight>) {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let look_dir = Vec3::new(sy * cp, sp, -cy * cp).normalize_or_zero();
+        let eye = self.eye();
+        let spotlight = if self.flashlight_on && self.battery > 0.01 {
+            Some(SceneSpotlight::flashlight(eye, look_dir, self.battery))
+        } else {
+            None
+        };
+        (eye, eye + look_dir, spotlight)
+    }
+
+    /// Snapshot current player state and live entity transforms for headless inspection/tests.
+    #[must_use]
+    pub fn snapshot(&self) -> PlaySnapshot {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let look_dir = Vec3::new(sy * cp, sp, -cy * cp).normalize_or_zero();
+        let world_tfs = propagate_transforms(&self.world);
+        let mut entities: Vec<EntitySnapshot> = self
+            .world
+            .query::<SceneId>()
+            .map(|(e, sid)| {
+                let name = self
+                    .world
+                    .get::<Name>(e)
+                    .map_or_else(|| format!("Entity {}", sid.0), |n| n.0.clone());
+                let translation = world_tfs
+                    .get(&e)
+                    .map_or([0.0; 3], |tf| tf.translation.to_array());
+                EntitySnapshot {
+                    id: sid.0,
+                    name,
+                    translation,
+                    collected: self.collected.contains(&sid.0),
+                }
+            })
+            .collect();
+        entities.sort_unstable_by_key(|e| e.id);
+        PlaySnapshot {
+            elapsed: self.elapsed,
+            player_pos: self.player_pos.to_array(),
+            player_vel: self.vel.to_array(),
+            eye: self.eye().to_array(),
+            look_dir: look_dir.to_array(),
+            yaw: self.yaw,
+            pitch: self.pitch,
+            grounded: self.grounded,
+            stamina: self.stamina,
+            battery: self.battery,
+            flashlight_on: self.flashlight_on,
+            collected_count: self.collected_count,
+            entities,
+        }
+    }
+
+    /// Collect current live render objects, lights, and environment for offscreen POV capture.
+    pub fn collect_drawables(&mut self) -> (&[SceneObject], &[SceneLight], SceneEnvironment) {
+        self.objects_buf.clear();
+        self.lights_buf.clear();
+        let (_, _, spotlight) = self.pov_camera();
+        let world_tfs = propagate_transforms(&self.world);
+        for &(id, sid) in &self.render_order {
+            if self.collected.contains(&sid) {
+                continue;
+            }
+            let Some(&tf) = world_tfs.get(&id) else {
+                continue;
+            };
+            let anim_ov = self.anim_overrides.get(&SceneId(sid)).copied();
+            let flicker = self.world.get::<Script>(id).and_then(|s| {
+                if s.kind == ScriptKind::Flicker {
+                    let wave = (self.elapsed * s.speed * 7.0).sin()
+                        * (self.elapsed * s.speed * 13.0).cos();
+                    let factor = (0.65 + 0.35 * wave).clamp(0.15, 1.35);
+                    Some(factor)
+                } else {
+                    None
+                }
+            });
+            let mult = flicker.unwrap_or(1.0);
+            if let Some(light) = self.world.get::<PointLight>(id).copied() {
+                let intensity = anim_ov
+                    .and_then(|ov| ov.light_intensity)
+                    .unwrap_or(light.intensity);
+                self.lights_buf.push(SceneLight {
+                    position: tf.translation.to_array(),
+                    range: light.range,
+                    color: light.color,
+                    intensity: intensity * mult,
+                });
+            }
+            let mesh = self
+                .world
+                .get::<ferrix_render::scene::MeshAsset>(id)
+                .map(|a| a.path.clone());
+            let visual = self.world.get::<Visual>(id).copied();
+            let mut vis = visual.unwrap_or_default();
+            if visual.is_none() && mesh.is_some() {
+                vis.color = [1.; 3];
+                vis.roughness = 1.;
+            }
+            if let Some(em) = anim_ov.and_then(|ov| ov.emissive) {
+                vis.emissive = em;
+            }
+            if visual.is_some() || mesh.is_some() || self.world.get::<PointLight>(id).is_none() {
+                self.objects_buf.push(SceneObject {
+                    mesh,
+                    model: tf.matrix(),
+                    color: vis.color,
+                    roughness: vis.roughness,
+                    emissive: vis.emissive * mult,
+                    shape: vis.shape.to_primitive(),
+                    selected: false,
+                });
+            }
+        }
+        let env = if self.horror_mood {
+            SceneEnvironment {
+                fog_color: [0.002, 0.003, 0.005],
+                fog_density: 0.088,
+                ambient_color: [0.014, 0.018, 0.026],
+                sun_intensity: 0.0,
+                show_grid: false,
+                spotlight,
+            }
+        } else {
+            SceneEnvironment {
+                spotlight,
+                ..SceneEnvironment::default()
+            }
+        };
+        (&self.objects_buf, &self.lights_buf, env)
     }
 
     /// Called by the window host so headless scene tests never open an audio device.

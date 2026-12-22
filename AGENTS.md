@@ -22,6 +22,54 @@ design targets. Report which devices and backends you actually tested.
   behind clean interfaces and disclose untested paths. Never present headless
   benchmark timings or cross-compilation as measured rendering performance.
 
+## Working with agents and focused windows
+
+Start with the CLI. Build it in this checkout with
+`cargo build --locked -p ferrix_hub --bin ferrix`. Use `target/debug/ferrix`
+below. The workflow commands run Cargo from this engine checkout. Keep the
+checkout available. Neither the Hub window nor GPUI is required for project
+creation, inspection, edits, validation or host builds.
+
+- Inspect `ferrix --help` and `ferrix tools` for commands and JSON schemas.
+  Run `ferrix scene query --project DIR` before editing. Use stable IDs.
+  For a quick move use `ferrix scene move ID X Y Z --project DIR` to review
+  the local translation and diff. Add `--save` to persist an intended edit.
+  Query again to verify. Avoid overlapping writers.
+- Pipe a JSON request array into `ferrix scene batch --project DIR` for one
+  session or use `ferrix mcp --project DIR` for persistent stdio. Use
+  `ecs_apply_tx` with the queried revision. Put explicit `scene_diff_sync`
+  save last. Each new process starts at revision zero. A dry run expires on
+  exit. The visible preview reads disk and cannot see an unsaved MCP world.
+- When asked to show or adjust an object, run
+  `ferrix open scene --project DIR --select ID` in a background terminal.
+  This opens a compact interactive viewport with gizmos and live disk reload.
+  Use Tab for panels. Editor autosave settings apply to manual edits.
+  Use `open ui|code|assets|timeline` for the requested workspace or
+  `play --project DIR` for gameplay. Only use `open editor` for the full layout.
+- Use `hud query --project DIR` for the runtime HUD. Feed edited JSON into
+  `hud apply --project DIR` and add `--save` to synchronize RON and JSON.
+- Run `ferrix check --project DIR`, then `ferrix build --project DIR --out NEW_DIR`
+  for a native desktop package. Check assets separately with `assets verify`.
+  Smoke-test the packaged executable with `--smoke-test --mute` on a display.
+- Implement new authoring operations as window-independent functions with
+  validation, a scriptable entry point, machine-readable output and tests.
+  Share component codecs in `ferrix_scene`. Keep GUI, tool transports and
+  project management out of shipped games. Test a rejected edit, a dry run
+  and a save/reopen cycle on a temporary project.
+
+## Engine comparison and remaining work
+
+| Workflow | Ferrix today | Next capability to verify |
+| --- | --- | --- |
+| [Godot command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) | Project creation, scene transactions, script syntax and HUD checks, host builds and windowed Play Mode | Installed CLI independent of the source checkout, arbitrary scene entry points, headless gameplay tests and reusable export presets |
+| [Unreal BuildCookRun](https://dev.epicgames.com/documentation/en-us/unreal-engine/build-operations-cooking-packaging-deploying-and-running-projects-in-unreal-engine) | Asset locks, sparse sync, meshlet cooking, host runtime compilation and deterministic package manifests | Incremental dependency cooking, target SDK builds, signing, deployment and on-device test reports. Mobile bundle layouts alone do not verify mobile execution |
+| Automated authoring | Shared editor and MCP scene schema, typed transactions, history, component RON, interactive views | Full-scene offscreen capture, individual HUD widget transactions, prefab workflows, animation curve editing, mesh and material operations and plugin commands through typed tools |
+| Runtime coverage | PBR, shadows, physics, audio, navigation, animation, scripts, input and HUD | Integrated multiplayer replication, large-world streaming, terrain tools, accessibility and localization workflows, and platform-specific performance evidence |
+
+Distinguish the sandbox's 60 Hz velocity step and cube-only PNG from the
+120 Hz gameplay host and real scene preview. Track gaps as work to verify,
+and update this table when the implementation and tests land.
+
 ## Current implementation
 
 - M0.1 provides a Rust 2024 Cargo workspace and desktop CI configuration.
@@ -234,6 +282,17 @@ design targets. Report which devices and backends you actually tested.
   `ferrix_nav` headless, Rust 1.87+ compatible, `unsafe_code = "forbid"`, and
   free of `gpui`, editor, hub, and MCP dependencies. Exclude raw `.blend` and
   editor-only files from export bundles and verify deterministic SHA-256 manifests.
+
+- M7 adds the sandboxed `wasmtime` WebAssembly plugin runtime (`crates/ferrix_plugin`,
+  `runtime` feature with fuel metering, memory caps, SHA-256 verification and host
+  bindings), Hub plugin package management and multi-channel toolchain updater with
+  rollback (`ferrix_hub::plugins`, `ferrix_hub::updater`, `ferrix plugin|update`),
+  headless half-edge B-Rep modeling (`crates/ferrix_bmesh`: Mirror/Array/Catmull-Clark
+  Subdivision/CSG Box modifiers, conformal UV unwrap with seam detection, node-based
+  PBR material graph -> WGSL compiler, and round-trip `.usda` interchange), plus UI
+  Canvas component variants & transition curves and editor B-Rep/plugin integration.
+  Keep `ferrix_bmesh` and `ferrix_plugin` headless, Rust 1.87+ compatible,
+  `unsafe_code = "forbid"`, and free of `gpui`, editor and MCP dependencies.
 
 Keep `ferrix_core` genre-independent and usable headlessly. Keep rendering,
 editor dependencies, platform UI and game logic outside the core. The PDFs in

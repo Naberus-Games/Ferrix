@@ -58,3 +58,39 @@ fn discover_and_call_over_stdio() {
     drop(input);
     assert!(server.wait().unwrap().success());
 }
+
+#[test]
+fn batch_requires_explicit_final_save() {
+    let project = tempfile::tempdir().unwrap();
+    let run = |batch: Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrix_mcp"))
+            .arg(project.path())
+            .arg("--batch")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(batch.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let edit = json!({"name":"ecs_apply_tx","arguments":{"revision":0,"operations":[{"op":"move","id":2,"translation":[3,2,1]}]}});
+    let query = json!({"name":"ecs_query","arguments":{"id":2}});
+    let save = json!({"name":"scene_diff_sync","arguments":{"action":"save","revision":1}});
+    let path = project.path().join(".ferrix/sandbox.ron");
+    assert!(run(json!([edit, query])).status.success());
+    assert!(!run(json!([edit, save, query])).status.success());
+    assert!(!path.exists());
+    assert!(run(json!([edit, save])).status.success());
+    let result = run(json!([query]));
+    let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        response[0]["entities"][0]["transform"]["translation"],
+        json!([3.0, 2.0, 1.0])
+    );
+}

@@ -97,6 +97,9 @@ pub struct ExportOptions {
     pub bundle_id: String,
     pub version: String,
     pub runtime_binary: Option<PathBuf>,
+    /// Optional custom game icon (`.png`, `.icns`, or `.ico`). Falls back to
+    /// `.ferrix/project.ron`'s `icon` field, then the default Ferrix game icon.
+    pub icon_path: Option<PathBuf>,
 }
 
 /// Deterministic manifest written into every exported bundle (`export_manifest.ron`).
@@ -240,14 +243,92 @@ fn collect_files(
     Ok(())
 }
 
+const GAME_ICON_ICNS: &[u8] = include_bytes!("../../../assets/icons/ferrix_game.icns");
+const GAME_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/ferrix_game.png");
+const GAME_ICON_ICO: &[u8] = include_bytes!("../../../assets/icons/ferrix_game.ico");
+
+fn resolve_custom_icon(options: &ExportOptions) -> Option<PathBuf> {
+    if let Some(p) = &options.icon_path {
+        let candidate = if p.is_absolute() {
+            p.clone()
+        } else {
+            options.project_dir.join(p)
+        };
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let manifest_path = options.project_dir.join(".ferrix/project.ron");
+    let raw = fs::read_to_string(manifest_path).ok()?;
+    let manifest = crate::ProjectManifest::from_ron(&raw).ok()?;
+    let icon = manifest.icon?;
+    let p = PathBuf::from(icon);
+    let candidate = if p.is_absolute() {
+        p
+    } else {
+        options.project_dir.join(p)
+    };
+    candidate.is_file().then_some(candidate)
+}
+
+fn wrap_png_as_ico(png_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(22 + png_bytes.len());
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type = ICO
+    out.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+    out.extend_from_slice(&[0, 0, 0, 0]); // 256x256 PNG frame
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    #[allow(clippy::cast_possible_truncation)]
+    let len = png_bytes.len() as u32;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&22u32.to_le_bytes()); // offset
+    out.extend_from_slice(png_bytes);
+    out
+}
+
+fn custom_icon_bytes_for(custom: Option<&Path>, ext_wanted: &str) -> Option<Vec<u8>> {
+    let path = custom?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ext == ext_wanted {
+        return fs::read(path).ok();
+    }
+    // Check sibling with the exact platform extension (e.g. `icon.icns` next to `icon.png`).
+    let sibling = path.with_extension(ext_wanted);
+    if sibling.is_file() {
+        return fs::read(sibling).ok();
+    }
+    if ext_wanted == "ico" && ext == "png" {
+        return fs::read(path).ok().map(|b| wrap_png_as_ico(&b));
+    }
+    None
+}
+
 fn write_platform_metadata(
     bundle_root: &Path,
     options: &ExportOptions,
     bundle_id: &str,
     slug: &str,
 ) -> Result<(), std::io::Error> {
+    let custom = resolve_custom_icon(options);
+    let custom_ref = custom.as_deref();
     match options.target {
         ExportTarget::MacosApp => {
+            let res = bundle_root.join("Contents").join("Resources");
+            let icon_file = if let Some(icns) = custom_icon_bytes_for(custom_ref, "icns") {
+                fs::write(res.join("AppIcon.icns"), icns)?;
+                "AppIcon"
+            } else if let Some(png) = custom_icon_bytes_for(custom_ref, "png") {
+                fs::write(res.join("AppIcon.png"), png)?;
+                "AppIcon.png"
+            } else {
+                fs::write(res.join("AppIcon.icns"), GAME_ICON_ICNS)?;
+                "AppIcon"
+            };
             let plist = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                  <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -256,6 +337,7 @@ fn write_platform_metadata(
                  <key>CFBundleIdentifier</key><string>{bundle_id}</string>\n\
                  <key>CFBundleVersion</key><string>{}</string>\n\
                  <key>CFBundleExecutable</key><string>{slug}</string>\n\
+                 <key>CFBundleIconFile</key><string>{icon_file}</string>\n\
                  <key>CFBundlePackageType</key><string>APPL</string>\n\
                  <key>NSHighResolutionCapable</key><true/>\n\
                  </dict></plist>\n",
@@ -264,6 +346,9 @@ fn write_platform_metadata(
             fs::write(bundle_root.join("Contents").join("Info.plist"), plist)?;
         }
         ExportTarget::IosBundle => {
+            let png =
+                custom_icon_bytes_for(custom_ref, "png").unwrap_or_else(|| GAME_ICON_PNG.to_vec());
+            fs::write(bundle_root.join("AppIcon.png"), png)?;
             let plist = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                  <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -271,6 +356,7 @@ fn write_platform_metadata(
                  <key>CFBundleName</key><string>{}</string>\n\
                  <key>CFBundleIdentifier</key><string>{bundle_id}</string>\n\
                  <key>CFBundleVersion</key><string>{}</string>\n\
+                 <key>CFBundleIconFiles</key><array><string>AppIcon.png</string></array>\n\
                  <key>UIRequiredDeviceCapabilities</key><array><string>metal</string><string>arm64</string></array>\n\
                  </dict></plist>\n",
                 options.app_name, options.version
@@ -278,17 +364,36 @@ fn write_platform_metadata(
             fs::write(bundle_root.join("Info.plist"), plist)?;
         }
         ExportTarget::AndroidBundle => {
+            let mipmap = bundle_root.join("res").join("mipmap-xxxhdpi");
+            fs::create_dir_all(&mipmap)?;
+            let png =
+                custom_icon_bytes_for(custom_ref, "png").unwrap_or_else(|| GAME_ICON_PNG.to_vec());
+            fs::write(mipmap.join("ic_launcher.png"), png)?;
             let xml = format!(
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
                  <manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"{bundle_id}\">\n\
                  <uses-feature android:name=\"android.hardware.vulkan.level\" android:required=\"true\" />\n\
-                 <application android:label=\"{}\" />\n\
+                 <application android:label=\"{}\" android:icon=\"@mipmap/ic_launcher\" />\n\
                  </manifest>\n",
                 options.app_name
             );
             fs::write(bundle_root.join("AndroidManifest.xml"), xml)?;
         }
-        ExportTarget::LinuxBundle | ExportTarget::WindowsBundle => {}
+        ExportTarget::WindowsBundle => {
+            let ico =
+                custom_icon_bytes_for(custom_ref, "ico").unwrap_or_else(|| GAME_ICON_ICO.to_vec());
+            fs::write(bundle_root.join("app.ico"), ico)?;
+        }
+        ExportTarget::LinuxBundle => {
+            let png =
+                custom_icon_bytes_for(custom_ref, "png").unwrap_or_else(|| GAME_ICON_PNG.to_vec());
+            fs::write(bundle_root.join("app.png"), png)?;
+            let desktop = format!(
+                "[Desktop Entry]\nType=Application\nName={}\nExec=./{slug}\nIcon=app.png\nCategories=Game;\n",
+                options.app_name
+            );
+            fs::write(bundle_root.join(format!("{slug}.desktop")), desktop)?;
+        }
     }
     Ok(())
 }
@@ -458,11 +563,17 @@ mod tests {
             bundle_id: String::new(),
             version: "0.1.0".into(),
             runtime_binary: None,
+            icon_path: None,
         };
         let r1 = export_project(&opts).unwrap();
         let r2 = export_project(&opts).unwrap();
         assert_eq!(r1.manifest_sha256, r2.manifest_sha256);
         assert!(r1.bundle_root.join("Contents/Info.plist").is_file());
+        assert!(
+            r1.bundle_root
+                .join("Contents/Resources/AppIcon.icns")
+                .is_file()
+        );
         assert!(
             r1.bundle_root
                 .join("Contents/Resources/assets/hero.glb")
@@ -479,7 +590,10 @@ mod tests {
                 .exists()
         );
 
-        // Mobile bundle check (Android).
+        // Custom user game icon persisted in project.ron flows into exported bundles.
+        let custom_png = b"\x89PNG\r\n\x1a\ncustom-game-icon";
+        fs::write(proj.join("assets/my_icon.png"), custom_png).unwrap();
+        crate::set_project_icon(&proj, Some("assets/my_icon.png")).unwrap();
         let android = export_project(&ExportOptions {
             target: ExportTarget::AndroidBundle,
             ..opts
@@ -491,6 +605,15 @@ mod tests {
                 .bundle_root
                 .join("assets/export_manifest.ron")
                 .is_file()
+        );
+        assert_eq!(
+            fs::read(
+                android
+                    .bundle_root
+                    .join("res/mipmap-xxxhdpi/ic_launcher.png")
+            )
+            .unwrap(),
+            custom_png
         );
     }
 }

@@ -1,6 +1,6 @@
 use super::{
     Camera, Editor, MeshShape, Name, PointLight, Scene, SceneId, SceneRegistry, Script, ScriptKind,
-    Selection, Transform, Velocity, Visual,
+    Selection, Transform, Visual,
 };
 use crate::transform::{Change, Constraint, Edit, Input, Screen, Space, Tool, gizmo_axes};
 use ferrix_core::prelude::DocumentKind;
@@ -11,28 +11,7 @@ use std::path::Path;
 
 impl Scene {
     pub fn registry() -> Result<SceneRegistry, String> {
-        let mut registry = SceneRegistry::default();
-        ferrix_core::hierarchy::register(&mut registry).map_err(|e| e.to_string())?;
-        ferrix_anim::register(&mut registry)?;
-        ferrix_nav::register(&mut registry)?;
-        ferrix_physics::register(&mut registry)?;
-        ferrix_audio::register(&mut registry)?;
-        registry
-            .register::<Velocity>("sandbox.velocity")
-            .map_err(|e| e.to_string())?;
-        registry
-            .register::<ferrix_render::scene::MeshAsset>("ferrix.mesh")
-            .map_err(|e| e.to_string())?;
-        registry
-            .register::<Visual>("ferrix.visual")
-            .map_err(|e| e.to_string())?;
-        registry
-            .register::<PointLight>("ferrix.light")
-            .map_err(|e| e.to_string())?;
-        registry
-            .register::<Script>("ferrix.script")
-            .map_err(|e| e.to_string())?;
-        Ok(registry)
+        ferrix_scene::registry()
     }
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut world = Self::registry()?.load(path).map_err(|e| e.to_string())?;
@@ -60,13 +39,47 @@ impl Scene {
             Self::load()
         }
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        self.save_kind(path, DocumentKind::Scene)
+    }
+
+    pub fn save_kind(&self, path: &Path, kind: DocumentKind) -> Result<(), String> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         Self::registry()?
-            .save(&self.world, DocumentKind::Scene, path)
+            .save(&self.world, kind, path)
             .map_err(|e| e.to_string())
+    }
+
+    pub fn open_document(path: &Path) -> Result<(Self, DocumentKind), String> {
+        let reg = Self::registry()?;
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let (mut world, kind) = match reg.from_ron(&text) {
+            Ok(w) => (w, DocumentKind::Scene),
+            Err(ferrix_core::prelude::SceneError::Kind(DocumentKind::Scene)) => {
+                let mut w = ferrix_core::World::new();
+                reg.instantiate(&mut w, &text).map_err(|e| e.to_string())?;
+                (w, DocumentKind::Prefab)
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        MeshAsset::resolve_world(&mut world, path);
+        let cube = world
+            .query::<SceneId>()
+            .find(|(_, id)| **id == SceneId(2))
+            .map(|(id, _)| id)
+            .filter(|&id| world.get::<Transform>(id).is_some())
+            .or_else(|| {
+                let mut items: Vec<_> = world.query::<SceneId>().collect();
+                items.sort_by_key(|(_, id)| **id);
+                items
+                    .into_iter()
+                    .find(|(e, _)| world.get::<Transform>(*e).is_some())
+                    .map(|(e, _)| e)
+            });
+        Ok((Self { world, cube }, kind))
     }
 }
 
@@ -137,6 +150,14 @@ impl Controls {
         Some(id)
     }
 }
+#[derive(Clone, Copy)]
+pub enum BMeshAction {
+    Subdivide,
+    MirrorX,
+    UnwrapUv,
+    ExportUsda,
+}
+
 #[derive(Clone, Copy)]
 pub enum NavAction {
     Toggle,
@@ -375,6 +396,77 @@ impl Editor {
         }
     }
 
+    pub fn run_bmesh_action(&mut self, id: ferrix_core::Entity, action: BMeshAction) {
+        use ferrix_bmesh::{
+            BMesh,
+            modifiers::{MirrorAxis, Modifier, apply_stack},
+            usda::export_usda,
+            uv::unwrap_conformal,
+        };
+        let name = self
+            .scene
+            .world
+            .get::<Name>(id)
+            .map_or_else(|| "Mesh".to_owned(), |n| n.0.clone());
+        let mut mesh = BMesh::cube(1.0);
+        match action {
+            BMeshAction::Subdivide => {
+                mesh = apply_stack(&mesh, &[Modifier::Subdivide { levels: 1 }]);
+                self.controls.notice = format!(
+                    "BMesh Subdivide ({name}): {} verts, {} quads",
+                    mesh.vertices.len(),
+                    mesh.faces.len()
+                );
+            }
+            BMeshAction::MirrorX => {
+                mesh = apply_stack(
+                    &mesh,
+                    &[Modifier::Mirror {
+                        axis: MirrorAxis::X,
+                        offset: 0.6,
+                    }],
+                );
+                self.controls.notice = format!(
+                    "BMesh Mirror X ({name}): {} verts, {} faces",
+                    mesh.vertices.len(),
+                    mesh.faces.len()
+                );
+            }
+            BMeshAction::UnwrapUv => {
+                let rep = unwrap_conformal(&mut mesh, 45.0);
+                self.controls.notice = format!(
+                    "BMesh UV Unwrap ({name}): {} seams, {} verts",
+                    rep.seam_edges, rep.unwrapped_vertices
+                );
+            }
+            BMeshAction::ExportUsda => {
+                unwrap_conformal(&mut mesh, 45.0);
+                let slug: String = name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let dir = self.project_root.join("assets");
+                let _ = std::fs::create_dir_all(&dir);
+                let out_path = dir.join(format!("{slug}.usda"));
+                let text = export_usda(&mesh, &name);
+                match std::fs::write(&out_path, text) {
+                    Ok(()) => {
+                        self.controls.notice = format!("Exported {}", out_path.display());
+                    }
+                    Err(err) => {
+                        self.controls.notice = format!("USDA export failed: {err}");
+                    }
+                }
+            }
+        }
+    }
+
     pub fn export_active_project(&mut self) {
         self.save();
         let binary_candidate = std::env::current_exe()
@@ -389,6 +481,11 @@ impl Editor {
             bundle_id: String::new(),
             version: "0.1.0".into(),
             runtime_binary: binary_candidate,
+            icon_path: self
+                .settings
+                .game_icon
+                .as_deref()
+                .map(std::path::PathBuf::from),
         };
         match ferrix_hub::export_project(&opts) {
             Ok(report) => {
@@ -419,7 +516,7 @@ impl Editor {
         }
     }
     pub fn top_offset(&self) -> f32 {
-        if self.workspace.layout.toolbar {
+        if !self.scene_preview && self.workspace.layout.toolbar {
             102.
         } else {
             50.
@@ -427,7 +524,7 @@ impl Editor {
     }
     pub fn left_offset(&self) -> f32 {
         // 58px floating activity rail + 6px center card left margin.
-        let base = 64.;
+        let base = if self.scene_preview { 6. } else { 64. };
         if self.panels && self.workspace.layout.browser {
             base + self.left + super::ui::DIVIDER
         } else {
@@ -490,7 +587,7 @@ impl Editor {
             self.auto_save_scene();
         }
     }
-    fn history(&mut self, redo: bool) {
+    pub fn history(&mut self, redo: bool) {
         if let Some(id) = self.controls.step_history(&mut self.scene.world, redo) {
             self.playing = None;
             self.angle = 0.;
@@ -500,28 +597,318 @@ impl Editor {
     }
 
     pub fn auto_save_scene(&mut self) {
-        if self.smoke.is_some() || self.bench.is_some() {
+        if let Some(tab) = self.scene_tabs.get_mut(self.active_tab) {
+            tab.dirty = true;
+        }
+        if self.smoke.is_some() || self.bench.is_some() || !self.settings.auto_save {
             return;
         }
-        let path = self.ferrix_dir().join("sandbox.ron");
-        if self.scene.save_to(&path).is_ok() {
+        let (path, kind) = self.active_tab_target();
+        if self.scene.save_kind(&path, kind).is_ok() {
+            if let Some(tab) = self.scene_tabs.get_mut(self.active_tab) {
+                tab.dirty = false;
+            }
             self.last_scene_mtime = std::fs::metadata(&path)
                 .ok()
                 .and_then(|m| m.modified().ok());
         }
     }
 
+    pub fn active_tab_target(&self) -> (std::path::PathBuf, DocumentKind) {
+        self.scene_tabs.get(self.active_tab).map_or_else(
+            || (self.ferrix_dir().join("sandbox.ron"), DocumentKind::Scene),
+            |t| (t.path.clone(), t.kind),
+        )
+    }
+
+    pub fn switch_scene_tab(&mut self, index: usize) {
+        if index >= self.scene_tabs.len() || index == self.active_tab {
+            return;
+        }
+        self.commit();
+        self.canvas_mode = false;
+        self.code_mode = false;
+        let outgoing = std::mem::replace(
+            &mut self.scene,
+            Scene {
+                world: ferrix_core::World::new(),
+                cube: None,
+            },
+        );
+        if let Some(prev) = self.scene_tabs.get_mut(self.active_tab) {
+            prev.inactive_scene = Some(outgoing);
+            prev.selection = self.selection;
+        }
+        self.active_tab = index;
+        if let Some(next) = self.scene_tabs.get_mut(index) {
+            if let Some(scene) = next.inactive_scene.take() {
+                self.scene = scene;
+            }
+            self.selection = next
+                .selection
+                .or_else(|| self.scene.first_entity().map(Selection::Entity));
+            self.controls.notice = format!("Switched to {} ({:?})", next.title, next.kind);
+        }
+    }
+
+    pub fn new_scene_tab(&mut self) {
+        let idx = self.scene_tabs.len() + 1;
+        let title = format!("scene_{idx}.ron");
+        let path = self.project_root.join("scenes").join(&title);
+        let mut world = ferrix_core::World::new();
+        let cube = world.spawn((
+            SceneId(1),
+            Name("Cube".into()),
+            Transform::from_xyz(0.0, 0.5, 0.0),
+            Visual::default(),
+        ));
+        world.spawn((
+            SceneId(2),
+            Name("Floor".into()),
+            Transform {
+                translation: Vec3::ZERO,
+                rotation: glam::Quat::IDENTITY,
+                scale: Vec3::new(16.0, 1.0, 16.0),
+            },
+            Visual {
+                shape: MeshShape::Plane,
+                color: [0.22, 0.24, 0.28],
+                roughness: 0.75,
+                emissive: 0.0,
+            },
+        ));
+        let new_scene = Scene {
+            world,
+            cube: Some(cube),
+        };
+        self.scene_tabs.push(super::SceneTab {
+            title: title.clone(),
+            path,
+            kind: DocumentKind::Scene,
+            dirty: true,
+            inactive_scene: Some(new_scene),
+            selection: Some(Selection::Entity(cube)),
+        });
+        let target = self.scene_tabs.len() - 1;
+        self.switch_scene_tab(target);
+        self.controls.notice = format!("Created new scene tab {title}");
+    }
+
+    pub fn open_scene_or_prefab_path(&mut self, path: &Path) {
+        if let Some(existing) = self.scene_tabs.iter().position(|t| t.path == path) {
+            self.switch_scene_tab(existing);
+            return;
+        }
+        match Scene::open_document(path) {
+            Ok((loaded, kind)) => {
+                let first = loaded.first_entity().map(Selection::Entity);
+                let title = path.file_name().map_or_else(
+                    || "scene.ron".to_owned(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                self.scene_tabs.push(super::SceneTab {
+                    title: title.clone(),
+                    path: path.to_path_buf(),
+                    kind,
+                    dirty: false,
+                    inactive_scene: Some(loaded),
+                    selection: first,
+                });
+                let idx = self.scene_tabs.len() - 1;
+                self.switch_scene_tab(idx);
+                self.controls.notice = format!("Opened {kind:?} · {title}");
+            }
+            Err(err) => {
+                self.controls.notice = format!("Open failed · {err}");
+            }
+        }
+    }
+
+    pub fn close_scene_tab(&mut self, index: usize) {
+        if self.scene_tabs.len() <= 1 || index >= self.scene_tabs.len() {
+            return;
+        }
+        if index == self.active_tab {
+            let next = if index > 0 { index - 1 } else { 1 };
+            self.switch_scene_tab(next);
+            let remove_at = if index < self.active_tab {
+                self.active_tab -= 1;
+                index
+            } else {
+                index
+            };
+            self.scene_tabs.remove(remove_at);
+        } else {
+            self.scene_tabs.remove(index);
+            if index < self.active_tab {
+                self.active_tab -= 1;
+            }
+        }
+    }
+
+    pub fn save_selected_as_prefab(&mut self) {
+        let base_name = if let Some(Selection::Entity(id)) = self.selection
+            && let Some(n) = self.scene.world.get::<Name>(id)
+        {
+            n.0.clone()
+        } else {
+            "custom_prefab".to_owned()
+        };
+        let slug: String = base_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = self
+            .project_root
+            .join("prefabs")
+            .join(format!("{slug}.prefab.ron"));
+        match self.scene.save_kind(&path, DocumentKind::Prefab) {
+            Ok(()) => {
+                self.open_scene_or_prefab_path(&path);
+                self.controls.notice = format!("Saved Prefab · {}", path.display());
+            }
+            Err(err) => {
+                self.controls.notice = format!("Prefab save failed · {err}");
+            }
+        }
+    }
+
+    pub fn discover_project_documents(&self) -> Vec<(String, std::path::PathBuf, DocumentKind)> {
+        let mut out = Vec::new();
+        let mut scan_dirs = vec![
+            self.ferrix_dir(),
+            self.project_root.join("scenes"),
+            self.project_root.join("prefabs"),
+            self.project_root.join("assets"),
+        ];
+        while let Some(dir) = scan_dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    scan_dirs.push(p);
+                    continue;
+                }
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !std::path::Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ron"))
+                    || matches!(
+                        name.as_str(),
+                        "hud.ron"
+                            | "project.ron"
+                            | "editor.ron"
+                            | "editor_settings.ron"
+                            | "export_manifest.ron"
+                    )
+                {
+                    continue;
+                }
+                let kind = if name.contains("prefab") {
+                    DocumentKind::Prefab
+                } else {
+                    DocumentKind::Scene
+                };
+                out.push((name, p, kind));
+            }
+        }
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out.dedup_by(|a, b| a.1 == b.1);
+        out
+    }
+
+    pub fn cycle_game_icon(&mut self) {
+        let mut candidates: Vec<Option<String>> = vec![None];
+        let mut scan_dirs = vec![self.project_root.join("assets"), self.project_root.clone()];
+        let mut found = Vec::new();
+        while let Some(dir) = scan_dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    if dir != self.project_root {
+                        scan_dirs.push(p);
+                    }
+                    continue;
+                }
+                let is_icon = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("png")
+                        || e.eq_ignore_ascii_case("icns")
+                        || e.eq_ignore_ascii_case("ico")
+                });
+                if is_icon && let Ok(rel) = p.strip_prefix(&self.project_root) {
+                    found.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        candidates.extend(found.into_iter().map(Some));
+        let pos = candidates
+            .iter()
+            .position(|c| *c == self.settings.game_icon)
+            .unwrap_or(0);
+        self.settings
+            .game_icon
+            .clone_from(&candidates[(pos + 1) % candidates.len()]);
+        let _ =
+            ferrix_hub::set_project_icon(&self.project_root, self.settings.game_icon.as_deref());
+        self.apply_and_save_settings();
+        self.controls.notice = match &self.settings.game_icon {
+            Some(path) => format!("Game icon set to {path}"),
+            None => "Game icon reset to default Ferrix icon".into(),
+        };
+    }
+
+    pub fn reset_game_icon(&mut self) {
+        self.settings.game_icon = None;
+        let _ = ferrix_hub::set_project_icon(&self.project_root, None);
+        self.apply_and_save_settings();
+        self.controls.notice = "Game icon reset to default Ferrix icon".into();
+    }
+
+    pub fn apply_and_save_settings(&mut self) {
+        self.workspace.palette = self.settings.theme.palette();
+        self.export_target = self.settings.export_target;
+        self.controls.snap = self.settings.grid_snap;
+        let path = self.ferrix_dir().join("editor_settings.ron");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) =
+            ron::ser::to_string_pretty(&self.settings, ron::ser::PrettyConfig::default())
+        {
+            let _ = std::fs::write(&path, format!("{text}\n"));
+        }
+        self.controls.notice = format!("Settings saved · {} theme", self.settings.theme.label());
+    }
+
     pub fn poll_live_project(&mut self) -> bool {
         let mut changed = false;
-        let fresh_assets = super::scan_asset_tree(&self.project_root, &self.expanded_dirs);
-        if fresh_assets != self.assets {
-            self.assets = fresh_assets;
-            if let Some(Selection::Asset(idx)) = self.selection
-                && idx >= self.assets.len()
-            {
-                self.selection = self.scene.first_entity().map(Selection::Entity);
+        if !self.scene_preview || self.panels {
+            let fresh_assets = super::scan_asset_tree(&self.project_root, &self.expanded_dirs);
+            if fresh_assets != self.assets {
+                self.assets = fresh_assets;
+                if let Some(Selection::Asset(idx)) = self.selection
+                    && idx >= self.assets.len()
+                {
+                    self.selection = self.scene.first_entity().map(Selection::Entity);
+                }
+                changed = true;
             }
-            changed = true;
         }
         if self.controls.edit.is_none() && self.renaming_entity.is_none() {
             let path = self.ferrix_dir().join("sandbox.ron");
@@ -1241,10 +1628,15 @@ impl Editor {
         }
         self.commit();
         if self.controls.edit.is_none() {
-            let path = dir.join("sandbox.ron");
-            self.controls.notice = self.scene.save_to(&path).map_or_else(
+            let (path, kind) = self.active_tab_target();
+            self.controls.notice = self.scene.save_kind(&path, kind).map_or_else(
                 |e| format!("Save failed · {e}"),
-                |()| format!("Saved  ·  {}", path.display()),
+                |()| {
+                    if let Some(tab) = self.scene_tabs.get_mut(self.active_tab) {
+                        tab.dirty = false;
+                    }
+                    format!("Saved {:?}  ·  {}", kind, path.display())
+                },
             );
         }
     }

@@ -6,6 +6,65 @@ opt-in GPUI editor.
 Linux workspace and Play Mode builds require ALSA development headers and
 `pkg-config` for CPAL. On Ubuntu install `libasound2-dev pkg-config`.
 
+## Build and edit without opening the editor
+
+From a source checkout, build the CLI once. The following shell example
+uses a fresh project directory and a new output directory.
+
+```sh
+cargo build --locked -p ferrix_hub --bin ferrix
+fx=target/debug/ferrix
+"$fx" new MyGame --template starter
+"$fx" scene query --project MyGame
+"$fx" scene move 2 1 2 0 --project MyGame          # dry run
+"$fx" scene move 2 1 2 0 --project MyGame --save
+"$fx" check --project MyGame
+"$fx" build --project MyGame --out MyBuild
+```
+
+The CLI invokes Cargo in the checkout where it was built. Check validates
+the saved scene and hierarchy, HUD RON and any JSON mirror, and syntax of
+`.fx` files under `scripts/`. Asset verification and gameplay testing are
+separate. Build checks the project and packages the host desktop runtime
+with game data. Use `--debug` for faster iteration. The runtime finds bundled
+data beside the executable or under macOS Resources. An explicit `--scene`
+takes precedence. Use `export` for other package layouts.
+
+Use `ferrix hud query --project DIR` to print the saved runtime HUD as JSON.
+Pipe a complete edited tree to `ferrix hud apply --project DIR` to validate it.
+Add `--save` to replace both HUD files. This is separate from the MCP session
+overlay. For visual review, run one command in a separate terminal. Each stays open
+until its window closes. The focused views reuse the GPUI editor binary.
+The scene view starts without the activity rail, main toolbar or side panels.
+It tracks saved changes and uses the project's autosave setting for gizmo edits.
+
+```sh
+target/debug/ferrix open scene --project MyGame --select 2
+target/debug/ferrix open ui --project MyGame
+target/debug/ferrix open code --project MyGame
+target/debug/ferrix open assets --project MyGame
+target/debug/ferrix open timeline --project MyGame
+target/debug/ferrix play --project MyGame --mute
+```
+
+Use `ferrix tools` for JSON schemas or `ferrix mcp --project MyGame` for stdio.
+The same seven tools accept a JSON array over stdin in one batch. Results
+follow request order. Errors exit nonzero. A save must be last. Omit it to
+discard the session. This example previews a rename and a local move.
+
+```sh
+target/debug/ferrix scene batch --project MyGame <<'JSON'
+[
+  {"name":"ecs_query","arguments":{"id":2}},
+  {"name":"ecs_apply_tx","arguments":{"revision":0,"operations":[
+    {"op":"rename","id":2,"name":"Crate"},
+    {"op":"move","id":2,"translation":[2,1,0]}
+  ]}},
+  {"name":"scene_diff_sync","arguments":{"action":"diff"}}
+]
+JSON
+```
+
 ## Open the editor
 
 ```sh
@@ -746,7 +805,11 @@ example assumes a fresh session.
 
 Edit operations include `spawn`, `despawn`, `rename`, `transform`, `velocity`
 and `remove_velocity`. Use positive JavaScript-safe integer scene IDs.
-Keep a named cube with a transform at ID 2. Transforms require translation,
+Saved projects may be empty. The unsaved starter reserves ID 2 for capture.
+Use `move` for local translation alone, `set_component` with `id`, `key` and a
+`ron` string for registered extras, and `remove_component` with `id` and `key`.
+Query results include the current RON values in `components`.
+Full transforms require translation,
 normalized XYZW rotation and scale. The session supports 4096 entities and
 nonblank names up to 256 UTF-8 bytes. Reload resets the tick counter.
 Undo changes memory only, so save explicitly to persist a reversal.
@@ -1203,6 +1266,21 @@ cargo test --locked -p ferrix_input --features gamepad
 cargo run --locked -p ferrix_hub --bin ferrix -- export --project examples/physics --target macos-app --out /tmp/ferrix-export
 ```
 
+## M7 · `wasmtime` plugins, Hub updater, UI Canvas variants & `ferrix_bmesh` modeling
+
+M7 expands Ferrix into a studio-grade authoring platform:
+
+- **Sandboxed WebAssembly Plugins (`crates/ferrix_plugin`)**: zero-trust `wasmtime` runtime (behind the `runtime` feature) with strict fuel metering, memory caps (`StoreLimits`), SHA-256 `plugin.ron` verification, and explicit permission-checked host bindings (`emit_field`, `emit_gizmo_line`, `log_code`).
+- **Hub Package Manager & Multi-Channel Updater (`ferrix_hub`)**: search/install/list/remove verified WASM plugins (`ferrix plugin search|list|install|remove`) and switch between `stable`, `beta`, and `nightly` toolchains with atomic rollback (`ferrix update status|switch|rollback`).
+- **In-Engine B-Rep Modeling & `.usda` Interchange (`crates/ferrix_bmesh`)**: headless half-edge `BMesh` topology, non-destructive modifiers (`Mirror`, `LinearArray`, `RadialArray`, Catmull-Clark `Subdivide`, `CsgBox`), automatic dihedral seam detection & conformal UV unwrapping, node-based PBR `MaterialGraph` compiling to native WGSL, and round-trip ASCII `.usda` import/export.
+- **UI Canvas Variants & Transitions (`ferrix_editor`)**: `Default | Hover | Active | Disabled` component variant pills with per-variant overrides and `Linear | EaseOut | Spring` transition curves, alongside B-Rep modeling and `.usda` export actions in the Entity Inspector.
+
+```sh
+cargo test --locked -p ferrix_bmesh -p ferrix_plugin -p ferrix_hub
+cargo test --locked -p ferrix_plugin --features runtime
+cargo run --locked -p ferrix_hub --bin ferrix -- plugin search shader
+```
+
 ## Roadmap
 
 M0.1 covers workspace tooling and CI. M0.2 covers the initial ECS. M0.3 adds
@@ -1240,8 +1318,10 @@ M6.5 adds baked TrueType MSDF text, buttons, sliders and dropdown menus to the U
 
 M6.6 adds parent-child scene hierarchy propagation, the keyframe Animation Timeline, `gilrs` gamepad mapping, headless NavMesh AI pathfinding and one-click desktop/mobile export packaging.
 
+M7 adds the sandboxed `wasmtime` plugin runtime, Hub plugin manager & multi-channel updater with rollback, `ferrix_bmesh` half-edge modeling / PBR material graph WGSL compiler / `.usda` interchange, and UI Canvas component variants & transitions.
+
 ### Next Planned Milestones (Godot / Unreal / Unity Feature Parity)
-- **M7 — Advanced Figma-Style UI, `ferrix_bmesh` In-Engine Modeling & Wasmtime Plugins**: component variants, half-edge mesh modifiers, node-based PBR materials, `.usda` interchange, and sandboxed WebAssembly editor/runtime plugins.
+- **M8 — Full DCC Parity over MCP**: GPU compute digital sculpting & voxel remeshing, skeletal rigging with heat-diffusion weight skinning, dope sheet / Bézier animation graph + FABRIK/Two-Bone IK, all exposed over `ferrix_mcp` endpoints.
 
 - [Architecture and design specification](docs/architecture.pdf)
 - [Engine and editor implementation plan](docs/implementation-plan.pdf)

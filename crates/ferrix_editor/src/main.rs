@@ -13,9 +13,130 @@ mod workspace;
 
 use ferrix_core::prelude::{Name, Quat, SceneId, SceneRegistry, Transform, Vec3, World};
 use gpui::{
-    App, Bounds, FocusHandle, MouseButton, Pixels, Point, RenderImage, Window, WindowBounds,
-    WindowOptions, prelude::*, px, size,
+    App, Bounds, FocusHandle, KeyBinding, Menu, MenuItem, MouseButton, Pixels, Point, RenderImage,
+    SystemMenuType, Window, WindowBounds, WindowOptions, actions, prelude::*, px, size,
 };
+
+actions!(
+    ferrix_editor,
+    [
+        NewScene,
+        OpenDocumentModal,
+        SaveDocument,
+        SaveAsPrefab,
+        ExportBundle,
+        UndoEdit,
+        RedoEdit,
+        ToggleTimelineDock,
+        ToggleSidePanels,
+        ToggleSettingsModal,
+        SwitchSceneMode,
+        SwitchUiMode,
+        SwitchCodeMode,
+        TogglePlayMode,
+        QuitEditor,
+    ]
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum EditorThemePreset {
+    #[default]
+    Charcoal,
+    Midnight,
+    HighContrast,
+}
+
+impl EditorThemePreset {
+    pub const ALL: [Self; 3] = [Self::Charcoal, Self::Midnight, Self::HighContrast];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Charcoal => "Charcoal",
+            Self::Midnight => "Midnight",
+            Self::HighContrast => "High Contrast",
+        }
+    }
+
+    #[must_use]
+    pub const fn palette(self) -> workspace::Palette {
+        match self {
+            Self::Charcoal => workspace::Palette {
+                chrome: 0x11_11_14,
+                panel: 0x14_14_18,
+                bar: 0x1a_1a_20,
+                border: 0x26_26_2e,
+                text: 0xf4_f4_f6,
+                muted: 0x8a_8a_96,
+                accent: 0x3b_82_f6,
+            },
+            Self::Midnight => workspace::Palette {
+                chrome: 0x0c_12_20,
+                panel: 0x10_17_28,
+                bar: 0x17_21_36,
+                border: 0x24_33_52,
+                text: 0xf1_f5_f9,
+                muted: 0x89_9b_b8,
+                accent: 0x38_bd_f8,
+            },
+            Self::HighContrast => workspace::Palette {
+                chrome: 0x08_08_0a,
+                panel: 0x0d_0d_10,
+                bar: 0x18_18_1f,
+                border: 0x4b_55_63,
+                text: 0xff_ff_ff,
+                muted: 0xc0_c4_cc,
+                accent: 0x60_a5_fa,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EditorSettings {
+    pub theme: EditorThemePreset,
+    pub auto_save: bool,
+    pub grid_snap: bool,
+    pub show_grid: bool,
+    pub fly_speed: f32,
+    pub export_target: ferrix_hub::ExportTarget,
+    /// Optional project-relative or absolute custom game icon (`.png`, `.icns`, `.ico`).
+    #[serde(default)]
+    pub game_icon: Option<String>,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            theme: EditorThemePreset::Charcoal,
+            auto_save: true,
+            grid_snap: false,
+            show_grid: true,
+            fly_speed: 6.0,
+            export_target: ferrix_hub::ExportTarget::host_default(),
+            game_icon: None,
+        }
+    }
+}
+
+impl EditorSettings {
+    fn load(ferrix_dir: &Path) -> Self {
+        let path = ferrix_dir.join("editor_settings.ron");
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| ron::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+}
+
+pub(crate) struct SceneTab {
+    pub title: String,
+    pub path: PathBuf,
+    pub kind: ferrix_core::prelude::DocumentKind,
+    pub dirty: bool,
+    pub inactive_scene: Option<Scene>,
+    pub selection: Option<Selection>,
+}
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -33,131 +154,7 @@ const PREFAB: &str = include_str!("../../../examples/sandbox/assets/cube.prefab.
 const BENCH_WARMUP: u32 = 60;
 const BENCH_SAMPLES: usize = 300;
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Velocity(Vec3);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub enum MeshShape {
-    #[default]
-    Box,
-    Plane,
-    Cylinder,
-    Sphere,
-}
-
-impl MeshShape {
-    pub const ALL: [Self; 4] = [Self::Box, Self::Plane, Self::Cylinder, Self::Sphere];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Box => "Box",
-            Self::Plane => "Plane",
-            Self::Cylinder => "Cylinder",
-            Self::Sphere => "Sphere",
-        }
-    }
-
-    #[must_use]
-    pub const fn to_primitive(self) -> ferrix_render::scene::PrimitiveShape {
-        match self {
-            Self::Box => ferrix_render::scene::PrimitiveShape::Box,
-            Self::Plane => ferrix_render::scene::PrimitiveShape::Plane,
-            Self::Cylinder => ferrix_render::scene::PrimitiveShape::Cylinder,
-            Self::Sphere => ferrix_render::scene::PrimitiveShape::Sphere,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Visual {
-    pub shape: MeshShape,
-    pub color: [f32; 3],
-    pub roughness: f32,
-    pub emissive: f32,
-}
-
-impl Default for Visual {
-    fn default() -> Self {
-        Self {
-            shape: MeshShape::Box,
-            color: [0.22, 0.62, 0.88],
-            roughness: 0.42,
-            emissive: 0.0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct PointLight {
-    pub color: [f32; 3],
-    pub intensity: f32,
-    pub range: f32,
-}
-
-impl Default for PointLight {
-    fn default() -> Self {
-        Self {
-            color: [1.0, 0.90, 0.78],
-            intensity: 3.5,
-            range: 12.0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub enum ScriptKind {
-    #[default]
-    Spin,
-    Bob,
-    Flicker,
-    Patrol,
-    Pickup,
-    Custom,
-}
-
-impl ScriptKind {
-    pub const ALL: [Self; 6] = [
-        Self::Spin,
-        Self::Bob,
-        Self::Flicker,
-        Self::Patrol,
-        Self::Pickup,
-        Self::Custom,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Spin => "Spin",
-            Self::Bob => "Bob",
-            Self::Flicker => "Flicker",
-            Self::Patrol => "Patrol",
-            Self::Pickup => "Pickup",
-            Self::Custom => "Custom",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Script {
-    pub kind: ScriptKind,
-    pub speed: f32,
-    pub amplitude: f32,
-    pub file: String,
-}
-
-impl Default for Script {
-    fn default() -> Self {
-        Self {
-            kind: ScriptKind::Spin,
-            speed: 45.0,
-            amplitude: 0.25,
-            file: String::new(),
-        }
-    }
-}
-
+use ferrix_scene::{MeshShape, PointLight, Script, ScriptKind, Visual};
 struct Scene {
     world: World,
     cube: Option<ferrix_core::Entity>,
@@ -350,6 +347,13 @@ struct Editor {
     last_fly_tick: Option<Instant>,
     game_process: Option<Child>,
     scene: Scene,
+    scene_tabs: Vec<SceneTab>,
+    active_tab: usize,
+    settings: EditorSettings,
+    settings_open: bool,
+    open_modal: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    open_menu_bar: Option<&'static str>,
     controls: editing::Controls,
     extent: glam::Vec2,
     selection: Option<Selection>,
@@ -366,6 +370,7 @@ struct Editor {
     timeline_playing: bool,
     timeline_last_tick: Option<Instant>,
     export_target: ferrix_hub::ExportTarget,
+    scene_preview: bool,
     panels: bool,
     left: f32,
     right: f32,
@@ -545,10 +550,10 @@ impl Editor {
             });
         }
         if smoke.frames == 15 {
-            assert!(!self.panels, "Tab should hide panels");
+            assert_eq!(self.panels, self.scene_preview, "Tab should toggle panels");
         }
         if smoke.frames == 25 {
-            assert!(self.panels, "Tab should restore panels");
+            assert_ne!(self.panels, self.scene_preview, "Tab should restore panels");
         }
         if smoke.frames == 26 {
             smoke.phase = 1;
@@ -1087,6 +1092,8 @@ fn parse_project(args: &[String]) -> (PathBuf, String) {
 }
 
 struct EditorInit {
+    view: String,
+    selected: Option<ferrix_core::Entity>,
     project_root: PathBuf,
     project_name: String,
     project_template: ProjectTemplateKind,
@@ -1099,8 +1106,12 @@ struct EditorInit {
 }
 
 impl Editor {
+    #[allow(clippy::too_many_lines)]
     fn from_init(init: EditorInit, focus: FocusHandle) -> Self {
-        let initial_selection = init.scene.first_entity().map(Selection::Entity);
+        let initial_selection = init
+            .selected
+            .or_else(|| init.scene.first_entity())
+            .map(Selection::Entity);
         let auto = init.smoke || init.bench;
         let asset_dir = init.project_root.clone();
         let mut expanded_dirs = HashSet::new();
@@ -1110,7 +1121,11 @@ impl Editor {
                 expanded_dirs.insert(p);
             }
         }
-        let assets = scan_asset_tree(&init.project_root, &expanded_dirs);
+        let assets = if init.view == "scene" {
+            Vec::new()
+        } else {
+            scan_asset_tree(&init.project_root, &expanded_dirs)
+        };
         let last_scene_mtime = std::fs::metadata(init.ferrix_dir.join("sandbox.ron"))
             .ok()
             .and_then(|m| m.modified().ok());
@@ -1130,6 +1145,20 @@ impl Editor {
         } else {
             Camera::default()
         };
+        let settings = EditorSettings::load(&init.ferrix_dir);
+        let workspace = workspace::Workspace {
+            palette: settings.theme.palette(),
+            ..workspace::Workspace::default()
+        };
+        let initial_path = init.ferrix_dir.join("sandbox.ron");
+        let scene_tabs = vec![SceneTab {
+            title: "sandbox.ron".into(),
+            path: initial_path,
+            kind: ferrix_core::prelude::DocumentKind::Scene,
+            dirty: false,
+            inactive_scene: None,
+            selection: initial_selection,
+        }];
         Self {
             project_root: init.project_root,
             project_name: gpui::SharedString::from(init.project_name),
@@ -1139,17 +1168,21 @@ impl Editor {
             assets,
             dragging_asset: None,
             last_scene_mtime,
-            workspace: workspace::Workspace::default(),
+            workspace,
             tool_labels: workspace::Keys::default().labels(),
             canvas: if auto {
                 canvas::Canvas::default()
             } else {
                 canvas::Canvas::load_startup(&init.ferrix_dir)
             },
-            canvas_mode: false,
-            code_mode: false,
+            canvas_mode: init.view == "ui",
+            code_mode: init.view == "code",
             code_editor: code_editor::CodeEditor::default(),
-            left_tab: LeftTab::Scene,
+            left_tab: if matches!(init.view.as_str(), "assets" | "code") {
+                LeftTab::Assets
+            } else {
+                LeftTab::Scene
+            },
             context_menu: None,
             renaming_entity: None,
             fly_mode: in_editor_play,
@@ -1160,6 +1193,12 @@ impl Editor {
             game_process: None,
             selection: initial_selection,
             scene: init.scene,
+            scene_tabs,
+            active_tab: 0,
+            settings,
+            settings_open: false,
+            open_modal: false,
+            open_menu_bar: None,
             controls: editing::Controls::default(),
             extent: glam::Vec2::ONE,
             focus,
@@ -1170,12 +1209,13 @@ impl Editor {
             drag: None,
             playing: (auto || in_editor_play).then(Instant::now),
             angle: 0.0,
-            timeline_open: false,
+            timeline_open: init.view == "timeline",
             timeline_time: 0.0,
             timeline_playing: false,
             timeline_last_tick: None,
             export_target: ferrix_hub::ExportTarget::host_default(),
-            panels: true,
+            scene_preview: init.view == "scene",
+            panels: init.view != "scene",
             left: 222.,
             right: 260.,
             resizing: None,
@@ -1187,6 +1227,26 @@ impl Editor {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon() {
+    use objc2::{AnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/ferrix_editor.png");
+    if let Some(mtm) = MainThreadMarker::new() {
+        let data = NSData::with_bytes(ICON_PNG);
+        if let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) {
+            let app = NSApplication::sharedApplication(mtm);
+            #[allow(unsafe_code)]
+            unsafe {
+                app.setApplicationIconImage(Some(&img));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let smoke = args.iter().any(|a| a == "--smoke-test");
@@ -1198,6 +1258,34 @@ fn main() -> Result<(), String> {
     let project_template = project_template(&project_root);
     let ferrix_dir = project_root.join(".ferrix");
     let scene = Scene::startup_in(&ferrix_dir, smoke || bench)?;
+    let option = |flag: &str| -> Result<Option<&str>, String> {
+        args.iter()
+            .position(|s| s == flag)
+            .map(|i| {
+                args.get(i + 1)
+                    .map(String::as_str)
+                    .ok_or_else(|| format!("missing value for {flag}"))
+            })
+            .transpose()
+    };
+    let view = option("--view")?.unwrap_or("editor").to_owned();
+    if !matches!(
+        view.as_str(),
+        "scene" | "editor" | "ui" | "code" | "assets" | "timeline"
+    ) {
+        return Err(format!("unknown view {view}"));
+    }
+    let selected = option("--select")?
+        .map(|raw| {
+            let id = raw.parse::<u64>().map_err(|e| e.to_string())?;
+            scene
+                .world
+                .query::<SceneId>()
+                .find(|(_, key)| key.0 == id)
+                .map(|(entity, _)| entity)
+                .ok_or_else(|| format!("unknown scene ID {id}"))
+        })
+        .transpose()?;
     let viewport = Viewport::new(force_portable)?;
     let updates = if smoke || bench {
         None
@@ -1208,6 +1296,8 @@ fn main() -> Result<(), String> {
         )?)
     };
     let init = EditorInit {
+        view,
+        selected,
         project_root,
         project_name,
         project_template,
@@ -1219,14 +1309,71 @@ fn main() -> Result<(), String> {
         start_play,
     };
     gpui_platform::application().run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        set_macos_dock_icon();
+        let shortcut = |keys, action| {
+            KeyBinding::load(keys, action, None, false, None, cx).expect("valid editor shortcut")
+        };
+        cx.bind_keys([
+            shortcut("secondary-n", Box::new(NewScene)),
+            shortcut("secondary-o", Box::new(OpenDocumentModal)),
+            shortcut("secondary-s", Box::new(SaveDocument)),
+            shortcut("secondary-shift-s", Box::new(SaveAsPrefab)),
+            shortcut("secondary-e", Box::new(ExportBundle)),
+            shortcut("secondary-z", Box::new(UndoEdit)),
+            shortcut("secondary-shift-z", Box::new(RedoEdit)),
+            shortcut("secondary-,", Box::new(ToggleSettingsModal)),
+            shortcut("secondary-q", Box::new(QuitEditor)),
+        ]);
+        cx.set_menus(vec![
+            Menu::new("Ferrix Editor").items([
+                MenuItem::action("Settings…", ToggleSettingsModal),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Quit Ferrix Editor", QuitEditor),
+            ]),
+            Menu::new("File").items([
+                MenuItem::action("New Scene", NewScene),
+                MenuItem::action("Open Scene / Prefab…", OpenDocumentModal),
+                MenuItem::separator(),
+                MenuItem::action("Save", SaveDocument),
+                MenuItem::action("Save as Prefab…", SaveAsPrefab),
+                MenuItem::separator(),
+                MenuItem::action("Export Bundle", ExportBundle),
+            ]),
+            Menu::new("Edit").items([
+                MenuItem::action("Undo", UndoEdit),
+                MenuItem::action("Redo", RedoEdit),
+                MenuItem::separator(),
+                MenuItem::action("Preferences…", ToggleSettingsModal),
+            ]),
+            Menu::new("Scene").items([
+                MenuItem::action("Play / Stop Game", TogglePlayMode),
+                MenuItem::separator(),
+                MenuItem::action("3D Scene Mode", SwitchSceneMode),
+                MenuItem::action("UI Canvas Mode", SwitchUiMode),
+                MenuItem::action("Code Editor Mode", SwitchCodeMode),
+            ]),
+            Menu::new("View").items([
+                MenuItem::action("Toggle Timeline Dock", ToggleTimelineDock),
+                MenuItem::action("Toggle Side Panels", ToggleSidePanels),
+            ]),
+        ]);
+        cx.on_action(|_: &QuitEditor, cx| cx.quit());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-        let title_name = init.project_name.clone();
+        let initial_size = if init.view == "scene" {
+            size(px(960.), px(600.))
+        } else {
+            size(px(1280.), px(800.))
+        };
+        let bounds = Bounds::centered(None, initial_size, cx);
+        let title_name = format!("{} · {}", init.project_name, init.view);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1268,7 +1415,11 @@ fn main() -> Result<(), String> {
                         })
                         .detach();
                     }
-                    Editor::from_init(init, focus)
+                    let mut editor = Editor::from_init(init, focus);
+                    if selected.is_some() {
+                        editor.focus_selected();
+                    }
+                    editor
                 })
             },
         )

@@ -35,6 +35,36 @@ const AXES: &[u8] =
     svg_icon!("M12 12V2m-3 3 3-3 3 3M12 12l9 5m-1-4 1 4-4 1M12 12l-9 5m1-4-1 4 4 1");
 const CHEVRON_DOWN: &[u8] = svg_icon!("M6 9l6 6 6-6");
 const CHEVRON_RIGHT: &[u8] = svg_icon!("M9 6l6 6-6 6");
+const SETTINGS_ICON: &[u8] = svg_icon!(
+    "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+);
+const TIMELINE_ICON: &[u8] =
+    svg_icon!("M3 6h18v12H3z M7 6v12 M17 6v12 M3 10h4 M17 10h4 M3 14h4 M17 14h4");
+const EXPORT_ICON: &[u8] =
+    svg_icon!("M12 3v12 M8 7l4-4 4 4 M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4");
+const OPEN_ICON: &[u8] =
+    svg_icon!("M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1H3z M3 10h18l-2 9H5z");
+const PREFAB_ICON: &[u8] = svg_icon!("M12 2l9 5-9 5-9-5 9-5z M3 12l9 5 9-5 M3 17l9 5 9-5");
+const SCENE_ICON: &[u8] = svg_icon!("M4 6h16v12H4z M4 10h16 M8 6l2 4 M14 6l2 4");
+const LIGHT_ICON: &[u8] = svg_icon!(
+    "M12 2v2 M12 20v2 M4.93 4.93l1.41 1.41 M17.66 17.66l1.41 1.41 M2 12h2 M20 12h2 M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"
+);
+const AUDIO_ICON: &[u8] = svg_icon!(
+    "M11 5L6 9H2v6h4l5 4V5z M15.54 8.46a5 5 0 0 1 0 7.07 M19.07 4.93a10 10 0 0 1 0 14.14"
+);
+const NAV_ICON: &[u8] = svg_icon!(
+    "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z M16.24 7.76l-2.12 6.36-6.36 2.12 2.12-6.36z"
+);
+const CODE_ICON: &[u8] = svg_icon!("M8 9l-4 3 4 3 M16 9l4 3-4 3 M13 6l-2 12");
+const PLUS_ICON: &[u8] = svg_icon!("M12 5v14 M5 12h14");
+const CLOSE_ICON: &[u8] = svg_icon!("M18 6L6 18 M6 6l12 12");
+const SAVE_ICON: &[u8] = svg_icon!(
+    "M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z M17 21v-8H7v8 M7 3v5h8"
+);
+
+fn icon_sm(data: &'static [u8], color: u32) -> impl IntoElement {
+    svg().data(data).size(px(14.)).text_color(rgb(color))
+}
 
 const FIELD_IDS: [[&str; 3]; 3] = [
     ["pos-x", "pos-y", "pos-z"],
@@ -331,11 +361,21 @@ impl Editor {
             .child(spacer())
             .child(self.play_btn(cx))
             .child(
-                div()
+                self.toolbar_btn("open-doc", OPEN_ICON)
+                    .child("Open")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_modal = !this.open_modal;
+                        this.settings_open = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                row()
                     .id("timeline-toggle")
                     .cursor_pointer()
                     .h(px(30.))
                     .px(px(10.))
+                    .gap(px(6.))
                     .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(if self.timeline_open {
@@ -348,8 +388,6 @@ impl Editor {
                     } else {
                         theme.panel
                     }))
-                    .flex()
-                    .items_center()
                     .text_size(px(12.))
                     .text_color(rgb(if self.timeline_open {
                         0xff_ff_ff
@@ -357,6 +395,14 @@ impl Editor {
                         theme.muted
                     }))
                     .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
+                    .child(icon_sm(
+                        TIMELINE_ICON,
+                        if self.timeline_open {
+                            0x38_bd_f8
+                        } else {
+                            theme.muted
+                        },
+                    ))
                     .child("Timeline")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.timeline_open = !this.timeline_open;
@@ -381,25 +427,26 @@ impl Editor {
                     .child(self.export_target.label())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.export_target = this.export_target.next();
+                        this.settings.export_target = this.export_target;
                         this.controls.notice =
                             format!("Export target: {}", this.export_target.label());
                         cx.notify();
                     })),
             )
             .child(
-                div()
+                row()
                     .id("export-run")
                     .cursor_pointer()
                     .h(px(30.))
                     .px(px(10.))
+                    .gap(px(5.))
                     .rounded(px(8.))
                     .bg(rgb(0x25_63_eb))
-                    .flex()
-                    .items_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(0xff_ff_ff))
                     .hover(|s| s.bg(rgb(0x3b_82_f6)))
+                    .child(icon_sm(EXPORT_ICON, 0xff_ff_ff))
                     .child("Export")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.export_active_project();
@@ -407,10 +454,18 @@ impl Editor {
                     })),
             )
             .child(
-                self.toolbar_btn("save", FILE)
+                self.toolbar_btn("save", SAVE_ICON)
                     .child("Save")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.save();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                self.toolbar_btn("settings-btn", SETTINGS_ICON)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = !this.settings_open;
+                        this.open_modal = false;
                         cx.notify();
                     })),
             )
@@ -657,14 +712,28 @@ impl Editor {
         let is_folder = asset.kind == super::AssetKind::Folder;
         let svg_bytes = match asset.kind {
             super::AssetKind::Folder => FOLDER,
-            super::AssetKind::Prefab | super::AssetKind::Model => CUBE,
+            super::AssetKind::Prefab => PREFAB_ICON,
+            super::AssetKind::Scene => SCENE_ICON,
+            super::AssetKind::Model => CUBE,
+            super::AssetKind::Audio => AUDIO_ICON,
+            super::AssetKind::Script => CODE_ICON,
             _ => FILE,
         };
         let is_script = asset.kind == super::AssetKind::Script;
+        let is_doc = matches!(
+            asset.kind,
+            super::AssetKind::Scene | super::AssetKind::Prefab
+        );
         let icon_color = if is_folder {
             theme.accent
         } else if is_script {
             0x4a_de_80
+        } else if asset.kind == super::AssetKind::Prefab {
+            0xc0_84_fc
+        } else if asset.kind == super::AssetKind::Scene {
+            0x38_bd_f8
+        } else if asset.kind == super::AssetKind::Audio {
+            0xfb_bf_24
         } else if active {
             0x38_bd_f8
         } else {
@@ -715,6 +784,9 @@ impl Editor {
                     } else if is_script {
                         this.selection = Some(Selection::Asset(idx));
                         this.open_in_code_editor(&entry_path);
+                    } else if is_doc {
+                        this.selection = Some(Selection::Asset(idx));
+                        this.open_scene_or_prefab_path(&entry_path);
                     } else {
                         this.selection = Some(Selection::Asset(idx));
                         this.dragging_asset = Some((idx, e.position));
@@ -834,14 +906,37 @@ impl Editor {
                 };
                 #[allow(clippy::cast_precision_loss)]
                 let indent = 14. + (depth.min(6) as f32) * 14.;
+                let entity_icon = if self.scene.world.get::<super::PointLight>(entity).is_some() {
+                    LIGHT_ICON
+                } else if self
+                    .scene
+                    .world
+                    .get::<ferrix_audio::Emitter>(entity)
+                    .is_some()
+                {
+                    AUDIO_ICON
+                } else if self
+                    .scene
+                    .world
+                    .get::<ferrix_nav::NavAgent>(entity)
+                    .is_some()
+                {
+                    NAV_ICON
+                } else if self.scene.cube == Some(entity)
+                    || self
+                        .scene
+                        .world
+                        .get::<ferrix_render::scene::MeshAsset>(entity)
+                        .is_some()
+                {
+                    CUBE
+                } else {
+                    AXES
+                };
                 scene = scene.child(div().pl(px(indent)).child(self.item(
                     label,
                     Selection::Entity(entity),
-                    if self.scene.cube == Some(entity) {
-                        CUBE
-                    } else {
-                        AXES
-                    },
+                    entity_icon,
                     cx,
                 )));
             }
@@ -1311,6 +1406,7 @@ impl Editor {
         panel
             .child(self.inspect_hierarchy(id, cx))
             .child(self.inspect_material(id, cx))
+            .child(self.inspect_bmesh(id, cx))
             .child(self.inspect_physics(id, cx))
             .child(self.inspect_audio(id, cx))
             .child(self.inspect_nav_agent(id, cx))
@@ -1356,6 +1452,50 @@ impl Editor {
                     })),
             ),
         )
+    }
+
+    fn inspect_bmesh(&self, id: ferrix_core::Entity, cx: &mut Context<Self>) -> Div {
+        use crate::editing::BMeshAction;
+        let theme = self.workspace.palette;
+        let btn = |key: &'static str, label: &'static str, action: BMeshAction| {
+            div()
+                .id(key)
+                .cursor_pointer()
+                .rounded(px(5.))
+                .px(px(6.))
+                .py(px(4.))
+                .bg(rgb(theme.bar))
+                .text_size(px(10.))
+                .hover(|s| s.bg(rgb(theme.border)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run_bmesh_action(id, action);
+                    cx.notify();
+                }))
+        };
+        let plugin_count = ferrix_hub::list_installed_plugins(&self.project_root).len();
+        div()
+            .flex()
+            .flex_col()
+            .pt(px(8.))
+            .child(
+                line(theme).justify_between().child("B-Rep Modeling").child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme.muted))
+                        .child(format!("{plugin_count} WASM plugins")),
+                ),
+            )
+            .child(
+                row()
+                    .gap(px(4.))
+                    .px(px(14.))
+                    .pt(px(6.))
+                    .child(btn("bm-subd", "Subdiv", BMeshAction::Subdivide))
+                    .child(btn("bm-mir", "Mirror X", BMeshAction::MirrorX))
+                    .child(btn("bm-uv", "UV", BMeshAction::UnwrapUv))
+                    .child(btn("bm-usda", ".usda", BMeshAction::ExportUsda)),
+            )
     }
 
     fn inspect_nav_agent(&self, id: ferrix_core::Entity, cx: &mut Context<Self>) -> Div {
@@ -2332,7 +2472,509 @@ impl Editor {
                 self.workspace.palette.border
             }))
             .child(self.viewport_header(cx))
+            .when(!self.code_mode && !self.canvas_mode, |s| {
+                s.child(self.scene_tab_bar(cx))
+            })
             .child(content)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn scene_tab_bar(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.workspace.palette;
+        let mut bar = row()
+            .flex_none()
+            .h(px(32.))
+            .px(px(8.))
+            .gap(px(4.))
+            .bg(rgb(theme.chrome))
+            .border_b_1()
+            .border_color(rgb(theme.border));
+
+        for (i, tab) in self.scene_tabs.iter().enumerate() {
+            let active = i == self.active_tab;
+            let is_prefab = tab.kind == ferrix_core::prelude::DocumentKind::Prefab;
+            let tab_icon = if is_prefab { PREFAB_ICON } else { SCENE_ICON };
+            let icon_col = if is_prefab {
+                0xc0_84_fc
+            } else if active {
+                0x38_bd_f8
+            } else {
+                theme.muted
+            };
+            let title_text = if tab.dirty {
+                format!("{} •", tab.title)
+            } else {
+                tab.title.clone()
+            };
+            let can_close = self.scene_tabs.len() > 1;
+            bar = bar.child(
+                row()
+                    .id(("scene-tab", i))
+                    .cursor_pointer()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .rounded(px(6.))
+                    .when(active, |s| {
+                        s.bg(rgb(theme.panel))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .text_color(rgb(theme.text))
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!active, |s| {
+                        s.text_color(rgb(theme.muted))
+                            .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
+                    })
+                    .text_size(px(11.))
+                    .child(icon_sm(tab_icon, icon_col))
+                    .child(title_text)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_scene_tab(i);
+                        cx.notify();
+                    }))
+                    .when(can_close, |s| {
+                        s.child(
+                            div()
+                                .id(("scene-tab-close", i))
+                                .cursor_pointer()
+                                .p(px(2.))
+                                .rounded(px(4.))
+                                .hover(|h| h.bg(rgb(theme.bar)))
+                                .child(icon_sm(CLOSE_ICON, theme.muted))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_scene_tab(i);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        }
+
+        bar.child(
+            div()
+                .id("scene-tab-new")
+                .cursor_pointer()
+                .p(px(4.))
+                .rounded(px(5.))
+                .hover(|s| s.bg(rgb(theme.bar)))
+                .child(icon_sm(PLUS_ICON, theme.muted))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.new_scene_tab();
+                    cx.notify();
+                })),
+        )
+        .child(spacer())
+        .child(
+            row()
+                .id("scene-tab-prefab")
+                .cursor_pointer()
+                .h(px(22.))
+                .px(px(7.))
+                .gap(px(4.))
+                .rounded(px(5.))
+                .bg(rgb(theme.bar))
+                .text_size(px(10.))
+                .text_color(rgb(0xc0_84_fc))
+                .hover(|s| s.bg(rgb(theme.border)))
+                .child(icon_sm(PREFAB_ICON, 0xc0_84_fc))
+                .child("Save Prefab")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.save_selected_as_prefab();
+                    cx.notify();
+                })),
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn desktop_menu_bar(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.workspace.palette;
+        let item = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .text_size(px(11.))
+                .text_color(rgb(theme.muted))
+                .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
+                .child(label)
+        };
+        row()
+            .flex_none()
+            .h(px(26.))
+            .px(px(10.))
+            .gap(px(4.))
+            .bg(rgb(theme.chrome))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(
+                item("mb-new", "New Scene").on_click(cx.listener(|this, _, _, cx| {
+                    this.new_scene_tab();
+                    cx.notify();
+                })),
+            )
+            .child(
+                item("mb-open", "Open…").on_click(cx.listener(|this, _, _, cx| {
+                    this.open_modal = !this.open_modal;
+                    this.settings_open = false;
+                    cx.notify();
+                })),
+            )
+            .child(
+                item("mb-save", "Save").on_click(cx.listener(|this, _, _, cx| {
+                    this.save();
+                    cx.notify();
+                })),
+            )
+            .child(
+                item("mb-prefab", "Save Prefab").on_click(cx.listener(|this, _, _, cx| {
+                    this.save_selected_as_prefab();
+                    cx.notify();
+                })),
+            )
+            .child(
+                item("mb-export", "Export").on_click(cx.listener(|this, _, _, cx| {
+                    this.export_active_project();
+                    cx.notify();
+                })),
+            )
+            .child(spacer())
+            .child(
+                item("mb-settings", "Settings").on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_open = !this.settings_open;
+                    this.open_modal = false;
+                    cx.notify();
+                })),
+            )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_document_modal(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.workspace.palette;
+        let docs = self.discover_project_documents();
+        let mut list = div().flex().flex_col().gap(px(4.));
+        if docs.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme.muted))
+                    .child("No .ron scene or prefab files found in this project."),
+            );
+        } else {
+            for (i, (name, path, kind)) in docs.into_iter().enumerate() {
+                let is_prefab = kind == ferrix_core::prelude::DocumentKind::Prefab;
+                let rel = path
+                    .strip_prefix(&self.project_root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                let open_path = path.clone();
+                list = list.child(
+                    row()
+                        .id(("open-doc-item", i))
+                        .cursor_pointer()
+                        .justify_between()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(theme.bar))
+                        .hover(|s| s.bg(rgb(theme.border)))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(icon_sm(
+                                    if is_prefab { PREFAB_ICON } else { SCENE_ICON },
+                                    if is_prefab { 0xc0_84_fc } else { 0x38_bd_f8 },
+                                ))
+                                .child(div().text_size(px(12.)).child(name)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme.muted))
+                                .child(rel),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_modal = false;
+                            this.open_scene_or_prefab_path(&open_path);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00_00_00_99))
+            .child(
+                div()
+                    .w(px(460.))
+                    .p(px(18.))
+                    .rounded(px(14.))
+                    .bg(rgb(theme.panel))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                row().gap(px(8.)).child(icon(OPEN_ICON, 0x38_bd_f8)).child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(14.))
+                                        .child("Open Scene or Prefab"),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("open-modal-close")
+                                    .cursor_pointer()
+                                    .p(px(4.))
+                                    .rounded(px(6.))
+                                    .hover(|s| s.bg(rgb(theme.bar)))
+                                    .child(icon_sm(CLOSE_ICON, theme.muted))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(list)
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                row()
+                                    .id("modal-new-scene")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .gap(px(6.))
+                                    .rounded(px(7.))
+                                    .bg(rgb(theme.accent))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xff_ff_ff))
+                                    .child(icon_sm(PLUS_ICON, 0xff_ff_ff))
+                                    .child("New Scene")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_modal = false;
+                                        this.new_scene_tab();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                row()
+                                    .id("modal-save-prefab")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .gap(px(6.))
+                                    .rounded(px(7.))
+                                    .bg(rgb(theme.bar))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xc0_84_fc))
+                                    .hover(|s| s.bg(rgb(theme.border)))
+                                    .child(icon_sm(PREFAB_ICON, 0xc0_84_fc))
+                                    .child("Save as Prefab")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_modal = false;
+                                        this.save_selected_as_prefab();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn settings_modal(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.workspace.palette;
+        let mut theme_row = row().gap(px(6.));
+        for (i, preset) in super::EditorThemePreset::ALL.into_iter().enumerate() {
+            let active = self.settings.theme == preset;
+            theme_row = theme_row.child(
+                div()
+                    .id(("set-theme", i))
+                    .cursor_pointer()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .text_size(px(11.))
+                    .bg(rgb(if active { theme.accent } else { theme.bar }))
+                    .text_color(rgb(if active { 0xff_ff_ff } else { theme.text }))
+                    .child(preset.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.theme = preset;
+                        this.apply_and_save_settings();
+                        cx.notify();
+                    })),
+            );
+        }
+        let toggle = |id: &'static str, on: bool| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(rgb(if on { theme.accent } else { theme.bar }))
+                .text_size(px(11.))
+                .text_color(rgb(if on { 0xff_ff_ff } else { theme.muted }))
+                .child(if on { "On" } else { "Off" })
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00_00_00_99))
+            .child(
+                div()
+                    .w(px(440.))
+                    .p(px(18.))
+                    .rounded(px(14.))
+                    .bg(rgb(theme.panel))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(icon(SETTINGS_ICON, 0x38_bd_f8))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(14.))
+                                            .child("Editor Settings"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-close")
+                                    .cursor_pointer()
+                                    .p(px(4.))
+                                    .rounded(px(6.))
+                                    .hover(|s| s.bg(rgb(theme.bar)))
+                                    .child(icon_sm(CLOSE_ICON, theme.muted))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(field(theme, "Theme", theme_row))
+                    .child(field(
+                        theme,
+                        "Auto-Save Scene",
+                        toggle("set-autosave", self.settings.auto_save).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.settings.auto_save = !this.settings.auto_save;
+                                this.apply_and_save_settings();
+                                cx.notify();
+                            },
+                        )),
+                    ))
+                    .child(field(
+                        theme,
+                        "Grid Snap",
+                        toggle("set-snap", self.settings.grid_snap).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.settings.grid_snap = !this.settings.grid_snap;
+                                this.apply_and_save_settings();
+                                cx.notify();
+                            },
+                        )),
+                    ))
+                    .child(field(
+                        theme,
+                        "Game Icon",
+                        row()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("set-game-icon")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme.bar))
+                                    .text_size(px(11.))
+                                    .hover(|s| s.bg(rgb(theme.border)))
+                                    .child(
+                                        self.settings
+                                            .game_icon
+                                            .clone()
+                                            .unwrap_or_else(|| "Default Ferrix".into()),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_game_icon();
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(self.settings.game_icon.is_some(), |s| {
+                                s.child(
+                                    div()
+                                        .id("set-game-icon-reset")
+                                        .cursor_pointer()
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme.bar))
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme.muted))
+                                        .hover(|h| {
+                                            h.bg(rgb(theme.border)).text_color(rgb(theme.text))
+                                        })
+                                        .child("Reset")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_game_icon();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ))
+                    .child(field(
+                        theme,
+                        "Default Export",
+                        div()
+                            .id("set-export")
+                            .cursor_pointer()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme.bar))
+                            .text_size(px(11.))
+                            .child(self.settings.export_target.label())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.export_target = this.settings.export_target.next();
+                                this.apply_and_save_settings();
+                                cx.notify();
+                            })),
+                    ))
+                    .child(field(
+                        theme,
+                        "Viewport GPU",
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme.muted))
+                            .child(self.viewport.adapter.clone()),
+                    )),
+            )
     }
 
     fn divider(&self, side: Side, cx: &mut Context<Self>) -> Div {
@@ -2457,7 +3099,9 @@ impl Editor {
             .flex_1()
             .min_h_0()
             .bg(rgb(self.workspace.palette.chrome));
-        body = body.child(self.activity_rail(cx));
+        if !self.scene_preview {
+            body = body.child(self.activity_rail(cx));
+        }
         if self.panels && self.workspace.layout.browser {
             body = body
                 .child(self.browser(cx))
@@ -2474,11 +3118,72 @@ impl Editor {
                 });
         }
         let status = self.status_bar();
-        div()
+        let root = div()
             .flex()
             .flex_col()
             .size_full()
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &super::NewScene, _, cx| {
+                this.new_scene_tab();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::OpenDocumentModal, _, cx| {
+                this.open_modal = !this.open_modal;
+                this.settings_open = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::SaveDocument, _, cx| {
+                this.save();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::SaveAsPrefab, _, cx| {
+                this.save_selected_as_prefab();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::ExportBundle, _, cx| {
+                this.export_active_project();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::UndoEdit, _, cx| {
+                this.history(false);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::RedoEdit, _, cx| {
+                this.history(true);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::ToggleTimelineDock, _, cx| {
+                this.timeline_open = !this.timeline_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::ToggleSidePanels, _, cx| {
+                this.panels = !this.panels;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::ToggleSettingsModal, _, cx| {
+                this.settings_open = !this.settings_open;
+                this.open_modal = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::SwitchSceneMode, _, cx| {
+                this.canvas_mode = false;
+                this.code_mode = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::SwitchUiMode, _, cx| {
+                this.canvas_mode = true;
+                this.code_mode = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::SwitchCodeMode, _, cx| {
+                this.code_mode = true;
+                this.canvas_mode = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &super::TogglePlayMode, _, cx| {
+                this.toggle_play_game();
+                cx.notify();
+            }))
             .bg(rgb(self.workspace.palette.panel))
             .text_color(rgb(self.workspace.palette.text))
             .text_size(px(13.))
@@ -2541,19 +3246,36 @@ impl Editor {
                     cx.notify();
                 }
             }))
-            .when(self.workspace.layout.toolbar, |s| s.child(self.toolbar(cx)))
+            .when(!self.scene_preview && self.workspace.layout.toolbar, |s| {
+                s.child(self.toolbar(cx))
+            })
             .child(body)
             .when(
                 self.timeline_open && !self.canvas_mode && !self.code_mode,
                 |s| s.child(self.timeline_dock(cx)),
             )
             .when(self.workspace.layout.status, |s| s.child(status))
+            .when(self.open_modal, |s| s.child(self.open_document_modal(cx)))
+            .when(self.settings_open, |s| s.child(self.settings_modal(cx)))
             .when_some(self.context_menu.as_ref(), |s, menu| {
                 s.child(self.context_menu_overlay(menu, cx))
             })
             .when_some(self.dragging_asset, |s, (idx, pos)| {
                 s.child(self.drag_ghost_overlay(idx, pos))
-            })
+            });
+        #[cfg(not(target_os = "macos"))]
+        {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(self.desktop_menu_bar(cx))
+                .child(root.flex_1().min_h_0())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            root
+        }
     }
 
     fn drag_ghost_overlay(&self, idx: usize, pos: gpui::Point<gpui::Pixels>) -> Div {

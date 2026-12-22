@@ -586,7 +586,18 @@ fn main() -> Result<()> {
     let scene_path = args
         .windows(2)
         .find(|w| w[0] == "--scene")
-        .map(|w| PathBuf::from(&w[1]));
+        .map(|w| PathBuf::from(&w[1]))
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let dir = exe.parent()?;
+            let data = if cfg!(target_os = "macos") {
+                dir.join("../Resources")
+            } else {
+                dir.join("data")
+            };
+            let entry = data.join(".ferrix/sandbox.ron");
+            entry.is_file().then_some(entry)
+        });
     let horror_mood = args.iter().any(|a| a == "--horror");
     let mut host = Host {
         app: None,

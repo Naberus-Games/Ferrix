@@ -296,7 +296,7 @@ impl crate::Editor {
                     self.cancel();
                     self.drag = None;
                     self.resizing = None;
-                    self.panels = true;
+                    self.panels = !self.scene_preview;
                     self.left = f32::from(next.layout.browser_width);
                     self.right = f32::from(next.layout.inspector_width);
                 }

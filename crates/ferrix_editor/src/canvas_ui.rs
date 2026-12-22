@@ -1,7 +1,7 @@
 //! GPUI rendering and inspector controls for the Figma-style UI Canvas.
 use crate::{
     Editor,
-    canvas::{AnchorH, AnchorV, Canvas, Field, Handle, SizeAxis},
+    canvas::{AnchorH, AnchorV, Canvas, CanvasVariant, Field, Handle, SizeAxis},
 };
 use ferrix_ui::{Dim, UiNode, Widget};
 use glam::Vec2;
@@ -561,11 +561,78 @@ impl Editor {
                             })),
                     ),
             )
+            .child(self.variant_rows(cx))
             .child(
                 self.inspector_btn("canvas-del", "Delete Node", false)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.canvas.delete_selected();
                         this.auto_save_hud();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn variant_rows(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.workspace.palette;
+        let mut pills = div().flex().flex_wrap().gap(px(4.));
+        for (i, variant) in CanvasVariant::ALL.into_iter().enumerate() {
+            let active = self.canvas.active_variant == variant;
+            pills = pills.child(
+                div()
+                    .id(("var-pill", i))
+                    .cursor_pointer()
+                    .rounded(px(5.))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .text_size(px(10.))
+                    .when(active, |s| {
+                        s.bg(rgb(theme.accent))
+                            .text_color(rgb(0xff_ff_ff))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |s| {
+                        s.bg(rgb(theme.bar))
+                            .text_color(rgb(theme.muted))
+                            .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                    })
+                    .child(variant.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.canvas.set_variant(variant) {
+                            this.auto_save_hud();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.muted))
+                    .child("Component Variants & Transitions"),
+            )
+            .child(pills)
+            .child(
+                div()
+                    .id("trans-curve")
+                    .cursor_pointer()
+                    .rounded(px(5.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .bg(rgb(theme.bar))
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.text))
+                    .hover(|s| s.bg(rgb(theme.border)))
+                    .child(format!(
+                        "Transition: {} · {}ms",
+                        self.canvas.transition_curve.label(),
+                        self.canvas.transition_ms
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.canvas.cycle_transition_curve();
                         cx.notify();
                     })),
             )

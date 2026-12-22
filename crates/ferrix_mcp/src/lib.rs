@@ -33,7 +33,9 @@ fn spec<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
             .clone(),
     )
 }
-fn tools() -> Vec<Tool> {
+/// Machine-readable schemas for the CLI and MCP transport.
+#[must_use]
+pub fn tools() -> Vec<Tool> {
     vec![
         spec::<Query>(
             "ecs_query",
@@ -41,7 +43,7 @@ fn tools() -> Vec<Tool> {
         ),
         spec::<Transaction>(
             "ecs_apply_tx",
-            "Atomically edit the in-memory scene at the queried revision. Use stable positive integer IDs. Cube 2 is required. Rotations are normalized XYZW.",
+            "Atomically edit the in-memory scene at the queried revision. Use stable positive integer IDs. Move sets local translation only. Unsaved starter requires cube 2. Rotations are normalized XYZW.",
         ),
         spec::<History>(
             "scene_history",
@@ -91,7 +93,7 @@ impl Server {
         }
         let mut session = self.0.lock().map_err(|_| "session unavailable")?;
         let result = match name {
-            "ecs_query" => session.query(&parse(args)?),
+            "ecs_query" => session.query(&parse(args)?)?,
             "ecs_apply_tx" => session.edit(parse(args)?)?,
             "scene_history" => session.history(&parse(args)?)?,
             "scene_diff_sync" => session.sync(&parse(args)?)?,

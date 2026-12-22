@@ -29,6 +29,8 @@ pub enum DocumentKind {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SceneError {
+    #[error("entity has no persistent scene ID")]
+    MissingId,
     #[error("scene I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid RON: {0}")]
@@ -97,6 +99,7 @@ type Insert = Box<dyn FnOnce(&mut World, Entity)>;
 type Encoder = fn(&World, Entity) -> Result<Option<Box<RawValue>>, ron::Error>;
 struct Codec {
     ty: TypeId,
+    remove: fn(&mut World, Entity) -> bool,
     encode: Encoder,
     decode: fn(&RawValue) -> Result<Insert, ron::error::SpannedError>,
 }
@@ -144,6 +147,7 @@ impl SceneRegistry {
             key.into(),
             Codec {
                 ty,
+                remove: |world, entity| world.remove::<T>(entity).is_some(),
                 encode: |world, entity| world.get::<T>(entity).map(RawValue::from_rust).transpose(),
                 decode: |raw| {
                     let value = raw.into_rust::<T>()?;
@@ -153,6 +157,47 @@ impl SceneRegistry {
                 },
             },
         );
+        Ok(())
+    }
+
+    /// Inspect registered extras using their persistent key and RON representation.
+    /// # Errors
+    /// Returns any component encoding error.
+    pub fn extras(
+        &self,
+        world: &World,
+        entity: Entity,
+    ) -> Result<BTreeMap<String, String>, SceneError> {
+        let mut values = BTreeMap::new();
+        for (key, codec) in &self.codecs {
+            if let Some(raw) = (codec.encode)(world, entity)? {
+                values.insert(key.clone(), raw.get_ron().to_owned());
+            }
+        }
+        Ok(values)
+    }
+
+    /// Set a registered component from RON, or remove it with None.
+    /// # Errors
+    /// Rejects unknown keys, malformed values and missing components on removal.
+    pub fn edit_extra(
+        &self,
+        world: &mut World,
+        entity: Entity,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<(), SceneError> {
+        let id = world
+            .get::<SceneId>(entity)
+            .copied()
+            .ok_or(SceneError::MissingId)?;
+        let invalid = || SceneError::Component(id, key.to_owned());
+        let codec = self.codecs.get(key).ok_or_else(invalid)?;
+        if let Some(text) = value {
+            (codec.decode)(RawValue::from_ron(text)?)?(world, entity);
+        } else if !(codec.remove)(world, entity) {
+            return Err(invalid());
+        }
         Ok(())
     }
 

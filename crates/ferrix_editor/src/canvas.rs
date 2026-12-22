@@ -89,6 +89,80 @@ pub enum Field {
     Size,
 }
 
+/// Interactive component variant state in the UI Canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum CanvasVariant {
+    #[default]
+    Default,
+    Hover,
+    Active,
+    Disabled,
+}
+
+impl CanvasVariant {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Hover, Self::Active, Self::Disabled];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Hover => "Hover",
+            Self::Active => "Active",
+            Self::Disabled => "Disabled",
+        }
+    }
+}
+
+/// Transition interpolation curve between UI component variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TransitionCurve {
+    Linear,
+    #[default]
+    EaseOut,
+    Spring,
+}
+
+impl TransitionCurve {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Linear => Self::EaseOut,
+            Self::EaseOut => Self::Spring,
+            Self::Spring => Self::Linear,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::EaseOut => "EaseOut",
+            Self::Spring => "Spring",
+        }
+    }
+
+    /// Evaluate transition curve at normalized progress `t` in `[0, 1]`.
+    #[must_use]
+    pub fn sample(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => t,
+            Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+            Self::Spring => {
+                let s = 1.0 - (-6.0 * t).exp() * (std::f32::consts::TAU * t).cos();
+                s.clamp(0.0, 1.15)
+            }
+        }
+    }
+}
+
+/// Per-variant visual property override for a UI component node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VariantOverride {
+    pub opacity: f32,
+    pub radius: f32,
+}
+
 pub struct Canvas {
     pub draft: Option<(Field, String)>,
     pub tree: UiTree,
@@ -99,6 +173,10 @@ pub struct Canvas {
     pub artboard: Vec2,
     pub pan: Vec2,
     pub zoom: f32,
+    pub active_variant: CanvasVariant,
+    pub transition_curve: TransitionCurve,
+    pub transition_ms: u32,
+    pub variants: std::collections::BTreeMap<(String, CanvasVariant), VariantOverride>,
     pub notice: String,
     drag: Option<DragSession>,
     undo: Vec<UiTree>,
@@ -118,6 +196,10 @@ impl Default for Canvas {
             artboard: Vec2::new(ARTBOARD_W, ARTBOARD_H),
             pan: Vec2::ZERO,
             zoom: 1.0,
+            active_variant: CanvasVariant::Default,
+            transition_curve: TransitionCurve::EaseOut,
+            transition_ms: 180,
+            variants: std::collections::BTreeMap::new(),
             notice: String::new(),
             drag: None,
             undo: Vec::new(),
@@ -634,6 +716,47 @@ impl Canvas {
         true
     }
 
+    /// Switch the active UI component variant and apply any stored override for the selected node.
+    pub fn set_variant(&mut self, variant: CanvasVariant) -> bool {
+        if self.active_variant == variant {
+            return false;
+        }
+        if let Some(sel) = self.selected.clone()
+            && let Some(node) = find_node(&self.tree.root, &sel)
+        {
+            self.variants.insert(
+                (sel.clone(), self.active_variant),
+                VariantOverride {
+                    opacity: node.style.opacity,
+                    radius: node.style.radius,
+                },
+            );
+            let before = self.tree.clone();
+            if let Some(ov) = self.variants.get(&(sel.clone(), variant)).copied()
+                && let Some(target) = find_node_mut(&mut self.tree.root, &sel)
+            {
+                target.style.opacity = ov.opacity;
+                target.style.radius = ov.radius;
+                self.active_variant = variant;
+                return self.commit_change(before, &format!("Variant: {}", variant.label()));
+            }
+        }
+        self.active_variant = variant;
+        self.notice = format!("Variant: {}", variant.label());
+        true
+    }
+
+    /// Cycle the component transition state machine curve (`Linear` -> `EaseOut` -> `Spring`).
+    pub fn cycle_transition_curve(&mut self) {
+        self.transition_curve = self.transition_curve.next();
+        self.notice = format!(
+            "Transition: {} ({}ms, mid={:.2})",
+            self.transition_curve.label(),
+            self.transition_ms,
+            self.transition_curve.sample(0.5)
+        );
+    }
+
     pub fn apply_external(&mut self, tree: UiTree) {
         if self.tree == tree {
             return;
@@ -654,11 +777,7 @@ impl Canvas {
     /// # Errors
     /// Returns an error if validation, serialization, or file I/O fails.
     pub fn save_sync(&mut self, root: &Path) -> Result<(), String> {
-        fs::create_dir_all(root).map_err(|e| e.to_string())?;
-        let ron_text = self.tree.to_ron().map_err(|e| e.to_string())?;
-        let json_text = serde_json::to_string_pretty(&self.tree).map_err(|e| e.to_string())?;
-        atomic_write(&root.join("hud.ron"), &ron_text)?;
-        atomic_write(&root.join("hud.json"), &json_text)?;
+        ferrix_scene::save_hud(root, &self.tree).map_err(|e| e.to_string())?;
         self.notice = "Synced .ferrix/hud.ron + hud.json".into();
         Ok(())
     }
@@ -687,12 +806,6 @@ pub fn parse_tree(source: &str, is_json: bool) -> Result<UiTree, String> {
     };
     tree.validate().map_err(|e| e.to_string())?;
     Ok(tree)
-}
-
-fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, contents).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 fn apply_rect_preserving_anchors(node: &mut UiNode, r: Rect, parent: Rect) {

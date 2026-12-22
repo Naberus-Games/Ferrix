@@ -75,6 +75,9 @@ pub struct ProjectManifest {
     pub template: ProjectTemplate,
     /// Optional public R2/S3 base URL for anonymous remote asset pulls.
     pub asset_remote: Option<String>,
+    /// Optional project-relative or absolute custom game icon (`.png`, `.icns`, or `.ico`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 impl ProjectManifest {
@@ -144,6 +147,7 @@ pub fn create_project(
         engine_version: engine_version.trim().to_owned(),
         template,
         asset_remote: None,
+        icon: None,
     };
     manifest.validate()?;
 
@@ -329,6 +333,26 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), HubError> {
         std::process::Command::new("xdg-open").arg(path).spawn()?;
     }
     Ok(())
+}
+
+/// Persist or clear the custom game icon path in `.ferrix/project.ron`.
+/// # Errors
+/// Returns [`HubError`] if the project manifest does not exist or cannot be written.
+pub fn set_project_icon(
+    project_dir: &Path,
+    icon: Option<&str>,
+) -> Result<ProjectManifest, HubError> {
+    let manifest_path = project_dir.join(".ferrix/project.ron");
+    if !manifest_path.is_file() {
+        return Err(HubError::NotAProject(project_dir.to_path_buf()));
+    }
+    let mut manifest = ProjectManifest::from_ron(&fs::read_to_string(&manifest_path)?)?;
+    manifest.icon = icon
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    atomic_write(&manifest_path, &manifest.to_ron()?)?;
+    Ok(manifest)
 }
 
 /// Update the pinned `engine_version` in `<project_dir>/.ferrix/project.ron` atomically.

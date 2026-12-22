@@ -1,10 +1,124 @@
 use rmcp::ServiceExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{error::Error, path::Path};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    name: String,
+    arguments: Value,
+}
+
+fn batch(root: &Path) -> Result<(), Box<dyn Error>> {
+    let requests: Vec<Request> = serde_json::from_reader(std::io::stdin().lock())?;
+    if requests.is_empty() {
+        return Err("expected a nonempty JSON array of requests".into());
+    }
+    let server = ferrix_mcp::Server::open(root)?;
+    let mut out = Vec::new();
+    let count = requests.len();
+    for (i, r) in requests.into_iter().enumerate() {
+        if r.name == "scene_diff_sync" && r.arguments["action"] == "save" && i + 1 != count {
+            return Err("save must be the last request".into());
+        }
+        let result = server.execute(&r.name, r.arguments)?;
+        if r.name == "viewport_inspect" {
+            out.push(json!(result));
+        } else {
+            out.push(result.structured_content.ok_or("missing tool response")?);
+        }
+    }
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
+
+fn check_scripts(dir: &Path, vm: &ferrix_script::ScriptVm) -> Result<usize, Box<dyn Error>> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            count += check_scripts(&path, vm)?;
+        } else if kind.is_file() && path.extension().is_some_and(|e| e == "fx") {
+            vm.validate(&std::fs::read_to_string(&path)?)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn validate(root: &Path) -> Result<(), Box<dyn Error>> {
+    use ferrix_ui::UiTree;
+    let dir = root.join(".ferrix");
+    let world = ferrix_scene::registry()?.load(dir.join("sandbox.ron"))?;
+    ferrix_core::hierarchy::validate_hierarchy(&world)?;
+    let ron = dir.join("hud.ron");
+    let json = dir.join("hud.json");
+    let hud = if ron.try_exists()? {
+        Some(UiTree::from_ron(&std::fs::read_to_string(ron)?)?)
+    } else {
+        None
+    };
+    if json.try_exists()? {
+        let tree: UiTree = serde_json::from_slice(&std::fs::read(json)?)?;
+        tree.validate()?;
+        if hud.as_ref() != Some(&tree) {
+            return Err("hud.json needs a matching runtime hud.ron".into());
+        }
+    }
+    let scripts = root.join("scripts");
+    let count = if scripts.try_exists()? {
+        check_scripts(&scripts, &ferrix_script::ScriptVm::new())?
+    } else {
+        0
+    };
+    println!(
+        "{}",
+        json!({"entities":world.len(),"hud":hud.is_some(),"scripts":count})
+    );
+    Ok(())
+}
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let root = std::env::args_os()
-        .nth(1)
+async fn main() -> Result<(), Box<dyn Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let root = args
+        .next()
         .map_or_else(std::env::current_dir, |s| Ok(s.into()))?;
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--hud-query") => {
+            let path = root.join(".ferrix/hud.ron");
+            let tree = ferrix_ui::UiTree::from_ron(&std::fs::read_to_string(path)?)?;
+            println!("{}", serde_json::to_string(&tree)?);
+            return Ok(());
+        }
+        Some(mode @ ("--hud-save" | "--hud-check")) => {
+            let tree: ferrix_ui::UiTree = serde_json::from_reader(std::io::stdin().lock())?;
+            tree.validate()?;
+            if tree.version != ferrix_ui::UiTree::VERSION {
+                return Err("unsupported HUD version".into());
+            }
+            let save = mode == "--hud-save";
+            if save {
+                ferrix_scene::save_hud(&root.join(".ferrix"), &tree)?;
+            }
+            println!("{}", json!({"saved":save,"version":tree.version}));
+            return Ok(());
+        }
+        Some("--validate") => {
+            return validate(&root);
+        }
+        Some("--batch") => return batch(&root),
+        Some("--tools") => {
+            println!("{}", serde_json::to_string(&ferrix_mcp::tools())?);
+            return Ok(());
+        }
+        Some(_) => return Err("unknown mode".into()),
+        None => {}
+    }
     ferrix_mcp::Server::open(&root)?
         .serve(rmcp::transport::stdio())
         .await?

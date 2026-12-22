@@ -1,17 +1,31 @@
 //! GPUI desktop launcher (`ferrix_hub`) matching Ferrix's floating-card charcoal UI,
 //! with project creation, Finder/Explorer reveal, safe two-step deletion, and engine pinning.
 use ferrix_hub::{
-    AuthStatus, BlenderAddonStatus, CacheSummary, DiscoveredProject, ProjectTemplate,
-    create_project, delete_project, detect_blender_addon, detect_gh_auth, discover_projects,
-    pin_engine_version, project::DEFAULT_ENGINE_VERSION, rename_project, reveal_in_file_manager,
-    summarize_cache,
+    AuthStatus, BlenderAddonStatus, CacheSummary, DiscoveredProject, ExportTarget, ProjectTemplate,
+    ReleaseChannel, create_project, delete_project, detect_blender_addon, detect_gh_auth,
+    discover_projects, load_updater_state, pin_engine_version, project::DEFAULT_ENGINE_VERSION,
+    rename_project, reveal_in_file_manager, rollback_toolchain, search_catalog, summarize_cache,
+    switch_channel,
 };
 use ferrix_storage::AssetCache;
 use gpui::{
-    App, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
-    Pixels, Point, Render, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
-    svg,
+    App, Bounds, Context, Div, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, Menu, MenuItem,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, SystemMenuType, Window, WindowBounds,
+    WindowOptions, actions, div, prelude::*, px, rgb, size, svg,
 };
+
+actions!(
+    ferrix_hub,
+    [
+        HubRefresh,
+        HubSettings,
+        HubProjects,
+        HubCache,
+        HubToolchains,
+        HubPlugins,
+        HubQuit,
+    ]
+);
 use std::{
     env,
     path::{Path, PathBuf},
@@ -50,18 +64,28 @@ const CACHE_SVG: &[u8] = svg_icon!(
 );
 const TOOLS_SVG: &[u8] =
     svg_icon!("M14.7 6.3a4 4 0 0 0-5.4 5.4l-5.6 5.6 2 2 5.6-5.6a4 4 0 0 0 5.4-5.4l-2.2 2.2-2-2z");
+const PLUGINS_SVG: &[u8] = svg_icon!(
+    "M19.4 13a2 2 0 0 0 0-2l-1-1V7a2 2 0 0 0-2-2h-3l-1-1a2 2 0 0 0-2 0l-1 1H6a2 2 0 0 0-2 2v3l-1 1a2 2 0 0 0 0 2l1 1v3a2 2 0 0 0 2 2h3l1 1a2 2 0 0 0 2 0l1-1h3a2 2 0 0 0 2-2v-3z"
+);
+const SETTINGS_SVG: &[u8] = svg_icon!(
+    "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+);
+const REFRESH_SVG: &[u8] = svg_icon!("M4 10a8 8 0 1 1 2 8M4 4v6h6");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Projects,
     Cache,
     Toolchains,
+    Plugins,
+    Settings,
 }
 
 struct HubApp {
     focus: FocusHandle,
     tab: Tab,
     selected_template: ProjectTemplate,
+    default_export_target: ExportTarget,
     confirm_delete: Option<PathBuf>,
     renaming: Option<(PathBuf, String)>,
     open_menu: Option<(PathBuf, Point<Pixels>)>,
@@ -168,6 +192,7 @@ impl HubApp {
             focus,
             tab: Tab::Projects,
             selected_template: ProjectTemplate::Starter,
+            default_export_target: ExportTarget::host_default(),
             confirm_delete: None,
             renaming: None,
             open_menu: None,
@@ -450,6 +475,9 @@ impl HubApp {
                 div()
                     .id("refresh-btn")
                     .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
                     .rounded(px(8.))
                     .px(px(10.))
                     .py(px(5.))
@@ -459,9 +487,38 @@ impl HubApp {
                     .text_size(px(12.))
                     .text_color(rgb(MUTED))
                     .hover(|s| s.bg(rgb(ELEVATED)).text_color(rgb(TEXT)))
+                    .child(svg().data(REFRESH_SVG).size(px(14.)).text_color(rgb(MUTED)))
                     .child("Refresh")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.refresh();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("hub-settings-btn")
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .hover(|s| s.bg(rgb(ELEVATED)).text_color(rgb(TEXT)))
+                    .child(
+                        svg()
+                            .data(SETTINGS_SVG)
+                            .size(px(14.))
+                            .text_color(rgb(MUTED)),
+                    )
+                    .child("Settings")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tab = Tab::Settings;
                         cx.notify();
                     })),
             )
@@ -512,6 +569,9 @@ impl HubApp {
             .child(btn("rail-projects", FOLDER_SVG, Tab::Projects))
             .child(btn("rail-cache", CACHE_SVG, Tab::Cache))
             .child(btn("rail-tools", TOOLS_SVG, Tab::Toolchains))
+            .child(btn("rail-plugins", PLUGINS_SVG, Tab::Plugins))
+            .child(div().flex_1())
+            .child(btn("rail-settings", SETTINGS_SVG, Tab::Settings))
     }
 
     fn menu_row(id: &'static str, label: String, danger: bool) -> gpui::Stateful<Div> {
@@ -1040,6 +1100,271 @@ impl HubApp {
                 self.blender.source_dir.is_some(),
             ))
     }
+
+    fn plugins_view() -> Div {
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p(px(20.))
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        svg()
+                            .data(PLUGINS_SVG)
+                            .size(px(18.))
+                            .text_color(rgb(0x38_bd_f8)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(16.))
+                            .child("WASM Plugin Catalog"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child("Sandboxed wasmtime extensions & shader packs (install via `ferrix plugin install`)."),
+            );
+        for item in search_catalog("") {
+            list = list.child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(13.))
+                                    .child(item.name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(item.description),
+                            ),
+                    )
+                    .child(badge(
+                        format!("{:?} · v{}", item.kind, item.version),
+                        ACCENT_BG,
+                        0x38_bd_f8,
+                        ACCENT_BORDER,
+                    )),
+            );
+        }
+        list
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn settings_view(&self, cx: &mut Context<Self>) -> Div {
+        let state_dir = self.workspace_root.join(".ferrix");
+        let updater = load_updater_state(&state_dir).unwrap_or_default();
+        let mut channels = div().flex().gap(px(6.));
+        for (i, ch) in [
+            ReleaseChannel::Stable,
+            ReleaseChannel::Beta,
+            ReleaseChannel::Nightly,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = updater.active.channel == ch;
+            channels = channels.child(
+                div()
+                    .id(("hub-chan", i))
+                    .cursor_pointer()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .bg(rgb(if active { ACCENT } else { ELEVATED }))
+                    .text_size(px(12.))
+                    .text_color(rgb(if active { 0xff_ff_ff } else { TEXT }))
+                    .child(ch.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let dir = this.workspace_root.join(".ferrix");
+                        let ver = format!("{DEFAULT_ENGINE_VERSION}-{}", ch.label());
+                        match switch_channel(&dir, ch, &ver, "verified") {
+                            Ok(st) => {
+                                this.notice = format!(
+                                    "Switched channel to {} ({})",
+                                    st.active.channel.label(),
+                                    st.active.version
+                                );
+                            }
+                            Err(e) => this.notice = format!("Channel switch failed: {e}"),
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p(px(20.))
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        svg()
+                            .data(SETTINGS_SVG)
+                            .size(px(18.))
+                            .text_color(rgb(0x38_bd_f8)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(16.))
+                            .child("Hub Settings & Toolchain Updates"),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(14.))
+                    .rounded(px(10.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.)).child("Release Channel"))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "Active: {} ({}) · Rollback depth: {}",
+                                        updater.active.channel.label(),
+                                        updater.active.version,
+                                        updater.rollback_stack.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(channels)
+                            .child(
+                                div()
+                                    .id("hub-rollback")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(7.))
+                                    .bg(rgb(ELEVATED))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|s| s.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                                    .child("Rollback")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let dir = this.workspace_root.join(".ferrix");
+                                        match rollback_toolchain(&dir) {
+                                            Ok(st) => {
+                                                this.notice = format!(
+                                                    "Rolled back to {} ({})",
+                                                    st.active.channel.label(),
+                                                    st.active.version
+                                                );
+                                            }
+                                            Err(e) => this.notice = format!("{e}"),
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(14.))
+                    .rounded(px(10.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.)).child("Custom Game Icon"))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child("Set per-project in Editor Settings (⌘,) or via `ferrix export --icon <path>`."),
+                            ),
+                    )
+                    .child(badge(
+                        "PNG / ICNS / ICO".into(),
+                        ACCENT_BG,
+                        0x38_bd_f8,
+                        ACCENT_BORDER,
+                    )),
+            )
+            .child(
+                div()
+                    .p(px(14.))
+                    .rounded(px(10.))
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(13.)).child("Default Export Target"))
+                    .child(
+                        div()
+                            .id("hub-export-target")
+                            .cursor_pointer()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(7.))
+                            .bg(rgb(ELEVATED))
+                            .text_size(px(12.))
+                            .child(self.default_export_target.label())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.default_export_target = this.default_export_target.next();
+                                this.notice = format!(
+                                    "Default export target: {}",
+                                    this.default_export_target.label()
+                                );
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
 }
 
 impl Render for HubApp {
@@ -1057,12 +1382,38 @@ impl Render for HubApp {
             Tab::Projects => self.projects_view(cx),
             Tab::Cache => self.cache_view(),
             Tab::Toolchains => self.toolchains_view(),
+            Tab::Plugins => Self::plugins_view(),
+            Tab::Settings => self.settings_view(cx),
         };
         div()
             .flex()
             .flex_col()
             .size_full()
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &HubRefresh, _, cx| {
+                this.refresh();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &HubSettings, _, cx| {
+                this.tab = Tab::Settings;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &HubProjects, _, cx| {
+                this.tab = Tab::Projects;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &HubCache, _, cx| {
+                this.tab = Tab::Cache;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &HubToolchains, _, cx| {
+                this.tab = Tab::Toolchains;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &HubPlugins, _, cx| {
+                this.tab = Tab::Plugins;
+                cx.notify();
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.handle_key(event) {
                     cx.stop_propagation();
@@ -1108,9 +1459,54 @@ impl Render for HubApp {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon() {
+    use objc2::{AnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    const ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/ferrix_hub.png");
+    if let Some(mtm) = MainThreadMarker::new() {
+        let data = NSData::with_bytes(ICON_PNG);
+        if let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) {
+            let app = NSApplication::sharedApplication(mtm);
+            #[allow(unsafe_code)]
+            unsafe {
+                app.setApplicationIconImage(Some(&img));
+            }
+        }
+    }
+}
+
 fn main() {
     let smoke = env::args().any(|a| a == "--smoke-test");
     gpui_platform::application().run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        set_macos_dock_icon();
+        cx.bind_keys([
+            KeyBinding::new("secondary-r", HubRefresh, None),
+            KeyBinding::new("secondary-,", HubSettings, None),
+            KeyBinding::new("secondary-q", HubQuit, None),
+        ]);
+        cx.set_menus(vec![
+            Menu::new("Ferrix Hub").items([
+                MenuItem::action("Settings…", HubSettings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Quit Ferrix Hub", HubQuit),
+            ]),
+            Menu::new("File").items([MenuItem::action("Refresh Projects", HubRefresh)]),
+            Menu::new("View").items([
+                MenuItem::action("Projects", HubProjects),
+                MenuItem::action("Asset Cache", HubCache),
+                MenuItem::action("Toolchains", HubToolchains),
+                MenuItem::action("WASM Plugins", HubPlugins),
+                MenuItem::separator(),
+                MenuItem::action("Settings", HubSettings),
+            ]),
+        ]);
+        cx.on_action(|_: &HubQuit, cx| cx.quit());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -1,8 +1,12 @@
 //! `ferrix` CLI for project creation, discovery, engine version pinning, and sparse asset sync.
+#[path = "ferrix/workflow.rs"]
+mod workflow;
 use ferrix_hub::{
-    ExportOptions, ExportTarget, ProjectTemplate, create_project, detect_blender_addon,
-    detect_gh_auth, discover_projects, export_project, pin_engine_version,
-    project::DEFAULT_ENGINE_VERSION, pull_project_scene, summarize_cache, verify_project_assets,
+    ExportOptions, ExportTarget, ProjectTemplate, ReleaseChannel, create_project,
+    detect_blender_addon, detect_gh_auth, discover_projects, export_project, install_plugin,
+    list_installed_plugins, load_updater_state, pin_engine_version,
+    project::DEFAULT_ENGINE_VERSION, pull_project_scene, remove_plugin, rollback_toolchain,
+    search_catalog, summarize_cache, switch_channel, verify_project_assets,
 };
 use ferrix_storage::AssetCache;
 use std::{env, path::PathBuf};
@@ -10,12 +14,23 @@ use std::{env, path::PathBuf};
 fn usage() -> &'static str {
     "Usage:\n  \
      ferrix new <dir> [--name <name>] [--template starter|horror|empty] [--engine <ver>]\n  \
+     ferrix tools\n  \
+     ferrix mcp --project DIR\n  \
+     ferrix scene query|batch --project DIR\n  \
+     ferrix scene move ID X Y Z --project DIR [--save]\n  \
+     ferrix open scene|ui|code|assets|timeline|editor --project DIR [--select ID]\n  \
+     ferrix play --project DIR [--mute] [--upscale] [--smoke-test]\n  \
+     ferrix hud query|apply [--save] --project DIR\n  \
+     ferrix check --project DIR\n  \
+     ferrix build --project DIR --out NEW_DIR [--debug]\n  \
      ferrix list [root_dir]\n  \
      ferrix pin <project_dir> <engine_version>\n  \
      ferrix assets pull --project <dir> --scene <scene_id|*> [--cache <dir>]\n  \
      ferrix assets verify --project <dir> [--scene <scene_id>]\n  \
      ferrix cache status [--cache <dir>]\n  \
-     ferrix export --project <dir> [--target macos-app|linux-bundle|windows-bundle|ios-bundle|android-bundle] [--out <dir>] [--name <app>] [--bundle-id <id>] [--binary <path>]\n  \
+     ferrix export --project <dir> [--target macos-app|linux-bundle|windows-bundle|ios-bundle|android-bundle] [--out <dir>] [--name <app>] [--bundle-id <id>] [--icon <path>] [--binary <path>]\n  \
+     ferrix plugin search [query] | list --project <dir> | install --project <dir> --from <dir> | remove --project <dir> --id <id>\n  \
+     ferrix update status|switch <stable|beta|nightly> <version>|rollback [--dir <state_dir>]\n  \
      ferrix auth status\n  \
      ferrix blender status"
 }
@@ -94,6 +109,7 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let bundle_id = flag(args, "--bundle-id").unwrap_or_default();
     let version = flag(args, "--version").unwrap_or_else(|| "0.1.0".into());
     let runtime_binary = flag(args, "--binary").map(PathBuf::from);
+    let icon_path = flag(args, "--icon").map(PathBuf::from);
     let report = export_project(&ExportOptions {
         project_dir,
         output_dir,
@@ -102,6 +118,7 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         bundle_id,
         version,
         runtime_binary,
+        icon_path,
     })?;
     println!(
         "Exported {} bundle to {} ({} files, {} B, {} excluded, binary={}, sha256={})",
@@ -116,9 +133,116 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn cmd_plugin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    match args.get(1).map(String::as_str) {
+        Some("search") => {
+            let query = args.get(2).map_or("", String::as_str);
+            for item in search_catalog(query) {
+                println!(
+                    "{} ({}) [{:?}] — {}",
+                    item.id, item.version, item.kind, item.description
+                );
+            }
+            Ok(())
+        }
+        Some("list") => {
+            let dir = PathBuf::from(flag(args, "--project").ok_or("missing --project")?);
+            let list = list_installed_plugins(&dir);
+            if list.is_empty() {
+                println!("No plugins installed.");
+            } else {
+                for p in list {
+                    println!(
+                        "{} {} [{:?}] ({})",
+                        p.manifest.id,
+                        p.manifest.version,
+                        p.manifest.kind,
+                        p.dir.display()
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some("install") => {
+            let dir = PathBuf::from(flag(args, "--project").ok_or("missing --project")?);
+            let src = PathBuf::from(flag(args, "--from").ok_or("missing --from")?);
+            let installed = install_plugin(&dir, &src)?;
+            println!(
+                "Installed plugin {} {} -> {}",
+                installed.manifest.id,
+                installed.manifest.version,
+                installed.dir.display()
+            );
+            Ok(())
+        }
+        Some("remove") => {
+            let dir = PathBuf::from(flag(args, "--project").ok_or("missing --project")?);
+            let id = flag(args, "--id").ok_or("missing --id")?;
+            remove_plugin(&dir, &id)?;
+            println!("Removed plugin {id}");
+            Ok(())
+        }
+        _ => Err("expected `plugin search|list|install|remove`".into()),
+    }
+}
+
+fn cmd_update(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = flag(args, "--dir").map_or_else(
+        || {
+            env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(".ferrix")
+        },
+        PathBuf::from,
+    );
+    match args.get(1).map(String::as_str) {
+        Some("status") | None => {
+            let state = load_updater_state(&dir)?;
+            println!(
+                "Active toolchain: {} {} (rollback history: {})",
+                state.active.channel.label(),
+                state.active.version,
+                state.rollback_stack.len()
+            );
+            Ok(())
+        }
+        Some("switch") => {
+            let raw = args.get(2).ok_or("missing channel (stable|beta|nightly)")?;
+            let channel =
+                ReleaseChannel::parse(raw).ok_or_else(|| format!("unknown channel {raw:?}"))?;
+            let version = args.get(3).ok_or("missing version")?;
+            let state = switch_channel(&dir, channel, version, "verified")?;
+            println!(
+                "Switched to {} {} (rollback depth: {})",
+                state.active.channel.label(),
+                state.active.version,
+                state.rollback_stack.len()
+            );
+            Ok(())
+        }
+        Some("rollback") => {
+            let state = rollback_toolchain(&dir)?;
+            println!(
+                "Rolled back to {} {}",
+                state.active.channel.label(),
+                state.active.version
+            );
+            Ok(())
+        }
+        _ => Err("expected `update status|switch|rollback`".into()),
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--help" | "-h" | "help") => {
+            println!("{}", usage());
+            Ok(())
+        }
+        Some("hud" | "check" | "scene" | "tools" | "mcp" | "open" | "play" | "build") => {
+            workflow::execute(args)
+        }
         Some("new") => cmd_new(&args),
         Some("list") => {
             let root = args
@@ -154,6 +278,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("assets") => cmd_assets(&args),
         Some("export") => cmd_export(&args),
+        Some("plugin") => cmd_plugin(&args),
+        Some("update") => cmd_update(&args),
         Some("cache") => {
             let cache =
                 flag(&args, "--cache").map_or_else(AssetCache::default_user_cache, AssetCache::new);
