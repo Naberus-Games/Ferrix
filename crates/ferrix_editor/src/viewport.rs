@@ -79,11 +79,25 @@ impl Camera {
     }
 }
 
+struct WorkerMessage {
+    request: Request,
+    replacement: Option<Box<ferrix_render::CubeProgram>>,
+    material: Option<(Option<String>, bool)>,
+}
+
+struct WorkerFrame {
+    frame: DeliveredFrame,
+    loading: bool,
+    material_status: Option<Result<(), String>>,
+}
+
 pub struct Viewport {
-    tx: SyncSender<(Request, Option<Box<ferrix_render::CubeProgram>>)>,
+    tx: SyncSender<WorkerMessage>,
     pub device: wgpu::Device,
     pub replacement: Option<Box<ferrix_render::CubeProgram>>,
-    rx: Receiver<Result<(DeliveredFrame, bool), String>>,
+    pending_material: Option<(Option<String>, bool)>,
+    material_status: Option<Result<(), String>>,
+    rx: Receiver<Result<WorkerFrame, String>>,
     pending: bool,
     last: Option<Request>,
     pub mode: TransportMode,
@@ -105,14 +119,18 @@ impl Viewport {
         let info = adapter.get_info();
         let mode = surface::select_mode(info.backend, device.features(), force_portable);
         let compiler_device = device.clone();
-        let (tx, requests) =
-            mpsc::sync_channel::<(Request, Option<Box<ferrix_render::CubeProgram>>)>(1);
-        let (frames, rx) = mpsc::sync_channel(1);
+        let (tx, requests) = mpsc::sync_channel::<WorkerMessage>(1);
+        let (frames, rx) = mpsc::sync_channel::<Result<WorkerFrame, String>>(1);
         std::thread::Builder::new()
             .name("Ferrix viewport".into())
             .spawn(move || {
                 let mut target: Option<RenderTarget> = None;
-                while let Ok((request, replacement)) = requests.recv() {
+                while let Ok(WorkerMessage {
+                    request,
+                    replacement,
+                    material,
+                }) = requests.recv()
+                {
                     let Request {
                         width,
                         height,
@@ -139,15 +157,20 @@ impl Viewport {
                             t.renderer.install(*program);
                             t.custom_shader = true;
                         }
+                        let material_status = material.map(|(wgsl, selected_only)| {
+                            t.scene_renderer
+                                .set_material_preview_selected_only(selected_only);
+                            t.scene_renderer.set_material_graph_wgsl(wgsl.as_deref())
+                        });
                         let vp = camera.matrix(width as f32 / height as f32);
                         if frames
                             .send(
                                 t.render(&device, &queue, &objects, &lights, env, camera.eye(), vp)
-                                    .map(|frame| {
-                                        (
-                                            frame,
-                                            !t.custom_shader && t.scene_renderer.assets_pending(),
-                                        )
+                                    .map(|frame| WorkerFrame {
+                                        frame,
+                                        loading: !t.custom_shader
+                                            && t.scene_renderer.assets_pending(),
+                                        material_status,
                                     }),
                             )
                             .is_err()
@@ -162,6 +185,8 @@ impl Viewport {
             tx,
             device: compiler_device,
             replacement: None,
+            pending_material: None,
+            material_status: None,
             rx,
             pending: false,
             last: None,
@@ -175,15 +200,37 @@ impl Viewport {
         })
     }
 
+    /// Queue a non-blocking custom material-graph WGSL hot-swap on the viewport worker thread.
+    /// Pass `None` to restore the default PBR scene pipeline.
+    pub fn set_material_wgsl(&mut self, wgsl: Option<String>, selected_only: bool) {
+        self.pending_material = Some((wgsl, selected_only));
+        self.last = None;
+    }
+
+    /// Poll the latest GPU material compilation status reported by the viewport worker.
+    pub fn take_material_status(&mut self) -> Option<Result<(), String>> {
+        self.material_status.take()
+    }
+
     pub fn is_settled(&self, request: &Request) -> bool {
-        !self.pending && self.last.as_ref() == Some(request)
+        !self.pending
+            && self.pending_material.is_none()
+            && self.replacement.is_none()
+            && self.last.as_ref() == Some(request)
     }
 
     pub fn update(&mut self, request: Request) -> Result<(Option<DeliveredFrame>, bool), String> {
         let frame = match self.rx.try_recv() {
             Ok(result) => {
                 self.pending = false;
-                let (frame, loading) = result?;
+                let WorkerFrame {
+                    frame,
+                    loading,
+                    material_status,
+                } = result?;
+                if let Some(status) = material_status {
+                    self.material_status = Some(status);
+                }
                 if loading {
                     self.last = None;
                 }
@@ -192,9 +239,17 @@ impl Viewport {
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => return Err("Viewport worker stopped".into()),
         };
-        if !self.pending && (self.last.as_ref() != Some(&request) || self.replacement.is_some()) {
+        if !self.pending
+            && (self.last.as_ref() != Some(&request)
+                || self.replacement.is_some()
+                || self.pending_material.is_some())
+        {
             self.tx
-                .try_send((request.clone(), self.replacement.take()))
+                .try_send(WorkerMessage {
+                    request: request.clone(),
+                    replacement: self.replacement.take(),
+                    material: self.pending_material.take(),
+                })
                 .map_err(|e| e.to_string())?;
             self.last = Some(request);
             self.pending = true;

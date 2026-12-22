@@ -184,6 +184,7 @@ pub struct SceneRenderer {
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
     custom_pipeline: Option<wgpu::RenderPipeline>,
+    material_preview_selected_only: bool,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     meshes: [MeshRange; 5], // Box, Plane, Cylinder, Sphere, Grid
@@ -398,6 +399,7 @@ impl SceneRenderer {
             pipeline_layout,
             pipeline,
             custom_pipeline: None,
+            material_preview_selected_only: false,
             vertex_buffer,
             index_buffer,
             meshes,
@@ -433,6 +435,25 @@ impl SceneRenderer {
         }
     }
 
+    /// Control whether the active custom material-graph shader applies only to selected
+    /// objects (`true`) or all scene objects (`false`, default). The reference grid always
+    /// uses the default pipeline.
+    pub fn set_material_preview_selected_only(&mut self, selected_only: bool) {
+        self.material_preview_selected_only = selected_only;
+    }
+
+    /// Returns whether custom material preview is scoped to selected objects only.
+    #[must_use]
+    pub const fn material_preview_selected_only(&self) -> bool {
+        self.material_preview_selected_only
+    }
+
+    /// Returns true if a custom material-graph pipeline is currently installed.
+    #[must_use]
+    pub const fn has_custom_material(&self) -> bool {
+        self.custom_pipeline.is_some()
+    }
+
     /// Hot-bind a compiled `MaterialGraph` WGSL snippet (`eval_material(uv)`) onto the scene
     /// renderer atomically. Retains the previous working pipeline on validation error.
     /// Pass `None` to restore the default PBR pipeline.
@@ -445,9 +466,17 @@ impl SceneRenderer {
             return Ok(());
         };
         let base_wgsl = include_str!("scene.wgsl");
-        let needle = "    var albedo = obj.color_roughness.xyz;\n    var roughness = clamp(obj.color_roughness.w, 0.08, 0.98);\n    var metallic = 0.05;";
-        let hook = "    let mg = eval_material(v.uv);\n    var albedo = mg.base_color;\n    var roughness = clamp(mg.roughness, 0.04, 1.0);\n    var metallic = clamp(mg.metallic, 0.0, 1.0);";
-        let merged = format!("{eval_src}\n{}", base_wgsl.replacen(needle, hook, 1));
+        let mat_needle = "    var albedo = obj.color_roughness.xyz;\n    var roughness = clamp(obj.color_roughness.w, 0.08, 0.98);\n    var metallic = 0.05;";
+        let mat_hook = "    let mg = eval_material(v.uv);\n    var albedo = mg.base_color;\n    var roughness = clamp(mg.roughness, 0.04, 1.0);\n    var metallic = clamp(mg.metallic, 0.0, 1.0);";
+        let concrete_needle = "    } else if emissive < 0.1 {";
+        let concrete_hook = "    } else if false && emissive < 0.1 {";
+        let emissive_needle = "    lit = lit + albedo * emissive;";
+        let emissive_hook = "    lit = lit + albedo * emissive + mg.emissive;";
+        let patched = base_wgsl
+            .replacen(mat_needle, mat_hook, 1)
+            .replacen(concrete_needle, concrete_hook, 1)
+            .replacen(emissive_needle, emissive_hook, 1);
+        let merged = format!("{eval_src}\n{patched}");
 
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = self
@@ -727,7 +756,7 @@ impl SceneRenderer {
             multiview_mask: None,
         });
 
-        pass.set_pipeline(self.custom_pipeline.as_ref().unwrap_or(&self.pipeline));
+        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.frame_groups[slot], &[]);
         pass.set_bind_group(2, &self.assets.default, &[]);
         pass.set_bind_group(3, &self.shadows.group, &[]);
@@ -759,6 +788,7 @@ impl SceneRenderer {
     ) {
         let instance = shadow.unwrap_or(0) as u32;
         let mut primitive = false;
+        let mut using_custom = false;
         for (idx, obj) in objects.iter().enumerate() {
             // A light's own visible bulb must not block all six faces.
             if shadow.is_some_and(|i| i >= 2)
@@ -766,6 +796,19 @@ impl SceneRenderer {
                 && obj.model.w_axis.truncate() == self.point_origins[(instance as usize - 2) / 6]
             {
                 continue;
+            }
+            if shadow.is_none() {
+                let want_custom = self.custom_pipeline.is_some()
+                    && (!self.material_preview_selected_only || obj.selected);
+                if want_custom != using_custom {
+                    let target_pipeline = if want_custom {
+                        self.custom_pipeline.as_ref().unwrap_or(&self.pipeline)
+                    } else {
+                        &self.pipeline
+                    };
+                    pass.set_pipeline(target_pipeline);
+                    using_custom = want_custom;
+                }
             }
             pass.set_bind_group(
                 1,
@@ -824,9 +867,10 @@ impl SceneRenderer {
 fn push_quad(verts: &mut Vec<Vertex>, indices: &mut Vec<u16>, p: [[f32; 3]; 4], normal: [f32; 3]) {
     #[allow(clippy::cast_possible_truncation)]
     let base = verts.len() as u16;
-    for pos in p {
+    let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    for (pos, uv) in p.into_iter().zip(uvs) {
         verts.push(Vertex {
-            uv: [0.; 2],
+            uv,
             position: pos,
             normal,
         });
@@ -906,15 +950,16 @@ fn build_primitives() -> (Vec<Vertex>, Vec<u16>, [MeshRange; 5]) {
     let segs = 16usize;
     let side_base = verts.len() as u16;
     for i in 0..=segs {
-        let angle = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let u = i as f32 / segs as f32;
+        let angle = u * std::f32::consts::TAU;
         let (s, c) = angle.sin_cos();
         verts.push(Vertex {
-            uv: [0.; 2],
+            uv: [u, 1.0],
             position: [c * h, -h, s * h],
             normal: [c, 0.0, s],
         });
         verts.push(Vertex {
-            uv: [0.; 2],
+            uv: [u, 0.0],
             position: [c * h, h, s * h],
             normal: [c, 0.0, s],
         });
@@ -984,7 +1029,7 @@ fn build_primitives() -> (Vec<Vertex>, Vec<u16>, [MeshRange; 5]) {
             let ny = cp;
             let nz = sp * st;
             verts.push(Vertex {
-                uv: [0.; 2],
+                uv: [u, v],
                 position: [nx * h, ny * h, nz * h],
                 normal: [nx, ny, nz],
             });
@@ -1079,6 +1124,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires compute and a GPU adapter"]
+    #[allow(clippy::too_many_lines)]
     fn scene_renderer_hot_binds_material_graph_wgsl_and_recovers_on_error() {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -1103,7 +1149,8 @@ fn eval_material(uv: vec2<f32>) -> MaterialSample {
     return out;
 }";
         renderer.set_material_graph_wgsl(Some(valid_wgsl)).unwrap();
-        assert!(renderer.custom_pipeline.is_some());
+        assert!(renderer.has_custom_material());
+        assert!(!renderer.material_preview_selected_only());
 
         // Broken WGSL is rejected without losing the previous working custom pipeline.
         assert!(
@@ -1111,10 +1158,128 @@ fn eval_material(uv: vec2<f32>) -> MaterialSample {
                 .set_material_graph_wgsl(Some("broken {{{"))
                 .is_err()
         );
-        assert!(renderer.custom_pipeline.is_some());
+        assert!(renderer.has_custom_material());
+
+        // Selected-only mode renders selected objects with the custom shader and leaves
+        // unselected objects on the default PBR pipeline.
+        renderer.set_material_preview_selected_only(true);
+        assert!(renderer.material_preview_selected_only());
+
+        let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("material preview test target"),
+            size: wgpu::Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let objects = [
+            SceneObject {
+                mesh: None,
+                model: Mat4::from_translation(Vec3::new(-1.1, 0.5, 0.0)),
+                color: [0.1, 0.2, 0.9],
+                roughness: 0.5,
+                emissive: 0.0,
+                shape: PrimitiveShape::Box,
+                selected: true,
+            },
+            SceneObject {
+                mesh: None,
+                model: Mat4::from_translation(Vec3::new(1.1, 0.5, 0.0)),
+                color: [0.1, 0.2, 0.9],
+                roughness: 0.5,
+                emissive: 0.0,
+                shape: PrimitiveShape::Box,
+                selected: false,
+            },
+        ];
+        let eye = Vec3::new(0.0, 1.0, 4.0);
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0.0, 0.5, 0.0), Vec3::Y);
+        let proj =
+            glam::camera::rh::proj::directx::perspective(45.0_f32.to_radians(), 1.0, 0.1, 40.0);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        renderer.encode(
+            &mut encoder,
+            &queue,
+            &target_view,
+            &objects,
+            &[],
+            SceneEnvironment::default(),
+            eye,
+            proj * view,
+        );
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material preview readback"),
+            size: 128 * 128 * 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(128 * 4),
+                    rows_per_image: None,
+                },
+            },
+            target_tex.size(),
+        );
+        let submission = queue.submit([encoder.finish()]);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: submission,
+                timeout: None,
+            })
+            .unwrap();
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let pixels = slice.get_mapped_range().unwrap();
+        // Left box (selected) should be predominantly red (from custom WGSL),
+        // right box (unselected) should be predominantly blue (from default PBR).
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * 128 + x) * 4;
+            [
+                pixels[off],
+                pixels[off + 1],
+                pixels[off + 2],
+                pixels[off + 3],
+            ]
+        };
+        let left = px(32, 64);
+        let right = px(96, 64);
+        assert!(
+            left[0] > left[2],
+            "expected selected left box to use red custom WGSL, got {left:?}"
+        );
+        assert!(
+            right[2] > right[0],
+            "expected unselected right box to keep blue default PBR, got {right:?}"
+        );
+        drop(pixels);
+        readback.unmap();
 
         // Passing None restores the default PBR pipeline.
         renderer.set_material_graph_wgsl(None).unwrap();
-        assert!(renderer.custom_pipeline.is_none());
+        assert!(!renderer.has_custom_material());
     }
 }
