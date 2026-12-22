@@ -1,5 +1,6 @@
 //! Multi-primitive PBR-lit scene renderer with dynamic point lights and fog.
 mod assets;
+mod meshlet_cull;
 mod shadows;
 use crate::{DEPTH, FRAME_SLOTS, MAX_SCENE_ENTITIES, SAMPLES};
 pub use assets::MeshAsset;
@@ -175,10 +176,14 @@ impl Targets {
 
 /// Multi-primitive lit scene renderer with reusable GPU buffers and zero per-frame allocations.
 pub struct SceneRenderer {
+    device: Device,
     point_origins: [Vec3; MAX_SCENE_LIGHTS],
     assets: assets::Assets,
+    meshlet_cull: meshlet_cull::SceneMeshletCuller,
     shadows: shadows::Shadows,
+    pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
+    custom_pipeline: Option<wgpu::RenderPipeline>,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     meshes: [MeshRange; 5], // Box, Plane, Cylinder, Sphere, Grid
@@ -191,6 +196,8 @@ pub struct SceneRenderer {
     staging: Vec<u8>,
     format: TextureFormat,
     targets: Targets,
+    viewport_height: u32,
+    meshlet_pixel_error: f32,
     color_store: wgpu::StoreOp,
 }
 
@@ -381,11 +388,16 @@ impl SceneRenderer {
             })
         });
 
+        let meshlet_cull = meshlet_cull::SceneMeshletCuller::new(device);
         Self {
+            device: device.clone(),
             point_origins: [Vec3::ZERO; MAX_SCENE_LIGHTS],
             assets,
+            meshlet_cull,
             shadows,
+            pipeline_layout,
             pipeline,
+            custom_pipeline: None,
             vertex_buffer,
             index_buffer,
             meshes,
@@ -398,12 +410,101 @@ impl SceneRenderer {
             staging: Vec::new(),
             format,
             targets: Targets::new(device, format, width, height),
+            viewport_height: height.max(1),
+            meshlet_pixel_error: 1.0,
             color_store: if device.adapter_info().name.starts_with("ANGLE (") {
                 wgpu::StoreOp::Store
             } else {
                 wgpu::StoreOp::Discard
             },
         }
+    }
+
+    /// Number of GPU-culled `draw_indexed_indirect` meshlet draws scheduled in the last frame.
+    #[must_use]
+    pub fn active_meshlet_draws(&self) -> usize {
+        self.meshlet_cull.active_indirect_draws()
+    }
+
+    /// Configure the screen-space pixel error threshold for GPU meshlet DAG LOD (`0.0` = full detail).
+    pub fn set_meshlet_pixel_error(&mut self, pixel_error: f32) {
+        if pixel_error.is_finite() {
+            self.meshlet_pixel_error = pixel_error.max(0.0);
+        }
+    }
+
+    /// Hot-bind a compiled `MaterialGraph` WGSL snippet (`eval_material(uv)`) onto the scene
+    /// renderer atomically. Retains the previous working pipeline on validation error.
+    /// Pass `None` to restore the default PBR pipeline.
+    ///
+    /// # Errors
+    /// Returns a validation error if the WGSL snippet does not compile cleanly.
+    pub fn set_material_graph_wgsl(&mut self, wgsl_eval: Option<&str>) -> Result<(), String> {
+        let Some(eval_src) = wgsl_eval else {
+            self.custom_pipeline = None;
+            return Ok(());
+        };
+        let base_wgsl = include_str!("scene.wgsl");
+        let needle = "    var albedo = obj.color_roughness.xyz;\n    var roughness = clamp(obj.color_roughness.w, 0.08, 0.98);\n    var metallic = 0.05;";
+        let hook = "    let mg = eval_material(v.uv);\n    var albedo = mg.base_color;\n    var roughness = clamp(mg.roughness, 0.04, 1.0);\n    var metallic = clamp(mg.metallic, 0.0, 1.0);";
+        let merged = format!("{eval_src}\n{}", base_wgsl.replacen(needle, hook, 1));
+
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("scene_material_graph.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(merged.into()),
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Ferrix scene custom material"),
+                layout: Some(&self.pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Float32x3,
+                            2 => Float32x2
+                        ],
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(self.format.into())],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLES,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(err.to_string());
+        }
+        self.custom_pipeline = Some(pipeline);
+        Ok(())
     }
 
     /// Request another frame while background GLB uploads are outstanding.
@@ -416,6 +517,7 @@ impl SceneRenderer {
     pub fn resize(&mut self, device: &Device, width: u32, height: u32) {
         if width > 0 && height > 0 {
             self.targets = Targets::new(device, self.format, width, height);
+            self.viewport_height = height;
         }
     }
 
@@ -579,6 +681,22 @@ impl SceneRenderer {
             );
         }
         self.shadows.previous = matrices;
+
+        // GPU-driven meshlet DAG LOD + frustum culling for multi-meshlet GLB / terrain parts.
+        #[allow(clippy::cast_precision_loss)]
+        let proj_scale = self.viewport_height as f32 / (2.0 * (30.0_f32.to_radians()).tan());
+        self.meshlet_cull.encode(
+            &self.device,
+            queue,
+            encoder,
+            &self.assets,
+            objects,
+            view_projection,
+            camera_pos,
+            proj_scale,
+            self.meshlet_pixel_error,
+        );
+
         let clear = wgpu::Color {
             r: f64::from(env.fog_color[0]),
             g: f64::from(env.fog_color[1]),
@@ -609,7 +727,7 @@ impl SceneRenderer {
             multiview_mask: None,
         });
 
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(self.custom_pipeline.as_ref().unwrap_or(&self.pipeline));
         pass.set_bind_group(0, &self.frame_groups[slot], &[]);
         pass.set_bind_group(2, &self.assets.default, &[]);
         pass.set_bind_group(3, &self.shadows.group, &[]);
@@ -656,13 +774,26 @@ impl SceneRenderer {
             );
             if let Some(parts) = obj.mesh.as_ref().and_then(|key| self.assets.get(key)) {
                 primitive = false;
-                for part in parts {
+                for (part_idx, part) in parts.iter().enumerate() {
                     if shadow.is_none() {
                         pass.set_bind_group(2, &part.material, &[]);
                     }
                     pass.set_vertex_buffer(0, part.vertices.slice(..));
-                    pass.set_index_buffer(part.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..part.count, 0, instance..instance + 1);
+                    if shadow.is_none()
+                        && let Some(arg_offset) = self.meshlet_cull.indirect_slot(idx, part_idx)
+                    {
+                        pass.set_index_buffer(
+                            self.meshlet_cull.visible_indices_buffer().slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        pass.draw_indexed_indirect(
+                            self.meshlet_cull.draw_args_buffer(),
+                            arg_offset,
+                        );
+                    } else {
+                        pass.set_index_buffer(part.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..part.count, 0, instance..instance + 1);
+                    }
                 }
                 continue;
             }
@@ -940,4 +1071,50 @@ fn group(
         layout,
         entries: &entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires compute and a GPU adapter"]
+    fn scene_renderer_hot_binds_material_graph_wgsl_and_recovers_on_error() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let (_, device, queue) =
+            pollster::block_on(crate::adapter::connect(&instance, None)).unwrap();
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = SceneRenderer::new(&device, &queue, format, 128, 128);
+
+        let valid_wgsl = "\
+struct MaterialSample {
+    base_color: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    emissive: vec3<f32>,
+}
+fn eval_material(uv: vec2<f32>) -> MaterialSample {
+    var out: MaterialSample;
+    out.base_color = vec3<f32>(0.9, 0.2, 0.1);
+    out.roughness = 0.35;
+    out.metallic = 0.1;
+    out.emissive = vec3<f32>(0.0);
+    return out;
+}";
+        renderer.set_material_graph_wgsl(Some(valid_wgsl)).unwrap();
+        assert!(renderer.custom_pipeline.is_some());
+
+        // Broken WGSL is rejected without losing the previous working custom pipeline.
+        assert!(
+            renderer
+                .set_material_graph_wgsl(Some("broken {{{"))
+                .is_err()
+        );
+        assert!(renderer.custom_pipeline.is_some());
+
+        // Passing None restores the default PBR pipeline.
+        renderer.set_material_graph_wgsl(None).unwrap();
+        assert!(renderer.custom_pipeline.is_none());
+    }
 }

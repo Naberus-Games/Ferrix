@@ -2192,8 +2192,11 @@ dependencies = [
 name = "ferrix_hub"
 version = "0.1.0"
 dependencies = [
+ "ferrix_bmesh",
  "ferrix_plugin",
  "ferrix_storage",
+ "ferrix_terrain",
+ "ferrix_ui",
  "gpui",
  "gpui_platform",
  "objc2 0.6.5",

@@ -45,6 +45,7 @@ pub(super) struct Part {
     pub indices: wgpu::Buffer,
     pub count: u32,
     pub material: wgpu::BindGroup,
+    pub meshlets: Option<super::meshlet_cull::MeshletPart>,
 }
 type Key = Arc<PathBuf>;
 type Completed = (Key, Result<Vec<Part>, String>);
@@ -291,6 +292,9 @@ impl Loader {
                         ],
                     )
                 });
+                let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
+                let meshlets =
+                    super::meshlet_cull::MeshletPart::cook(&self.device, &positions, &indices);
                 parts.push(Part {
                     vertices: buffer(
                         &self.device,
@@ -304,6 +308,7 @@ impl Loader {
                     ),
                     count: u32::try_from(indices.len()).map_err(|e| e.to_string())?,
                     material: material.clone(),
+                    meshlets,
                 });
             }
         }

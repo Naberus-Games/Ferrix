@@ -169,21 +169,167 @@ pub fn create_project(
         atomic_write(&dir.join("assets").join(file), body)?;
     }
     if template == ProjectTemplate::HorrorSlice {
-        atomic_write(
-            &dir.join("scripts/battery_pickup.fx"),
-            "// Battery Cell — Godot-style Ferrix Script (.fx)\n\
-             fn _ready(node) {\n    node.emissive = 1.5;\n    node\n}\n\n\
-             fn _process(node, dt) {\n    node.pos_y = node.base_y + sin(node.time * 2.5) * 0.14;\n    node.rotate_y(dt * 1.4);\n    if node.player_dist < 1.5 {\n        node.collect();\n    }\n    node\n}\n",
-        )?;
-        atomic_write(
-            &dir.join("scripts/beacon_flicker.fx"),
-            "// Corridor Beacon — Godot-style Ferrix Script (.fx)\n\
-             fn _process(node, dt) {\n    let pulse = sin(node.time * 5.0) * cos(node.time * 11.0);\n    let mult = clamp(0.68 + 0.32 * pulse, 0.2, 1.3);\n    node.light_intensity = 5.2 * mult;\n    node.emissive = 2.8 * mult;\n    node\n}\n",
-        )?;
+        populate_horror_assets(dir)?;
     }
     let lock = AssetLock::new();
     atomic_write(&dir.join("assets.lock"), &lock.to_ron()?)?;
     Ok(manifest)
+}
+
+#[allow(clippy::too_many_lines)]
+fn populate_horror_assets(dir: &Path) -> Result<(), HubError> {
+    use ferrix_bmesh::{
+        BMesh,
+        glb::{GlbMaterial, write_glb},
+        material::{MaterialGraph, MaterialNode},
+        modifiers::{Modifier, apply_stack},
+        uv::unwrap_conformal,
+    };
+    use ferrix_terrain::{Heightfield, Terrain, TerrainPreset};
+    use ferrix_ui::{Dim, Edges, LayoutStyle, PaintStyle, Position, UiNode, UiTree, Widget};
+
+    atomic_write(
+        &dir.join("scripts/battery_pickup.fx"),
+        "// Battery Cell — Godot-style Ferrix Script (.fx)\n\
+         fn _ready(node) {\n    node.emissive = 1.5;\n    node\n}\n\n\
+         fn _process(node, dt) {\n    node.pos_y = node.base_y + sin(node.time * 2.5) * 0.14;\n    node.rotate_y(dt * 1.4);\n    if node.player_dist < 1.5 {\n        node.collect();\n    }\n    node\n}\n",
+    )?;
+    atomic_write(
+        &dir.join("scripts/beacon_flicker.fx"),
+        "// Corridor Beacon — Godot-style Ferrix Script (.fx)\n\
+         fn _process(node, dt) {\n    let pulse = sin(node.time * 5.0) * cos(node.time * 11.0);\n    let mult = clamp(0.68 + 0.32 * pulse, 0.2, 1.3);\n    node.light_intensity = 5.2 * mult;\n    node.emissive = 2.8 * mult;\n    node\n}\n",
+    )?;
+
+    // 1. Procedural B-Rep GLB hero prop (subdivided so it exercises GPU meshlet culling).
+    let base_pod = BMesh::cylinder(0.65, 2.1, 16);
+    let mut pod = apply_stack(&base_pod, &[Modifier::Subdivide { levels: 1 }]);
+    let _ = unwrap_conformal(&mut pod, 60.0);
+    write_glb(
+        &pod,
+        GlbMaterial {
+            base_color: [0.28, 0.34, 0.42, 1.0],
+            roughness: 0.38,
+            metallic: 0.35,
+        },
+        &dir.join("assets/containment_pod.glb"),
+    )
+    .map_err(|e| HubError::Io(std::io::Error::other(e)))?;
+
+    // 2. Procedural heightfield crater terrain baked to GLB for GPU meshlet culling & collision.
+    let terrain = Terrain {
+        resolution: 25,
+        size_x: 28.0,
+        size_z: 28.0,
+        max_height: 3.5,
+        seed: 13,
+        preset: TerrainPreset::Crater,
+        ..Terrain::default()
+    };
+    let hf = Heightfield::generate(&terrain);
+    hf.export_glb(
+        [0.14, 0.16, 0.18],
+        0.88,
+        &dir.join("assets/courtyard_terrain.glb"),
+    )
+    .map_err(|e| HubError::Io(std::io::Error::other(e)))?;
+
+    // 3. Authorable PBR material graph (.mat.ron + compiled .wgsl).
+    fs::create_dir_all(dir.join("assets/materials"))?;
+    let mut nodes = std::collections::BTreeMap::new();
+    nodes.insert(
+        1,
+        MaterialNode::CheckerPattern {
+            scale: 6.0,
+            color_a: [0.16, 0.18, 0.22],
+            color_b: [0.10, 0.12, 0.15],
+        },
+    );
+    nodes.insert(2, MaterialNode::ConstantScalar(0.76));
+    nodes.insert(3, MaterialNode::ConstantScalar(0.08));
+    nodes.insert(
+        4,
+        MaterialNode::PbrOutput {
+            base_color: 1,
+            roughness: 2,
+            metallic: 3,
+            emissive: None,
+        },
+    );
+    let graph = MaterialGraph {
+        name: "corridor_concrete".into(),
+        nodes,
+        output: Some(4),
+    };
+    let pretty = ron::ser::PrettyConfig::new()
+        .new_line("\n")
+        .compact_arrays(false);
+    let mut mat_ron = ron::ser::to_string_pretty(&graph, pretty)?;
+    mat_ron.push('\n');
+    atomic_write(
+        &dir.join("assets/materials/corridor_concrete.mat.ron"),
+        &mat_ron,
+    )?;
+    if let Ok(wgsl) = graph.compile_wgsl() {
+        atomic_write(&dir.join("assets/materials/corridor_concrete.wgsl"), &wgsl)?;
+    }
+
+    // 4. Reusable prefab under prefabs/ for `ferrix prefab spawn`.
+    fs::create_dir_all(dir.join("prefabs"))?;
+    atomic_write(
+        &dir.join("prefabs/battery_cell.ron"),
+        "(\n    version: 1,\n    kind: Prefab,\n    entities: [\n        (\n            id: 1,\n            name: Some(\"Battery Cell\"),\n            transform: Some((translation: (0.0, 0.55, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.28, 0.45, 0.28))),\n            components: [\n                (key: \"ferrix.visual\", value: (shape: Cylinder, color: (0.95, 0.68, 0.18), roughness: 0.3, emissive: 1.4)),\n                (key: \"ferrix.light\", value: (color: (0.98, 0.70, 0.22), intensity: 1.6, range: 4.5)),\n                (key: \"ferrix.script\", value: (kind: Custom, speed: 2.5, amplitude: 0.14, file: \"scripts/battery_pickup.fx\")),\n            ],\n        ),\n    ],\n)\n",
+    )?;
+
+    // 5. Runtime HUD (.ferrix/hud.ron + .ferrix/hud.json).
+    let mut root_node = UiNode::new("hud_root");
+    root_node.children.push(
+        UiNode::new("sector_title")
+            .with_widget(Widget::Label("SECTOR 04 // CONTAINMENT".into()))
+            .with_layout(LayoutStyle {
+                position: Position::Absolute,
+                inset: Edges {
+                    left: Some(24.0),
+                    top: Some(20.0),
+                    right: None,
+                    bottom: None,
+                },
+                width: Dim::Px(280.0),
+                height: Dim::Px(32.0),
+                ..LayoutStyle::default()
+            })
+            .with_style(PaintStyle {
+                fill: Some([0.04, 0.06, 0.10, 0.78]),
+                border_color: Some([0.35, 0.55, 0.78, 0.45]),
+                border_width: 1.0,
+                radius: 6.0,
+                opacity: 1.0,
+            }),
+    );
+    let tree = UiTree::new(root_node);
+    if let Ok(hud_ron) = tree.to_ron() {
+        atomic_write(&dir.join(".ferrix/hud.ron"), &hud_ron)?;
+    }
+    if let Ok(hud_json) = serde_json::to_string_pretty(&tree) {
+        atomic_write(&dir.join(".ferrix/hud.json"), &hud_json)?;
+    }
+
+    // 6. Default reusable export preset (.ferrix/export.ron).
+    let _ = crate::upsert_export_preset(
+        dir,
+        crate::ExportPreset {
+            name: "release".into(),
+            target: crate::ExportTarget::host_default(),
+            app_name: "FerrixHorror".into(),
+            bundle_id: "com.ferrix.horror".into(),
+            version: "0.1.0".into(),
+            out_dir: "dist/release".into(),
+            debug: false,
+            include_runtime: true,
+            icon_path: None,
+            custom: crate::CustomExport::default(),
+        },
+    );
+    Ok(())
 }
 
 fn template_starter_prefab(template: ProjectTemplate) -> Option<(&'static str, &'static str)> {
@@ -269,6 +415,7 @@ fn template_scene_ron(template: ProjectTemplate) -> &'static str {
                 "            components: [\n",
                 "                (key: \"ferrix.visual\", value: (shape: Box, color: (0.65, 0.78, 0.92), roughness: 0.2, emissive: 1.2)),\n",
                 "                (key: \"ferrix.light\", value: (color: (0.65, 0.78, 0.95), intensity: 1.4, range: 7.5)),\n",
+                "                (key: \"ferrix.anim\", value: (clip: (name: \"EmergencyPulse\", duration: 3.0, looping: true, tracks: [(target: 10, property: LightIntensity, keyframes: [(time: 0.0, value: (1.4, 0.0, 0.0), easing: EaseInOut), (time: 1.5, value: (0.35, 0.0, 0.0), easing: EaseInOut), (time: 3.0, value: (1.4, 0.0, 0.0), easing: EaseInOut)])]), speed: 1.0, autoplay: true, time: 0.0, playing: false)),\n",
                 "            ],\n",
                 "        ),\n",
                 "        (\n            id: 11,\n            name: Some(\"Battery Cell\"),\n",
@@ -294,6 +441,21 @@ fn template_scene_ron(template: ProjectTemplate) -> &'static str {
                 "        (\n            id: 14,\n            name: Some(\"Player Spawn\"),\n",
                 "            transform: Some((translation: (0.0, 0.6, 1.2), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.4, 1.2, 0.4))),\n",
                 "            components: [(key: \"ferrix.visual\", value: (shape: Cylinder, color: (0.22, 0.68, 0.95), roughness: 0.35, emissive: 0.35))],\n",
+                "        ),\n",
+                "        (\n            id: 16,\n            name: Some(\"Containment Pod\"),\n",
+                "            transform: Some((translation: (0.0, 1.05, -10.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),\n",
+                "            components: [\n",
+                "                (key: \"ferrix.mesh\", value: (file: \"assets/containment_pod.glb\")),\n",
+                "                (key: \"ferrix.visual\", value: (shape: Cylinder, color: (0.28, 0.34, 0.42), roughness: 0.38, emissive: 0.0)),\n",
+                "            ],\n",
+                "        ),\n",
+                "        (\n            id: 17,\n            name: Some(\"Courtyard Terrain\"),\n",
+                "            transform: Some((translation: (0.0, -0.35, -34.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),\n",
+                "            components: [\n",
+                "                (key: \"ferrix.terrain\", value: (resolution: 25, size_x: 28.0, size_z: 28.0, max_height: 3.5, seed: 13, preset: Crater, octaves: 4, frequency: 2.5, edits: [])),\n",
+                "                (key: \"ferrix.mesh\", value: (file: \"assets/courtyard_terrain.glb\")),\n",
+                "                (key: \"ferrix.visual\", value: (shape: Plane, color: (0.14, 0.16, 0.18), roughness: 0.88, emissive: 0.0)),\n",
+                "            ],\n",
                 "        ),\n",
                 "    ],\n)\n",
             )
