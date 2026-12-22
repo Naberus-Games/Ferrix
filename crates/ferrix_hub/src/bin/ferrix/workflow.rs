@@ -373,6 +373,327 @@ fn mesh(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<(
     run_batch(root, scene_arg, &reqs)
 }
 
+fn anim(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<()> {
+    let sub = args
+        .first()
+        .cloned()
+        .ok_or("expected anim query | set-clip | key | remove-key | sample")?;
+    args.remove(0);
+    let save = take(&mut args, "--save");
+    let id = option(&mut args, "--id")?
+        .map(|s| s.parse::<u64>())
+        .transpose()?;
+    let target_id = option(&mut args, "--target")?
+        .map(|s| s.parse::<u64>())
+        .transpose()?;
+    let prop = option(&mut args, "--prop")?;
+    let time = option(&mut args, "--time")?
+        .map(|s| s.parse::<f32>())
+        .transpose()?;
+    let value = option(&mut args, "--value")?
+        .map(|s| parse_vec3(&s))
+        .transpose()?;
+    let easing = option(&mut args, "--easing")?;
+    let name = option(&mut args, "--name")?;
+    let duration = option(&mut args, "--duration")?
+        .map(|s| s.parse::<f32>())
+        .transpose()?;
+    let speed = option(&mut args, "--speed")?
+        .map(|s| s.parse::<f32>())
+        .transpose()?;
+    let no_loop = take(&mut args, "--no-loop");
+    empty(&args)?;
+
+    let mut arg = match sub.as_str() {
+        "query" => json!({"action": "query"}),
+        "sample" => json!({"action": "sample"}),
+        "set-clip" => json!({"action": "set_clip", "revision": 0}),
+        "key" => json!({"action": "upsert_key", "revision": 0}),
+        "remove-key" => json!({"action": "remove_key", "revision": 0}),
+        _ => return Err("expected anim query | set-clip | key | remove-key | sample".into()),
+    };
+    if let Some(v) = id {
+        arg["id"] = json!(v);
+    }
+    if let Some(v) = target_id {
+        arg["target_id"] = json!(v);
+    }
+    if let Some(v) = prop {
+        arg["property"] = json!(v);
+    }
+    if let Some(v) = time {
+        arg["time"] = json!(v);
+    }
+    if let Some(v) = value {
+        arg["value"] = json!(v);
+    }
+    if let Some(v) = easing {
+        arg["easing"] = json!(v);
+    }
+    if let Some(v) = name {
+        arg["name"] = json!(v);
+    }
+    if let Some(v) = duration {
+        arg["duration"] = json!(v);
+    }
+    if let Some(v) = speed {
+        arg["speed"] = json!(v);
+    }
+    if no_loop {
+        arg["looping"] = json!(false);
+    }
+    let mut reqs = vec![json!({"name": "anim_edit", "arguments": arg})];
+    if save && matches!(sub.as_str(), "set-clip" | "key" | "remove-key") {
+        reqs.push(
+            json!({"name": "scene_diff_sync", "arguments": {"action": "save", "revision": 1}}),
+        );
+    }
+    run_batch(root, scene_arg, &reqs)
+}
+
+fn material(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<()> {
+    let sub = args
+        .first()
+        .cloned()
+        .ok_or("expected material list | create | compile")?;
+    args.remove(0);
+    let save = take(&mut args, "--save");
+    match sub.as_str() {
+        "list" => {
+            empty(&args)?;
+            run_batch(
+                root,
+                scene_arg,
+                &[json!({"name": "material_create", "arguments": {"action": "list"}})],
+            )
+        }
+        "compile" => {
+            let name = option(&mut args, "--name")?.ok_or("missing --name")?;
+            empty(&args)?;
+            run_batch(
+                root,
+                scene_arg,
+                &[
+                    json!({"name": "material_create", "arguments": {"action": "compile", "name": name}}),
+                ],
+            )
+        }
+        "create" => {
+            let name = option(&mut args, "--name")?.ok_or("missing --name")?;
+            let preset = option(&mut args, "--preset")?;
+            let color = option(&mut args, "--color")?
+                .map(|s| parse_vec3(&s))
+                .transpose()?;
+            let secondary = option(&mut args, "--secondary")?
+                .map(|s| parse_vec3(&s))
+                .transpose()?;
+            let checker_scale = option(&mut args, "--scale")?
+                .map(|s| s.parse::<f32>())
+                .transpose()?;
+            let roughness = option(&mut args, "--roughness")?
+                .map(|s| s.parse::<f32>())
+                .transpose()?;
+            let metallic = option(&mut args, "--metallic")?
+                .map(|s| s.parse::<f32>())
+                .transpose()?;
+            let emissive = option(&mut args, "--emissive")?
+                .map(|s| s.parse::<f32>())
+                .transpose()?;
+            let apply_id = option(&mut args, "--apply")?
+                .map(|s| s.parse::<u64>())
+                .transpose()?;
+            empty(&args)?;
+            let mut arg = json!({"action": "create", "name": name});
+            if let Some(v) = preset {
+                arg["preset"] = json!(v);
+            }
+            if let Some(v) = color {
+                arg["base_color"] = json!(v);
+            }
+            if let Some(v) = secondary {
+                arg["secondary_color"] = json!(v);
+            }
+            if let Some(v) = checker_scale {
+                arg["checker_scale"] = json!(v);
+            }
+            if let Some(v) = roughness {
+                arg["roughness"] = json!(v);
+            }
+            if let Some(v) = metallic {
+                arg["metallic"] = json!(v);
+            }
+            if let Some(v) = emissive {
+                arg["emissive"] = json!(v);
+            }
+            if let Some(id) = apply_id {
+                arg["apply_entity_id"] = json!(id);
+                arg["revision"] = json!(0);
+            }
+            let mut reqs = vec![json!({"name": "material_create", "arguments": arg})];
+            if save && apply_id.is_some() {
+                reqs.push(
+                    json!({"name": "scene_diff_sync", "arguments": {"action": "save", "revision": 1}}),
+                );
+            }
+            run_batch(root, scene_arg, &reqs)
+        }
+        _ => Err("expected material list | create | compile".into()),
+    }
+}
+
+fn plugin_cmd(root: &Path, mut args: Vec<String>) -> Result<()> {
+    let sub = args
+        .first()
+        .cloned()
+        .ok_or("expected plugin verify | run")?;
+    args.remove(0);
+    let id = option(&mut args, "--id")?;
+    let dir = option(&mut args, "--dir")?;
+    let export = option(&mut args, "--export")?;
+    let arg_val = option(&mut args, "--arg")?
+        .map(|s| s.parse::<f32>())
+        .transpose()?
+        .unwrap_or(0.0);
+    empty(&args)?;
+    let mut arg = match sub.as_str() {
+        "verify" => json!({"action": "verify"}),
+        "run" => json!({"action": "call", "arg": arg_val}),
+        _ => return Err("expected plugin verify | run".into()),
+    };
+    if let Some(v) = id {
+        arg["id"] = json!(v);
+    }
+    if let Some(v) = dir {
+        arg["dir"] = json!(v);
+    }
+    if let Some(v) = export {
+        arg["export"] = json!(v);
+    }
+    run_batch(
+        root,
+        None,
+        &[json!({"name": "plugin_run", "arguments": arg})],
+    )
+}
+
+fn parse_vec2(raw: &str) -> Result<[f32; 2]> {
+    let parts: Vec<f32> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<f32>())
+        .collect::<std::result::Result<_, _>>()?;
+    let [x, z] = parts.as_slice() else {
+        return Err(format!("expected X,Z pair, got {raw:?}").into());
+    };
+    if !x.is_finite() || !z.is_finite() {
+        return Err("expected finite coordinates".into());
+    }
+    Ok([*x, *z])
+}
+
+fn terrain(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<()> {
+    let sub = args
+        .first()
+        .cloned()
+        .ok_or("expected terrain create | sculpt | sample | meshlets")?;
+    args.remove(0);
+    let save = take(&mut args, "--save");
+    let id = option(&mut args, "--id")?
+        .map(|s| s.parse::<u64>())
+        .transpose()?;
+    let preset = option(&mut args, "--preset")?;
+    let file = option(&mut args, "--out")?;
+    let name = option(&mut args, "--name")?;
+    let size = option(&mut args, "--size")?
+        .map(|s| s.parse::<f32>())
+        .transpose()?;
+    let height = option(&mut args, "--height")?
+        .map(|s| s.parse::<f32>())
+        .transpose()?;
+    let resolution = option(&mut args, "--res")?
+        .map(|s| s.parse::<u32>())
+        .transpose()?;
+    let seed = option(&mut args, "--seed")?
+        .map(|s| s.parse::<u64>())
+        .transpose()?;
+    let color = option(&mut args, "--color")?
+        .map(|s| parse_vec3(&s))
+        .transpose()?;
+    let brush = option(&mut args, "--brush")?;
+    let pos = option(&mut args, "--pos")?
+        .map(|s| parse_vec2(&s))
+        .transpose()?;
+    let radius = option(&mut args, "--radius")?
+        .map(|s| s.parse::<f32>())
+        .transpose()?;
+    let strength = option(&mut args, "--strength")?
+        .map(|s| s.parse::<f32>())
+        .transpose()?;
+    let tolerance = option(&mut args, "--tolerance")?
+        .map(|s| s.parse::<f32>())
+        .transpose()?;
+    empty(&args)?;
+
+    let mut arg = match sub.as_str() {
+        "create" => json!({"action": "create", "revision": 0, "id": id.unwrap_or(100)}),
+        "sculpt" => json!({"action": "sculpt", "revision": 0}),
+        "sample" => json!({"action": "sample"}),
+        "meshlets" => json!({"action": "meshlets"}),
+        _ => return Err("expected terrain create | sculpt | sample | meshlets".into()),
+    };
+    if sub != "create"
+        && let Some(v) = id
+    {
+        arg["id"] = json!(v);
+    }
+    if let Some(v) = preset {
+        arg["preset"] = json!(v);
+    }
+    if let Some(v) = file {
+        arg["file"] = json!(v);
+    }
+    if let Some(v) = name {
+        arg["name"] = json!(v);
+    }
+    if let Some(v) = size {
+        arg["size_x"] = json!(v);
+        arg["size_z"] = json!(v);
+    }
+    if let Some(v) = height {
+        arg["max_height"] = json!(v);
+    }
+    if let Some(v) = resolution {
+        arg["resolution"] = json!(v);
+    }
+    if let Some(v) = seed {
+        arg["seed"] = json!(v);
+    }
+    if let Some(v) = color {
+        arg["color"] = json!(v);
+    }
+    if let Some(v) = brush {
+        arg["brush"] = json!(v);
+    }
+    if let Some(v) = pos {
+        arg["position"] = json!(v);
+    }
+    if let Some(v) = radius {
+        arg["radius"] = json!(v);
+    }
+    if let Some(v) = strength {
+        arg["strength"] = json!(v);
+    }
+    if let Some(v) = tolerance {
+        arg["tolerance"] = json!(v);
+    }
+    let mut reqs = vec![json!({"name": "terrain_create", "arguments": arg})];
+    if save && matches!(sub.as_str(), "create" | "sculpt") {
+        reqs.push(
+            json!({"name": "scene_diff_sync", "arguments": {"action": "save", "revision": 1}}),
+        );
+    }
+    run_batch(root, scene_arg, &reqs)
+}
+
 fn hud(root: &Path, mut args: Vec<String>) -> Result<()> {
     let save = take(&mut args, "--save");
     match args.as_slice() {
@@ -611,11 +932,15 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
         }
         None => root.join(".ferrix/sandbox.ron"),
     };
-    if action != "preset" && !scene_path.is_file() {
+    if !matches!(action.as_str(), "preset" | "plugin") && !scene_path.is_file() {
         return Err(format!("missing {}", scene_path.display()).into());
     }
     match action.as_str() {
         "preset" => preset(&root, args),
+        "plugin" => plugin_cmd(&root, args),
+        "anim" => anim(&root, scene_arg.as_deref(), args),
+        "material" => material(&root, scene_arg.as_deref(), args),
+        "terrain" => terrain(&root, scene_arg.as_deref(), args),
         "hud" => hud(&root, args),
         "check" => {
             empty(&args)?;

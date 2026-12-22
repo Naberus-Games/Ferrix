@@ -186,6 +186,7 @@ pub struct LiveScene {
     last_poll: Instant,
     world: World,
     base_transforms: HashMap<u64, Transform>,
+    terrains: Vec<(Vec3, ferrix_terrain::Heightfield)>,
     audio: Option<ferrix_audio::SceneAudio>,
     physics: Rc<RefCell<Simulation>>,
     navmesh: NavMesh,
@@ -220,8 +221,12 @@ impl LiveScene {
     pub fn load(path: &Path, horror_mood: bool) -> Result<Self, String> {
         let mut world = load_world(path)?;
         start_autoplay_animations(&mut world);
+        let terrains = build_terrains(&world);
         let last_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        let (player_pos, yaw) = find_spawn(&world, horror_mood);
+        let (mut player_pos, yaw) = find_spawn(&world, horror_mood);
+        if let Some(gy) = sample_terrains(&terrains, player_pos.x, player_pos.z) {
+            player_pos.y = player_pos.y.max(gy);
+        }
         let base_transforms = collect_base_transforms(&world);
         let navmesh = bake_navmesh(&world);
         let physics = Rc::new(RefCell::new(build_physics(&world, player_pos)?));
@@ -250,6 +255,7 @@ impl LiveScene {
             last_poll: Instant::now(),
             world,
             base_transforms,
+            terrains,
             physics,
             navmesh,
             nav_runtimes: HashMap::new(),
@@ -534,6 +540,7 @@ impl LiveScene {
             }) {
                 Ok((world, physics)) => {
                     self.base_transforms = collect_base_transforms(&world);
+                    self.terrains = build_terrains(&world);
                     self.navmesh = bake_navmesh(&world);
                     self.nav_runtimes.clear();
                     self.anim_overrides.clear();
@@ -625,6 +632,14 @@ impl LiveScene {
             self.physics
                 .borrow_mut()
                 .step(&mut self.world, &self.collected, self.vel);
+        if let Some(gy) = sample_terrains(&self.terrains, self.player_pos.x, self.player_pos.z)
+            && self.player_pos.y <= gy + 0.02
+            && self.vel.y <= 0.0
+        {
+            self.player_pos.y = gy;
+            self.vel.y = 0.0;
+            self.grounded = true;
+        }
 
         let horiz_speed = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
         if let Some(audio) = &mut self.audio {
@@ -1007,6 +1022,7 @@ fn load_world(path: &Path) -> Result<World, String> {
     ferrix_nav::register(&mut registry)?;
     ferrix_physics::register(&mut registry)?;
     ferrix_audio::register(&mut registry)?;
+    ferrix_terrain::register(&mut registry)?;
     registry
         .register::<Velocity>("sandbox.velocity")
         .map_err(|e| e.to_string())?;
@@ -1056,6 +1072,34 @@ fn render_order(world: &World) -> Vec<(Entity, u64)> {
     items
 }
 
+fn build_terrains(world: &World) -> Vec<(Vec3, ferrix_terrain::Heightfield)> {
+    let world_tfs = propagate_transforms(world);
+    world
+        .query::<ferrix_terrain::Terrain>()
+        .map(|(entity, spec)| {
+            let origin = world_tfs
+                .get(&entity)
+                .map_or(Vec3::ZERO, |tf| tf.translation);
+            (origin, ferrix_terrain::Heightfield::generate(spec))
+        })
+        .collect()
+}
+
+fn sample_terrains(
+    terrains: &[(Vec3, ferrix_terrain::Heightfield)],
+    x: f32,
+    z: f32,
+) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for (origin, hf) in terrains {
+        if let Some(h) = hf.sample_height(x - origin.x, z - origin.z) {
+            let world_y = origin.y + h;
+            best = Some(best.map_or(world_y, |cur| cur.max(world_y)));
+        }
+    }
+    best
+}
+
 fn collect_base_transforms(world: &World) -> HashMap<u64, Transform> {
     world
         .query::<SceneId>()
@@ -1076,6 +1120,7 @@ fn build_physics(world: &World, feet: Vec3) -> Result<Simulation, String> {
             || script.is_some_and(|s| s.kind == ScriptKind::Pickup)
             || world.get::<PointLight>(id).is_some()
             || world.get::<NavAgent>(id).is_some()
+            || world.get::<ferrix_terrain::Terrain>(id).is_some()
         {
             return None;
         }

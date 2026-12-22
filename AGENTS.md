@@ -54,7 +54,13 @@ creation, inspection, edits, validation, presets or host builds.
 - Use `ferrix mesh create --project DIR --shape cube|plane|cylinder|sphere --out assets/NAME.glb`
   (with optional `--subdivide`, `--color`, `--spawn ID --pos X,Y,Z --save`) to generate
   procedural B-Rep `.glb` assets that render directly in the scene editor and Play Mode.
-  Use `ferrix prefab save|spawn|list --project DIR` for reusable entity hierarchies.
+  Use `ferrix prefab save|spawn|list --project DIR` for reusable entity hierarchies,
+  `ferrix anim query|set-clip|key|remove-key|sample --project DIR` for keyframe animation
+  curves (`ferrix.anim`), `ferrix material list|create|compile --project DIR` for PBR
+  material graphs (`assets/materials/*.mat.ron` + `.wgsl`), and
+  `ferrix plugin verify|run --project DIR` for sandboxed Wasm plugin execution, and
+  `ferrix terrain create|sculpt|sample --project DIR` for procedural heightfield terrain
+  (`ferrix.terrain` + `.glb` mesh with 120 Hz heightfield collision).
 - Use `ferrix scene render --project DIR --out FILE.png [--focus ID]` (or MCP
   `viewport_inspect` with `mode: "scene"`) for full PBR + GLB + light + HUD offscreen
   capture. Use `ferrix play-test --project DIR [--script FILE.json] [--pov FILE.png]`
@@ -77,8 +83,8 @@ creation, inspection, edits, validation, presets or host builds.
 | --- | --- | --- |
 | [Godot command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) | Standalone installable CLI (`ferrix install` / `ferrix doctor`), reusable `.ferrix/export.ron` presets, project creation, multi-scene `--scene` entry points, scene/prefab/mesh/HUD transactions, script syntax and HUD checks, headless 120 Hz `play-test` assertions, host builds and windowed Play Mode | Signed release installers/channels (Homebrew/winget/apt) and multi-target cross-compilation toolchains |
 | [Unreal BuildCookRun](https://dev.epicgames.com/documentation/en-us/unreal-engine/build-operations-cooking-packaging-deploying-and-running-projects-in-unreal-engine) | Asset locks, sparse sync, meshlet cooking, host runtime compilation and deterministic package manifests | Incremental dependency cooking, target SDK builds, signing, deployment and on-device test reports. Mobile bundle layouts alone do not verify mobile execution |
-| Automated authoring | Shared editor and MCP scene schema, full-scene PBR + GLB + HUD offscreen capture, headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, interactive focused views | Animation curve editing, PBR material graph node editing, and Wasm plugin commands through typed tools |
-| Runtime coverage | PBR, shadows, physics, audio, navigation, animation, scripts, input and HUD | Integrated multiplayer replication, large-world streaming, terrain tools, accessibility and localization workflows, and platform-specific performance evidence |
+| Automated authoring | Shared editor and MCP scene schema, full-scene PBR + GLB + HUD offscreen capture, headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, keyframe animation curve editing (`anim_edit`), PBR material graph authoring (`material_create`), sandboxed Wasm plugin execution (`plugin_run`), interactive focused views | Live WGSL material graph hot-binding into `SceneRenderer` drawables and visual node-graph editor panel |
+| Runtime coverage | PBR, shadows, physics, audio, navigation, animation, scripts, input, HUD, procedural heightfield terrain (`ferrix_terrain`) and chunked world streaming | Integrated multiplayer replication, streaming terrain GPU paging, accessibility and localization workflows, and platform-specific performance evidence |
 
 Distinguish the sandbox's 60 Hz velocity step and cube-only PNG from the
 120 Hz gameplay host and real scene preview. Track gaps as work to verify,

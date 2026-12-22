@@ -137,6 +137,7 @@ pub fn registry() -> Result<SceneRegistry, String> {
     ferrix_nav::register(&mut registry)?;
     ferrix_physics::register(&mut registry)?;
     ferrix_audio::register(&mut registry)?;
+    ferrix_terrain::register(&mut registry)?;
     registry
         .register::<Velocity>("sandbox.velocity")
         .map_err(|e| e.to_string())?;

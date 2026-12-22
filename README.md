@@ -61,8 +61,9 @@ target/debug/ferrix play --project MyGame --mute
 ```
 
 Use `ferrix tools` for JSON schemas or `ferrix mcp --project MyGame` for stdio.
-The same eleven tools (including `viewport_inspect`, `hud_apply_tx`, `prefab_tool`,
-`mesh_create`, and `game_play`) accept a JSON array over stdin in one batch. Results
+The same fifteen tools (including `viewport_inspect`, `hud_apply_tx`, `prefab_tool`,
+`mesh_create`, `game_play`, `anim_edit`, `material_create`, `plugin_run`, and
+`terrain_create`) accept a JSON array over stdin in one batch. Results
 follow request order. Errors exit nonzero. A save must be last. Omit it to
 discard the session. This example previews a rename and a local move.
 

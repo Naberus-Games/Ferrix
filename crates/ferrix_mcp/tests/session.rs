@@ -458,3 +458,286 @@ fn full_scene_capture_renders_glb_lights_and_hud() {
     assert!(pov_png.is_file());
     assert!(pov_res.content.iter().any(|c| c.as_image().is_some()));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn anim_material_and_wasm_plugin_tools_work_end_to_end() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(".ferrix");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("sandbox.ron"),
+        include_str!("../../../examples/physics/.ferrix/sandbox.ron"),
+    )
+    .unwrap();
+    let server = Server::open(root.path()).unwrap();
+
+    // 1. Animation curve editing: set_clip, upsert_key, sample, save/reload, remove_key
+    call(
+        &server,
+        "anim_edit",
+        json!({
+            "action": "set_clip",
+            "id": 2,
+            "revision": 0,
+            "name": "Bounce",
+            "duration": 2.0,
+            "looping": true,
+            "autoplay": true
+        }),
+    );
+    call(
+        &server,
+        "anim_edit",
+        json!({
+            "action": "upsert_key",
+            "id": 2,
+            "revision": 1,
+            "property": "translation",
+            "time": 0.0,
+            "value": [0.0, 1.0, 0.0],
+            "easing": "linear"
+        }),
+    );
+    call(
+        &server,
+        "anim_edit",
+        json!({
+            "action": "upsert_key",
+            "id": 2,
+            "revision": 2,
+            "property": "translation",
+            "time": 2.0,
+            "value": [4.0, 3.0, 0.0],
+            "easing": "linear"
+        }),
+    );
+    let mid = call(
+        &server,
+        "anim_edit",
+        json!({"action": "sample", "id": 2, "time": 1.0}),
+    );
+    let sampled_pos = &mid["tracks"][0]["value"];
+    assert!((sampled_pos[0].as_f64().unwrap() - 2.0).abs() < 1e-4);
+    assert!((sampled_pos[1].as_f64().unwrap() - 2.0).abs() < 1e-4);
+
+    // 2. PBR material graph: create checker preset + apply to entity 2, list, compile, reject cycle
+    let mat = call(
+        &server,
+        "material_create",
+        json!({
+            "action": "create",
+            "name": "hazard_checker",
+            "preset": "checker",
+            "base_color": [0.95, 0.75, 0.1],
+            "secondary_color": [0.1, 0.1, 0.12],
+            "checker_scale": 6.0,
+            "roughness": 0.35,
+            "apply_entity_id": 2,
+            "revision": 3
+        }),
+    );
+    assert!(mat["wgsl"].as_str().unwrap().contains("fn eval_material"));
+    assert!(
+        root.path()
+            .join("assets/materials/hazard_checker.mat.ron")
+            .is_file()
+    );
+    assert!(
+        root.path()
+            .join("assets/materials/hazard_checker.wgsl")
+            .is_file()
+    );
+    let mat_list = call(&server, "material_create", json!({"action": "list"}));
+    assert_eq!(mat_list["materials"], json!(["hazard_checker"]));
+    let compiled = call(
+        &server,
+        "material_create",
+        json!({"action": "compile", "name": "hazard_checker"}),
+    );
+    assert!(
+        compiled["wgsl"]
+            .as_str()
+            .unwrap()
+            .contains("fn eval_material")
+    );
+    // Reject cyclic material graph
+    assert!(
+        server
+            .execute(
+                "material_create",
+                json!({
+                    "action": "create",
+                    "name": "bad_cycle",
+                    "graph": {
+                        "name": "bad_cycle",
+                        "nodes": {
+                            "1": {"MixColor": {"a": 1, "b": 1, "factor": 2}},
+                            "2": {"ConstantScalar": 0.5},
+                            "3": {"PbrOutput": {"base_color": 1, "roughness": 2, "metallic": 2, "emissive": null}}
+                        },
+                        "output": 3
+                    }
+                })
+            )
+            .is_err()
+    );
+
+    // Save scene and verify animation persists on reload
+    call(
+        &server,
+        "scene_diff_sync",
+        json!({"revision": 4, "action": "save"}),
+    );
+    let reopened = Server::open(root.path()).unwrap();
+    let queried = call(&reopened, "anim_edit", json!({"action": "query", "id": 2}));
+    assert_eq!(queried["player"]["clip"]["name"], "Bounce");
+
+    // 3. Sandboxed Wasm plugin: verify, list, call export fn(f32)->f32, reject tampered hash
+    let plug_dir = dir.join("plugins/doubler");
+    std::fs::create_dir_all(&plug_dir).unwrap();
+    let wat = br#"(module
+        (func (export "compute") (param f32) (result f32)
+            local.get 0
+            f32.const 2.0
+            f32.mul)
+    )"#;
+    std::fs::write(plug_dir.join("mod.wat"), wat).unwrap();
+    let digest = ferrix_plugin::sha256_hex(wat);
+    let manifest_ron = format!(
+        "(\n  id: \"doubler\",\n  name: \"Doubler\",\n  version: \"0.1.0\",\n  author: \"Test\",\n  entry_wasm: \"mod.wat\",\n  sha256: \"{digest}\",\n  kind: Generator,\n)\n"
+    );
+    std::fs::write(plug_dir.join("plugin.ron"), manifest_ron).unwrap();
+
+    let listed = call(&server, "plugin_run", json!({"action": "list"}));
+    assert_eq!(listed["plugins"].as_array().unwrap().len(), 1);
+    let verified = call(
+        &server,
+        "plugin_run",
+        json!({"action": "verify", "id": "doubler"}),
+    );
+    assert_eq!(verified["verified"], true);
+    let ran = call(
+        &server,
+        "plugin_run",
+        json!({"action": "call", "id": "doubler", "export": "compute", "arg": 21.0}),
+    );
+    assert!((ran["result"].as_f64().unwrap() - 42.0).abs() < 1e-5);
+    assert!(ran["fuel_consumed"].as_u64().unwrap() > 0);
+
+    // Tamper with payload and confirm SHA-256 verification rejects it
+    std::fs::write(plug_dir.join("mod.wat"), b"(module)").unwrap();
+    assert!(
+        server
+            .execute("plugin_run", json!({"action": "verify", "id": "doubler"}))
+            .is_err()
+    );
+}
+
+#[test]
+fn terrain_create_sculpt_sample_and_walk_on_heightfield() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(".ferrix");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("sandbox.ron"),
+        include_str!("../../../examples/physics/.ferrix/sandbox.ron"),
+    )
+    .unwrap();
+    let server = Server::open(root.path()).unwrap();
+
+    let created = call(
+        &server,
+        "terrain_create",
+        json!({
+            "action": "create",
+            "id": 80,
+            "revision": 0,
+            "preset": "island",
+            "resolution": 25,
+            "size_x": 32.0,
+            "size_z": 32.0,
+            "max_height": 5.0,
+            "file": "assets/island.glb"
+        }),
+    );
+    assert_eq!(created["file"], "assets/island.glb");
+    assert!(root.path().join("assets/island.glb").is_file());
+    assert!(created["meshlets"]["meshlet_count"].as_u64().unwrap() > 0);
+    assert!(created["meshlets"]["transition_count"].as_u64().unwrap() > 0);
+    assert!(
+        created["meshlets"]["max_vertices_per_meshlet"]
+            .as_u64()
+            .unwrap()
+            <= 64
+    );
+    assert!(
+        created["meshlets"]["max_triangles_per_meshlet"]
+            .as_u64()
+            .unwrap()
+            <= 124
+    );
+
+    let meshlets = call(
+        &server,
+        "terrain_create",
+        json!({"action": "meshlets", "id": 80, "tolerance": 1.0}),
+    );
+    assert!(
+        meshlets["lod_triangles"]["tol_1.0"].as_u64().unwrap()
+            < meshlets["lod_triangles"]["tol_0.0"].as_u64().unwrap()
+    );
+
+    let before_h = call(
+        &server,
+        "terrain_create",
+        json!({"action": "sample", "id": 80, "position": [0.0, 0.0]}),
+    )["height"]
+        .as_f64()
+        .unwrap();
+
+    call(
+        &server,
+        "terrain_create",
+        json!({
+            "action": "sculpt",
+            "id": 80,
+            "revision": 1,
+            "brush": "raise",
+            "position": [0.0, 0.0],
+            "radius": 5.0,
+            "strength": 2.5
+        }),
+    );
+    let after_h = call(
+        &server,
+        "terrain_create",
+        json!({"action": "sample", "id": 80, "position": [0.0, 0.0]}),
+    )["height"]
+        .as_f64()
+        .unwrap();
+    assert!(after_h > before_h + 2.0);
+
+    call(
+        &server,
+        "scene_diff_sync",
+        json!({"revision": 2, "action": "save"}),
+    );
+
+    // Player in 120 Hz headless play stands on top of the terrain surface.
+    let started = call(&server, "game_play", json!({"action": "start"}));
+    let px = started["state"]["player_pos"][0].as_f64().unwrap();
+    let py = started["state"]["player_pos"][1].as_f64().unwrap();
+    let pz = started["state"]["player_pos"][2].as_f64().unwrap();
+    let expected_h = call(
+        &server,
+        "terrain_create",
+        json!({"action": "sample", "id": 80, "position": [px, pz]}),
+    )["height"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        py >= expected_h - 0.05,
+        "player should spawn on terrain: py={py}, expected_h={expected_h}"
+    );
+}

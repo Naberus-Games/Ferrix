@@ -1,11 +1,13 @@
 //! Window-independent first-frame renderer for Ferrix.
 pub mod adapter;
 pub mod character;
+pub mod cull;
 pub mod geometry;
 mod gi;
 pub mod scene;
 pub mod upscale;
 pub mod visibility;
+pub mod vtex;
 
 macro_rules! scene_shader {
     ($file:literal) => {

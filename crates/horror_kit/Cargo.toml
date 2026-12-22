@@ -15,6 +15,7 @@ ferrix_nav.workspace = true
 ferrix_physics = { workspace = true, features = ["simulation"] }
 ferrix_render.workspace = true
 ferrix_script.workspace = true
+ferrix_terrain.workspace = true
 ferrix_ui.workspace = true
 glam.workspace = true
 pollster.workspace = true

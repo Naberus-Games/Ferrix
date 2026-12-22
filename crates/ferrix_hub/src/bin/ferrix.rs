@@ -21,6 +21,9 @@ fn usage() -> &'static str {
      ferrix scene render --project DIR [--scene PATH] --out FILE.png [--eye X,Y,Z] [--target X,Y,Z] [--focus ID] [--width W] [--height H] [--no-hud] [--no-grid]\n  \
      ferrix prefab list|save|spawn --project DIR [--scene PATH] [--name NAME] [--id ID] [--pos X,Y,Z] [--rename NEW] [--save]\n  \
      ferrix mesh create --project DIR [--scene PATH] --shape cube|plane|cylinder|sphere --out assets/NAME.glb [--size S] [--height H] [--subdivide N] [--color R,G,B] [--spawn ID] [--name NAME] [--pos X,Y,Z] [--save]\n  \
+     ferrix anim query|set-clip|key|remove-key|sample --project DIR [--scene PATH] [--id ID] [--target ID] [--prop PROP] [--time T] [--value X,Y,Z] [--easing E] [--duration D] [--save]\n  \
+     ferrix material list|create|compile --project DIR [--scene PATH] [--name NAME] [--preset solid|checker|mix] [--color R,G,B] [--secondary R,G,B] [--roughness R] [--metallic M] [--emissive E] [--apply ID] [--save]\n  \
+     ferrix terrain create|sculpt|sample|meshlets --project DIR [--scene PATH] [--id ID] [--preset flat|hills|canyon|island|crater] [--out assets/terrain.glb] [--size S] [--height H] [--res N] [--brush raise|lower|flatten|smooth] [--pos X,Z] [--radius R] [--strength V] [--tolerance T] [--save]\n  \
      ferrix open scene|ui|code|assets|timeline|editor --project DIR [--select ID]\n  \
      ferrix play --project DIR [--scene PATH] [--mute] [--upscale] [--smoke-test]\n  \
      ferrix play-test --project DIR [--scene PATH] [--script FILE.json] [--pov FILE.png]\n  \
@@ -36,7 +39,7 @@ fn usage() -> &'static str {
      ferrix assets verify --project <dir> [--scene <scene_id>]\n  \
      ferrix cache status [--cache <dir>]\n  \
      ferrix export --project <dir> [--target macos-app|linux-bundle|windows-bundle|ios-bundle|android-bundle|custom:<name>] [--out <dir>] [--name <app>] [--bundle-id <id>] [--icon <path>] [--binary <path>] [--data-dir <subdir>] [--include <path>]... [--exclude <pat>]... [--meta <k=v>]... [--hook <cmd>]\n  \
-     ferrix plugin search [query] | list --project <dir> | install --project <dir> --from <dir> | remove --project <dir> --id <id>\n  \
+     ferrix plugin search [query] | list --project <dir> | install --project <dir> --from <dir> | remove --project <dir> --id <id> | verify --project <dir> (--id <id> | --dir <rel>) | run --project <dir> (--id <id> | --dir <rel>) --export <fn> [--arg <f32>]\n  \
      ferrix update status|switch <stable|beta|nightly> <version>|rollback [--dir <state_dir>]\n  \
      ferrix auth status\n  \
      ferrix blender status"
@@ -282,9 +285,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Some(
-            "hud" | "check" | "scene" | "prefab" | "mesh" | "preset" | "tools" | "mcp" | "open"
-            | "play" | "play-test" | "build" | "install" | "doctor",
+            "hud" | "check" | "scene" | "prefab" | "mesh" | "anim" | "material" | "terrain"
+            | "preset" | "tools" | "mcp" | "open" | "play" | "play-test" | "build" | "install"
+            | "doctor",
         ) => workflow::execute(args),
+        Some("plugin") if matches!(args.get(1).map(String::as_str), Some("verify" | "run")) => {
+            workflow::execute(args)
+        }
         Some("new") => cmd_new(&args),
         Some("list") => {
             let root = args

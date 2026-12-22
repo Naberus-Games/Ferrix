@@ -3,6 +3,7 @@
 mod authoring;
 mod capture;
 mod state;
+mod tools_ext;
 use authoring::{
     GamePlayReq, HudTx, MeshCreateReq, PlayHost, PrefabReq, execute_hud_tx, execute_mesh_create,
     execute_prefab,
@@ -27,6 +28,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+};
+use tools_ext::{
+    AnimEditReq, MaterialReq, PluginRunReq, TerrainReq, execute_anim_edit, execute_material,
+    execute_plugin_run, execute_terrain,
 };
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -113,6 +118,22 @@ pub fn tools() -> Vec<Tool> {
             "game_play",
             "Play any saved scene headlessly at 120 Hz with real physics, scripts, collision, and player controls (start/step/state/stop) with optional first-person POV PNG capture.",
         ),
+        spec::<AnimEditReq>(
+            "anim_edit",
+            "Inspect, edit, and sample keyframe animation tracks (ferrix.anim) on any entity: query, set_clip, upsert_key, remove_key, and sample.",
+        ),
+        spec::<MaterialReq>(
+            "material_create",
+            "Create, list, or compile node-based PBR material graphs (assets/materials/<name>.mat.ron + .wgsl) and optionally apply base visual properties to an entity.",
+        ),
+        spec::<PluginRunReq>(
+            "plugin_run",
+            "List, verify SHA-256 manifests, or execute sandboxed Wasm plugin exports (fn(f32)->f32) with fuel and memory limits.",
+        ),
+        spec::<TerrainReq>(
+            "terrain_create",
+            "Generate, sculpt, or sample procedural heightfield terrain (ferrix.terrain + .glb mesh) that collides with the 120 Hz player and renders in the editor and Play Mode.",
+        ),
     ]
 }
 
@@ -154,6 +175,7 @@ impl Server {
     /// Execute a typed tool request in this session without a transport.
     /// # Errors
     /// Rejects unknown tools, malformed input, stale revisions and invalid scenes.
+    #[allow(clippy::too_many_lines)]
     pub fn execute(&self, name: &str, args: Value) -> Result<CallToolResult, String> {
         if !args.is_object() {
             return Err("expected an argument object".into());
@@ -172,6 +194,13 @@ impl Server {
             }
             "prefab_tool" => execute_prefab(&mut guard.session, parse(args)?)?,
             "mesh_create" => execute_mesh_create(&mut guard.session, parse(args)?)?,
+            "anim_edit" => execute_anim_edit(&mut guard.session, parse(args)?)?,
+            "material_create" => execute_material(&mut guard.session, parse(args)?)?,
+            "plugin_run" => {
+                let root = guard.session.project_root().to_path_buf();
+                execute_plugin_run(&root, &parse(args)?)?
+            }
+            "terrain_create" => execute_terrain(&mut guard.session, parse(args)?)?,
             "game_play" => {
                 let root = guard.session.project_root().to_path_buf();
                 let default_scene = guard.session.scene_path().to_path_buf();

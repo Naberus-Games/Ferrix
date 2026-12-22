@@ -2220,17 +2220,21 @@ name = "ferrix_mcp"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ferrix_anim",
  "ferrix_bmesh",
  "ferrix_core",
+ "ferrix_plugin",
  "ferrix_render",
  "ferrix_scene",
  "ferrix_script",
+ "ferrix_terrain",
  "ferrix_ui",
  "glam 0.34.3",
  "horror_kit",
  "png",
  "pollster 0.4.0",
  "rmcp",
+ "ron",
  "schemars",
  "serde",
  "serde_json",
@@ -2278,6 +2282,7 @@ dependencies = [
  "image",
  "meshopt",
  "metis-rs",
+ "pollster 0.4.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2294,6 +2299,7 @@ dependencies = [
  "ferrix_nav",
  "ferrix_physics",
  "ferrix_render",
+ "ferrix_terrain",
  "ferrix_ui",
  "serde",
  "serde_json",
@@ -2317,6 +2323,17 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "zstd",
+]
+
+[[package]]
+name = "ferrix_terrain"
+version = "0.1.0"
+dependencies = [
+ "ferrix_bmesh",
+ "ferrix_core",
+ "ferrix_render",
+ "glam 0.34.3",
+ "serde",
 ]
 
 [[package]]
@@ -3461,6 +3478,7 @@ dependencies = [
  "ferrix_physics",
  "ferrix_render",
  "ferrix_script",
+ "ferrix_terrain",
  "ferrix_ui",
  "glam 0.34.3",
  "pollster 0.4.0",
