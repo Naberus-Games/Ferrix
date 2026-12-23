@@ -758,13 +758,15 @@ impl Editor {
         div()
             .id(id)
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(5.))
+            .gap(px(4.))
             .cursor_pointer()
             .rounded(px(6.))
-            .px(px(9.))
+            .px(px(7.))
             .py(px(3.))
-            .text_size(px(12.))
+            .text_size(px(11.))
+            .whitespace_nowrap()
             .when(active, |s| s.bg(rgb(fill)).text_color(rgb(tint)))
             .when(!active, |s| {
                 s.text_color(rgb(self.workspace.palette.muted))
@@ -777,8 +779,9 @@ impl Editor {
     pub fn tools(&self, cx: &mut Context<Self>) -> Div {
         let mut group = div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(2.))
+            .gap(px(1.))
             .p(px(2.))
             .rounded(px(7.))
             .bg(rgb(0x0c_0e_12))
@@ -786,10 +789,15 @@ impl Editor {
             .border_color(rgb(self.workspace.palette.border));
         let icons = [MOVE_ICON, ROTATE_ICON, SCALE_ICON];
         let accent = self.workspace.palette.accent;
-        for (((tool, key), label), icon_bytes) in Tool::ALL
+        let short_keys = [
+            self.workspace.keys.move_tool.to_ascii_uppercase(),
+            self.workspace.keys.rotate.to_ascii_uppercase(),
+            self.workspace.keys.scale.to_ascii_uppercase(),
+        ];
+        for (((tool, id), short), icon_bytes) in Tool::ALL
             .into_iter()
             .zip(["W", "E", "R"])
-            .zip(self.tool_labels.clone())
+            .zip(short_keys)
             .zip(icons)
         {
             let active = tool == self.controls.tool;
@@ -800,22 +808,25 @@ impl Editor {
             };
             group = group.child(
                 div()
-                    .id(key)
+                    .id(id)
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(3.))
                     .cursor_pointer()
                     .rounded(px(5.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
                     .when(active, |s| s.bg(rgb(0x13_26_24)).text_color(rgb(accent)))
                     .when(!active, |s| {
                         s.text_color(rgb(self.workspace.palette.muted))
                             .hover(|s| s.bg(rgb(self.workspace.palette.border)))
                     })
                     .child(tool_icon(icon_bytes, color))
-                    .child(label)
+                    .child(short)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_tool(tool);
                         cx.notify();
@@ -854,8 +865,9 @@ impl Editor {
 
         div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(6.))
+            .gap(px(4.))
             .child(group)
             .child(space_btn)
             .child(snap_btn)

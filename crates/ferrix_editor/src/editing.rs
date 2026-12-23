@@ -520,17 +520,124 @@ impl Editor {
         };
         match ferrix_hub::export_project(&opts) {
             Ok(report) => {
-                self.controls.notice = format!(
+                let msg = format!(
                     "Exported {} ({} files, {} KB) -> {}",
                     report.target.label(),
                     report.file_count,
                     report.total_bytes / 1024,
                     report.bundle_root.display()
                 );
+                self.log_console(super::LogLevel::Info, msg.clone());
+                self.controls.notice = msg;
             }
             Err(err) => {
-                self.controls.notice = format!("Export failed: {err}");
+                let msg = format!("Export failed: {err}");
+                self.log_console(super::LogLevel::Error, msg.clone());
+                self.controls.notice = msg;
             }
+        }
+    }
+
+    pub fn log_console(&mut self, level: super::LogLevel, message: impl Into<String>) {
+        let message = message.into();
+        if message.is_empty() {
+            return;
+        }
+        if self
+            .console_log
+            .last()
+            .is_some_and(|last| last.level == level && last.message == message)
+        {
+            return;
+        }
+        if self.console_log.len() >= 200 {
+            self.console_log.remove(0);
+        }
+        self.console_log
+            .push(super::ConsoleEntry { level, message });
+    }
+
+    pub fn clear_console(&mut self) {
+        self.console_log.clear();
+    }
+
+    pub fn select_bottom_tab(&mut self, tab: super::BottomTab) {
+        if self.bottom_open && self.bottom_tab == tab {
+            self.bottom_open = false;
+            self.timeline_open = false;
+            self.timeline_focused = false;
+        } else {
+            self.bottom_tab = tab;
+            self.bottom_open = true;
+            self.timeline_open = tab == super::BottomTab::Timeline;
+            self.timeline_focused = self.timeline_open;
+            if self.timeline_open {
+                self.anim_sync_from_scene();
+            }
+        }
+    }
+
+    pub fn open_timeline_dock(&mut self) {
+        self.bottom_tab = super::BottomTab::Timeline;
+        self.bottom_open = true;
+        self.timeline_open = true;
+        self.timeline_focused = true;
+        self.anim_sync_from_scene();
+    }
+
+    pub fn toggle_timeline_dock(&mut self) {
+        self.select_bottom_tab(super::BottomTab::Timeline);
+    }
+
+    pub fn toggle_inspector_section(&mut self, key: &'static str) {
+        if !self.collapsed_sections.remove(key) {
+            self.collapsed_sections.insert(key);
+        }
+    }
+
+    pub fn is_section_open(&self, key: &'static str) -> bool {
+        !self.collapsed_sections.contains(key)
+    }
+
+    pub const fn desktop_menu_height() -> f32 {
+        #[cfg(not(target_os = "macos"))]
+        {
+            26.
+        }
+        #[cfg(target_os = "macos")]
+        {
+            0.
+        }
+    }
+
+    pub fn toolbar_height(&self) -> f32 {
+        if !self.scene_preview && self.workspace.layout.toolbar {
+            44.
+        } else {
+            0.
+        }
+    }
+
+    pub fn scene_tabs_height(&self) -> f32 {
+        if !self.code_mode && !self.canvas_mode && !self.material_mode {
+            30.
+        } else {
+            0.
+        }
+    }
+
+    pub fn bottom_dock_visible(&self) -> bool {
+        !self.scene_preview && !self.code_mode && !self.canvas_mode && !self.material_mode
+    }
+
+    pub fn bottom_dock_total_height(&self) -> f32 {
+        if !self.bottom_dock_visible() {
+            return 0.;
+        }
+        if self.bottom_open {
+            super::ui::DIVIDER + self.bottom_height + 6.
+        } else {
+            28. + 4.
         }
     }
 
@@ -547,22 +654,53 @@ impl Editor {
         }
     }
     pub fn top_offset(&self) -> f32 {
-        if !self.scene_preview && self.workspace.layout.toolbar {
-            102.
-        } else {
-            50.
-        }
+        // Desktop menu (non-macOS) + top bar + body top padding (8) + center border (1)
+        // + viewport header (36) + optional scene tab bar (30).
+        Self::desktop_menu_height()
+            + self.toolbar_height()
+            + 8.
+            + 1.
+            + 36.
+            + self.scene_tabs_height()
     }
     pub fn left_offset(&self) -> f32 {
-        // 58px floating activity rail + 6px center card left margin.
-        let base = if self.scene_preview { 6. } else { 64. };
+        // Body left padding (8) + optional left hierarchy dock + splitter + center border (1).
+        let base = 8. + 1.;
         if self.panels && self.workspace.layout.browser {
             base + self.left + super::ui::DIVIDER
         } else {
             base
         }
     }
+    pub fn right_offset(&self) -> f32 {
+        // Body right padding (8) + optional right inspector dock + splitter + center border (1).
+        let base = 8. + 1.;
+        if self.panels && self.workspace.layout.inspector {
+            base + self.right + super::ui::DIVIDER
+        } else {
+            base
+        }
+    }
+    pub fn bottom_offset(&self) -> f32 {
+        // Body bottom padding (8) + center border (1) + bottom dock + status bar (26).
+        let status = if self.workspace.layout.status {
+            26.
+        } else {
+            0.
+        };
+        8. + 1. + self.bottom_dock_total_height() + status
+    }
     pub fn local(&self, p: Point<Pixels>) -> Vec2 {
+        if !self.canvas_mode
+            && !self.code_mode
+            && !self.material_mode
+            && let Some(bounds) = self.viewport_bounds.get()
+        {
+            return Vec2::new(
+                f32::from(p.x - bounds.origin.x),
+                f32::from(p.y - bounds.origin.y),
+            );
+        }
         Vec2::new(
             f32::from(p.x) - self.left_offset(),
             f32::from(p.y) - self.top_offset(),
@@ -638,6 +776,20 @@ impl Editor {
                 self.dcc.undo();
             }
             return;
+        }
+        if self.bottom_open
+            && self.bottom_tab == super::BottomTab::Timeline
+            && self.timeline_focused
+        {
+            let changed = if redo {
+                self.anim_editor.redo()
+            } else {
+                self.anim_editor.undo()
+            };
+            if changed {
+                self.anim_commit_to_scene();
+                return;
+            }
         }
         if let Some(id) = self.controls.step_history(&mut self.scene.world, redo) {
             self.playing = None;
@@ -1771,15 +1923,21 @@ impl Editor {
         self.commit();
         if self.controls.edit.is_none() {
             let (path, kind) = self.active_tab_target();
-            self.controls.notice = self.scene.save_kind(&path, kind).map_or_else(
-                |e| format!("Save failed · {e}"),
-                |()| {
+            match self.scene.save_kind(&path, kind) {
+                Ok(()) => {
                     if let Some(tab) = self.scene_tabs.get_mut(self.active_tab) {
                         tab.dirty = false;
                     }
-                    format!("Saved {:?}  ·  {}", kind, path.display())
-                },
-            );
+                    let msg = format!("Saved {:?}  ·  {}", kind, path.display());
+                    self.log_console(super::LogLevel::Info, msg.clone());
+                    self.controls.notice = msg;
+                }
+                Err(e) => {
+                    let msg = format!("Save failed · {e}");
+                    self.log_console(super::LogLevel::Error, msg.clone());
+                    self.controls.notice = msg;
+                }
+            }
         }
     }
     pub fn status(&self) -> String {
@@ -1999,7 +2157,44 @@ impl Editor {
         if self.renaming_entity.is_some() {
             return self.rename_key(event);
         }
-        if key == "escape" && self.context_menu.take().is_some() {
+        if key == "escape" {
+            if self.context_menu.take().is_some() {
+                return true;
+            }
+            if self.open_modal || self.settings_open {
+                self.open_modal = false;
+                self.settings_open = false;
+                return true;
+            }
+        }
+        if self.filtering_hierarchy {
+            match key {
+                "escape" => {
+                    self.hierarchy_filter.clear();
+                    self.filtering_hierarchy = false;
+                }
+                "enter" | "return" => {
+                    self.filtering_hierarchy = false;
+                }
+                "backspace" => {
+                    self.hierarchy_filter.pop();
+                }
+                "space" => {
+                    if self.hierarchy_filter.len() < 48 {
+                        self.hierarchy_filter.push(' ');
+                    }
+                }
+                _ if !command => {
+                    if let Some(text) = &stroke.key_char {
+                        for ch in text.chars() {
+                            if !ch.is_control() && self.hierarchy_filter.len() < 48 {
+                                self.hierarchy_filter.push(ch);
+                            }
+                        }
+                    }
+                }
+                _ => return false,
+            }
             return true;
         }
         if self.code_mode {
@@ -2028,7 +2223,9 @@ impl Editor {
         if self.canvas_mode {
             return self.canvas_input(event, command);
         }
-        if self.timeline_open
+        if self.bottom_open
+            && self.bottom_tab == super::BottomTab::Timeline
+            && self.timeline_focused
             && self.controls.edit.is_none()
             && self.anim_key_down(key, command, shift)
         {

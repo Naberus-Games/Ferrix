@@ -9,6 +9,7 @@ pub const DIVIDER: f32 = 4.;
 pub enum Side {
     Left,
     Right,
+    Bottom,
 }
 macro_rules! svg_icon {
     ($path:literal) => {
@@ -27,14 +28,21 @@ const FOLDER: &[u8] =
     svg_icon!("M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z");
 const LAYERS: &[u8] = svg_icon!("M12 2 2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5");
 const FILE: &[u8] = svg_icon!("M5 3h9l5 5v13H5z M14 3v6h5 M9 13h6 M9 17h4");
-const RESET: &[u8] = svg_icon!("M4 10a8 8 0 1 1 2 8M4 4v6h6");
 const PANEL_ICON: &[u8] = svg_icon!("M3 4h18v16H3z M8 4v16 M16 4v16");
 const PLAY: &[u8] = svg_icon!("M6 4v16l13-8z");
 const PAUSE: &[u8] = svg_icon!("M8 5v14 M16 5v14");
 const AXES: &[u8] =
     svg_icon!("M12 12V2m-3 3 3-3 3 3M12 12l9 5m-1-4 1 4-4 1M12 12l-9 5m1-4-1 4 4 1");
 const CHEVRON_DOWN: &[u8] = svg_icon!("M6 9l6 6 6-6");
+const CHEVRON_UP: &[u8] = svg_icon!("M18 15l-6-6-6 6");
 const CHEVRON_RIGHT: &[u8] = svg_icon!("M9 6l6 6-6 6");
+const UNDO_ICON: &[u8] = svg_icon!("M9 14L4 9l5-5 M4 9h10.5a5.5 5.5 0 0 1 0 11H11");
+const REDO_ICON: &[u8] = svg_icon!("M15 14l5-5-5-5 M20 9H9.5a5.5 5.5 0 0 0 0 11H13");
+const CONSOLE_ICON: &[u8] = svg_icon!("M4 17l6-6-6-6 M12 19h8");
+const SEARCH_ICON: &[u8] = svg_icon!("M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35");
+const FRAME_ICON: &[u8] = svg_icon!(
+    "M4 9V5a1 1 0 0 1 1-1h4 M20 9V5a1 1 0 0 0-1-1h-4 M4 15v4a1 1 0 0 0 1 1h4 M20 15v4a1 1 0 0 1-1 1h-4 M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"
+);
 const SETTINGS_ICON: &[u8] = svg_icon!(
     "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
 );
@@ -129,59 +137,65 @@ fn transform_row(
             .as_ref()
             .filter(|e| e.input == Input::Field(i) && e.tool == tool);
         let v = if v.abs() < 0.005 { 0.0 } else { v };
-        fields = fields.child(
-            row()
-                .id(id)
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(editor.workspace.palette.border)))
-                .when(active.is_some(), |s| {
-                    s.border_1()
-                        .border_color(rgb(editor.workspace.palette.accent))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if matches!(
-                        this.controls.edit,
-                        Some(crate::transform::Edit {
-                            input: Input::Field(_),
-                            ..
-                        })
-                    ) {
-                        this.commit();
-                    }
-                    this.begin(tool, Input::Field(i), Constraint::Axis(i), glam::Vec2::ZERO);
-                    cx.notify();
-                }))
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .justify_between()
-                .rounded(px(7.))
-                .bg(rgb(0x1c_1c_22))
-                .border_1()
-                .border_color(rgb(if active.is_some() {
-                    editor.workspace.palette.accent
-                } else {
-                    0x27_27_2f
-                }))
-                .px(px(8.))
-                .h(px(28.))
-                .text_size(px(12.))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(color))
-                        .child(axis),
-                )
-                .child(active.map_or_else(|| format!("{v:.2}"), |e| format!("{}|", e.number))),
-        );
+        fields =
+            fields.child(
+                row()
+                    .id(id)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(editor.workspace.palette.border)))
+                    .when(active.is_some(), |s| {
+                        s.border_1()
+                            .border_color(rgb(editor.workspace.palette.accent))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if matches!(
+                            this.controls.edit,
+                            Some(crate::transform::Edit {
+                                input: Input::Field(_),
+                                ..
+                            })
+                        ) {
+                            this.commit();
+                        }
+                        this.begin(tool, Input::Field(i), Constraint::Axis(i), glam::Vec2::ZERO);
+                        cx.notify();
+                    }))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .justify_between()
+                    .gap(px(3.))
+                    .rounded(px(6.))
+                    .bg(rgb(0x1c_1c_22))
+                    .border_1()
+                    .border_color(rgb(if active.is_some() {
+                        editor.workspace.palette.accent
+                    } else {
+                        0x27_27_2f
+                    }))
+                    .px(px(5.))
+                    .h(px(26.))
+                    .text_size(px(11.))
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(color))
+                            .child(axis),
+                    )
+                    .child(div().overflow_hidden().whitespace_nowrap().child(
+                        active.map_or_else(|| format!("{v:.2}"), |e| format!("{}|", e.number)),
+                    )),
+            );
     }
 
     div()
-        .pt(px(12.))
-        .px(px(14.))
+        .pt(px(8.))
+        .px(px(12.))
         .child(
             div()
-                .mb(px(6.))
+                .mb(px(4.))
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(editor.workspace.palette.muted))
@@ -196,11 +210,13 @@ impl Editor {
         let seg = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
+                .flex_none()
                 .cursor_pointer()
-                .rounded(px(7.))
-                .px(px(14.))
-                .py(px(4.))
-                .text_size(px(12.))
+                .rounded(px(6.))
+                .px(px(10.))
+                .py(px(3.))
+                .text_size(px(11.5))
+                .whitespace_nowrap()
                 .when(active, |s| {
                     s.bg(rgb(theme.accent))
                         .text_color(rgb(0xff_ff_ff))
@@ -213,9 +229,10 @@ impl Editor {
                 .child(label)
         };
         row()
+            .flex_none()
             .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(10.))
+            .p(px(2.))
+            .rounded(px(9.))
             .bg(rgb(theme.panel))
             .border_1()
             .border_color(rgb(theme.border))
@@ -277,14 +294,16 @@ impl Editor {
         div()
             .id("play")
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(6.))
+            .gap(px(5.))
             .cursor_pointer()
-            .h(px(30.))
-            .rounded(px(8.))
-            .px(px(12.))
-            .text_size(px(12.))
+            .h(px(28.))
+            .rounded(px(7.))
+            .px(px(10.))
+            .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
+            .whitespace_nowrap()
             .when(running, |s| {
                 s.bg(rgb(0xe1_1d_48))
                     .text_color(rgb(0xff_ff_ff))
@@ -295,7 +314,7 @@ impl Editor {
                     .text_color(rgb(0xff_ff_ff))
                     .hover(|s| s.bg(rgb(0x22_c5_5e)))
             })
-            .child(icon(if running { PAUSE } else { PLAY }, 0xff_ff_ff))
+            .child(icon_sm(if running { PAUSE } else { PLAY }, 0xff_ff_ff))
             .child(if running { "Stop" } else { "Play" })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_play_game();
@@ -307,60 +326,72 @@ impl Editor {
         let theme = self.workspace.palette;
         row()
             .id(id)
+            .flex_none()
             .cursor_pointer()
-            .h(px(30.))
-            .px(px(10.))
-            .rounded(px(8.))
+            .h(px(28.))
+            .px(px(8.))
+            .gap(px(5.))
+            .rounded(px(7.))
             .border_1()
             .border_color(rgb(theme.border))
             .bg(rgb(theme.panel))
-            .text_size(px(12.))
+            .text_size(px(11.5))
             .text_color(rgb(theme.muted))
+            .whitespace_nowrap()
             .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
-            .child(icon(svg_bytes, theme.muted))
+            .child(icon_sm(svg_bytes, theme.muted))
     }
 
     #[allow(clippy::too_many_lines)]
     fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
         row()
-            .h(px(52.))
+            .h(px(44.))
             .flex_none()
+            .overflow_hidden()
             .bg(rgb(theme.chrome))
-            .px(px(16.))
+            .px(px(12.))
+            .gap(px(6.))
             .border_b_1()
             .border_color(rgb(0x1b_1b_21))
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(28.))
-                    .rounded(px(8.))
+                    .size(px(26.))
+                    .rounded(px(7.))
                     .bg(rgb(0x18_22_34))
                     .border_1()
                     .border_color(rgb(0x28_3b_5e))
-                    .child(icon(LOGO, 0x38_bd_f8)),
+                    .child(icon_sm(LOGO, 0x38_bd_f8)),
             )
             .child(
                 div()
+                    .flex_none()
                     .font_weight(FontWeight::BOLD)
-                    .text_size(px(15.))
+                    .text_size(px(14.))
+                    .whitespace_nowrap()
                     .child("Ferrix"),
             )
             .child(
                 row()
                     .id("project-pill")
+                    .flex_none()
+                    .max_w(px(140.))
+                    .overflow_hidden()
                     .cursor_pointer()
-                    .ml(px(10.))
-                    .rounded(px(8.))
+                    .ml(px(4.))
+                    .rounded(px(7.))
                     .bg(rgb(theme.panel))
                     .border_1()
                     .border_color(rgb(theme.border))
-                    .px(px(12.))
-                    .h(px(32.))
-                    .text_size(px(12.))
+                    .px(px(9.))
+                    .h(px(26.))
+                    .text_size(px(11.5))
                     .text_color(rgb(theme.text))
+                    .whitespace_nowrap()
                     .hover(|s| s.bg(rgb(theme.bar)))
                     .child(self.project_name.clone())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -380,98 +411,51 @@ impl Editor {
             )
             .child(spacer())
             .child(self.transport_bar(cx))
-            .child(spacer())
             .child(self.play_btn(cx))
+            .child(spacer())
+            .child(
+                row()
+                    .flex_none()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(7.))
+                    .bg(rgb(theme.panel))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .child(
+                        div()
+                            .id("top-undo")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .hover(|s| s.bg(rgb(theme.bar)))
+                            .child(icon_sm(UNDO_ICON, theme.muted))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.history(false);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("top-redo")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .hover(|s| s.bg(rgb(theme.bar)))
+                            .child(icon_sm(REDO_ICON, theme.muted))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.history(true);
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 self.toolbar_btn("open-doc", OPEN_ICON)
-                    .child("Open")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_modal = !this.open_modal;
                         this.settings_open = false;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                row()
-                    .id("timeline-toggle")
-                    .cursor_pointer()
-                    .h(px(30.))
-                    .px(px(10.))
-                    .gap(px(6.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(if self.timeline_open {
-                        theme.accent
-                    } else {
-                        theme.border
-                    }))
-                    .bg(rgb(if self.timeline_open {
-                        0x18_28_3e
-                    } else {
-                        theme.panel
-                    }))
-                    .text_size(px(12.))
-                    .text_color(rgb(if self.timeline_open {
-                        0xff_ff_ff
-                    } else {
-                        theme.muted
-                    }))
-                    .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
-                    .child(icon_sm(
-                        TIMELINE_ICON,
-                        if self.timeline_open {
-                            0x38_bd_f8
-                        } else {
-                            theme.muted
-                        },
-                    ))
-                    .child("Timeline")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.timeline_open = !this.timeline_open;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("export-target")
-                    .cursor_pointer()
-                    .h(px(30.))
-                    .px(px(8.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(theme.border))
-                    .bg(rgb(theme.panel))
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.))
-                    .text_color(rgb(theme.muted))
-                    .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
-                    .child(self.export_target.label())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.export_target = this.export_target.next();
-                        this.settings.export_target = this.export_target;
-                        this.controls.notice =
-                            format!("Export target: {}", this.export_target.label());
-                        cx.notify();
-                    })),
-            )
-            .child(
-                row()
-                    .id("export-run")
-                    .cursor_pointer()
-                    .h(px(30.))
-                    .px(px(10.))
-                    .gap(px(5.))
-                    .rounded(px(8.))
-                    .bg(rgb(0x25_63_eb))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xff_ff_ff))
-                    .hover(|s| s.bg(rgb(0x3b_82_f6)))
-                    .child(icon_sm(EXPORT_ICON, 0xff_ff_ff))
-                    .child("Export")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.export_active_project();
                         cx.notify();
                     })),
             )
@@ -484,17 +468,63 @@ impl Editor {
                     })),
             )
             .child(
+                row()
+                    .flex_none()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .id("export-target")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .cursor_pointer()
+                            .h(px(28.))
+                            .px(px(7.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .bg(rgb(theme.panel))
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.muted))
+                            .whitespace_nowrap()
+                            .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
+                            .child(self.export_target.label())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_target = this.export_target.next();
+                                this.settings.export_target = this.export_target;
+                                this.controls.notice =
+                                    format!("Export target: {}", this.export_target.label());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        row()
+                            .id("export-run")
+                            .flex_none()
+                            .cursor_pointer()
+                            .h(px(28.))
+                            .px(px(9.))
+                            .gap(px(4.))
+                            .rounded(px(7.))
+                            .bg(rgb(0x25_63_eb))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xff_ff_ff))
+                            .whitespace_nowrap()
+                            .hover(|s| s.bg(rgb(0x3b_82_f6)))
+                            .child(icon_sm(EXPORT_ICON, 0xff_ff_ff))
+                            .child("Export")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_active_project();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
                 self.toolbar_btn("settings-btn", SETTINGS_ICON)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings_open = !this.settings_open;
                         this.open_modal = false;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                self.toolbar_btn("reset", RESET)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reset();
                         cx.notify();
                     })),
             )
@@ -506,92 +536,128 @@ impl Editor {
             )))
     }
 
-    fn activity_rail(&self, cx: &mut Context<Self>) -> Div {
-        let theme = self.workspace.palette;
-        let btn = |id: &'static str, svg_bytes: &'static [u8], tab: super::LeftTab| {
-            let active = self.panels && self.left_tab == tab;
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(36.))
-                .rounded_full()
-                .cursor_pointer()
-                .when(active, |s| {
-                    s.bg(rgb(0x28_28_30))
-                        .border_1()
-                        .border_color(rgb(0x3a_3a_46))
-                })
-                .when(!active, |s| s.hover(|s| s.bg(rgb(theme.bar))))
-                .child(icon(
-                    svg_bytes,
-                    if active { theme.text } else { theme.muted },
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.context_menu = None;
-                    if this.panels && this.left_tab == tab {
-                        this.panels = false;
-                    } else {
-                        this.left_tab = tab;
-                        this.panels = true;
-                    }
-                    cx.notify();
-                }))
-        };
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .flex_none()
-            .w(px(48.))
-            .my(px(10.))
-            .ml(px(10.))
-            .py(px(8.))
-            .gap(px(8.))
-            .rounded(px(16.))
-            .bg(rgb(theme.panel))
-            .border_1()
-            .border_color(rgb(theme.border))
-            .child(btn("rail-scene", LAYERS, super::LeftTab::Scene))
-            .child(btn("rail-assets", FOLDER, super::LeftTab::Assets))
-    }
-
+    #[allow(clippy::too_many_lines)]
     fn item(
         &self,
+        row_idx: usize,
         label: gpui::SharedString,
         selection: Selection,
         svg_bytes: &'static [u8],
+        icon_color: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.selection == Some(selection);
         let theme = self.workspace.palette;
+        let is_entity = matches!(selection, Selection::Entity(_));
         row()
-            .id(label.clone())
-            .mx(px(8.))
-            .px(px(10.))
-            .h(px(30.))
-            .rounded(px(8.))
+            .id(("entity-row", row_idx))
+            .mx(px(6.))
+            .px(px(8.))
+            .h(px(27.))
+            .gap(px(6.))
+            .rounded(px(6.))
             .cursor_pointer()
+            .overflow_hidden()
             .when(active, |s| {
                 s.bg(rgb(0x23_23_2a))
                     .border_1()
                     .border_color(rgb(0x32_32_3d))
                     .text_color(rgb(theme.text))
+                    .font_weight(FontWeight::MEDIUM)
             })
             .when(!active, |s| {
                 s.text_color(rgb(theme.muted))
                     .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
             })
-            .child(icon(
+            .child(icon_sm(
                 svg_bytes,
-                if active { 0x38_bd_f8 } else { theme.muted },
+                if active { 0x38_bd_f8 } else { icon_color },
             ))
-            .child(label)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.))
+                    .child(label),
+            )
+            .when(active && is_entity, |r| {
+                r.child(
+                    row()
+                        .flex_none()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .id(("row-focus", row_idx))
+                                .cursor_pointer()
+                                .rounded(px(4.))
+                                .px(px(4.))
+                                .py(px(1.))
+                                .text_size(px(10.))
+                                .text_color(rgb(theme.muted))
+                                .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                                .child("F")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_selected();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("row-dup", row_idx))
+                                .cursor_pointer()
+                                .rounded(px(4.))
+                                .px(px(4.))
+                                .py(px(1.))
+                                .text_size(px(10.))
+                                .text_color(rgb(theme.muted))
+                                .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                                .child("+")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.duplicate_selected();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("row-del", row_idx))
+                                .cursor_pointer()
+                                .rounded(px(4.))
+                                .px(px(4.))
+                                .py(px(1.))
+                                .text_size(px(10.))
+                                .text_color(rgb(0xf8_71_71))
+                                .hover(|s| s.bg(rgb(0x3a_18_20)))
+                                .child("×")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_selected_entity();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.cancel();
                 this.context_menu = None;
                 this.renaming_entity = None;
+                this.filtering_hierarchy = false;
+                this.timeline_focused = false;
                 this.selection = Some(selection);
                 cx.notify();
             }))
@@ -611,245 +677,173 @@ impl Editor {
             )
     }
 
-    fn assets_browser(&self, cx: &mut Context<Self>) -> Div {
+    #[allow(clippy::too_many_lines)]
+    fn browser(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .w(px(self.left))
-            .flex_none()
-            .bg(rgb(theme.chrome))
-            .py(px(6.))
-            .child(self.assets_header(cx))
-            .child(
-                div()
-                    .px(px(12.))
-                    .pb(px(6.))
-                    .text_size(px(11.))
-                    .text_color(rgb(theme.muted))
-                    .child("res://"),
-            );
-        if self.assets.is_empty() {
-            list = list.child(
-                div()
-                    .px(px(14.))
-                    .py(px(12.))
-                    .text_size(px(11.))
-                    .text_color(rgb(theme.muted))
-                    .child("Empty project. Click + Prefab, + Script, or + Dir."),
-            );
-        }
-        for (idx, asset) in self.assets.iter().enumerate() {
-            list = list.child(self.asset_row(idx, asset, cx));
-        }
-        list
-    }
+        let tree = ferrix_core::hierarchy::hierarchy_tree(&self.scene.world);
+        let filter_lower = self.hierarchy_filter.trim().to_ascii_lowercase();
+        let total_count = tree.len();
 
-    fn assets_header(&self, cx: &mut Context<Self>) -> Div {
-        let theme = self.workspace.palette;
-        row()
-            .h(px(36.))
-            .px(px(12.))
-            .justify_between()
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Assets"),
-            )
-            .child(
-                row()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .id("asset-new-folder")
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .px(px(6.))
-                            .py(px(2.))
-                            .bg(rgb(theme.bar))
-                            .border_1()
-                            .border_color(rgb(theme.border))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.text))
-                            .hover(|s| s.bg(rgb(theme.border)))
-                            .child("+ Dir")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.context_menu = None;
-                                this.create_new_folder();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("asset-new")
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .px(px(6.))
-                            .py(px(2.))
-                            .bg(rgb(theme.bar))
-                            .border_1()
-                            .border_color(rgb(theme.border))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.text))
-                            .hover(|s| s.bg(rgb(theme.border)))
-                            .child("+ Prefab")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.context_menu = None;
-                                this.create_new_asset();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("asset-new-script")
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .px(px(6.))
-                            .py(px(2.))
-                            .bg(rgb(theme.bar))
-                            .border_1()
-                            .border_color(rgb(theme.border))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.accent))
-                            .hover(|s| s.bg(rgb(theme.border)))
-                            .child("+ Script")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.context_menu = None;
-                                this.create_new_script();
-                                cx.notify();
-                            })),
-                    ),
-            )
-    }
-
-    fn asset_row(
-        &self,
-        idx: usize,
-        asset: &super::AssetEntry,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let theme = self.workspace.palette;
-        let active = self.selection == Some(Selection::Asset(idx));
-        let is_folder = asset.kind == super::AssetKind::Folder;
-        let svg_bytes = match asset.kind {
-            super::AssetKind::Folder => FOLDER,
-            super::AssetKind::Prefab => PREFAB_ICON,
-            super::AssetKind::Scene => SCENE_ICON,
-            super::AssetKind::Model => CUBE,
-            super::AssetKind::Audio => AUDIO_ICON,
-            super::AssetKind::Script => CODE_ICON,
-            _ => FILE,
-        };
-        let is_script = asset.kind == super::AssetKind::Script;
-        let is_doc = matches!(
-            asset.kind,
-            super::AssetKind::Scene | super::AssetKind::Prefab
-        );
-        let icon_color = if is_folder {
-            theme.accent
-        } else if is_script {
-            0x4a_de_80
-        } else if asset.kind == super::AssetKind::Prefab {
-            0xc0_84_fc
-        } else if asset.kind == super::AssetKind::Scene {
-            0x38_bd_f8
-        } else if asset.kind == super::AssetKind::Audio {
-            0xfb_bf_24
-        } else if active {
-            0x38_bd_f8
-        } else {
-            theme.muted
-        };
-        let is_expanded = is_folder && self.expanded_dirs.contains(&asset.path);
-        #[allow(clippy::cast_precision_loss)]
-        let indent = 8.0 + asset.depth as f32 * 14.0;
-        let entry_path = asset.path.clone();
-        row()
-            .id(("asset-row", idx))
-            .when(is_folder || is_script, gpui::Styled::cursor_pointer)
-            .when(!is_folder && !is_script, gpui::Styled::cursor_grab)
-            .h(px(28.))
-            .mx(px(6.))
-            .pl(px(indent))
-            .pr(px(8.))
-            .rounded(px(7.))
-            .when(active, |s| {
-                s.bg(rgb(0x23_23_2a))
-                    .text_color(rgb(theme.text))
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .when(!active, |s| {
-                s.text_color(rgb(theme.muted))
-                    .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
-            })
-            .when(is_folder, |s| {
-                s.child(icon(
-                    if is_expanded {
+        let mut list = div().flex().flex_col().flex_none().pb(px(8.)).child(
+            row()
+                .id("root")
+                .cursor_pointer()
+                .px(px(10.))
+                .h(px(28.))
+                .gap(px(5.))
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text))
+                .child(icon_sm(
+                    if self.expanded {
                         CHEVRON_DOWN
                     } else {
                         CHEVRON_RIGHT
                     },
                     theme.muted,
                 ))
-            })
-            .child(icon(svg_bytes, icon_color))
-            .child(gpui::SharedString::from(asset.name.clone()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.cancel();
-                    this.context_menu = None;
-                    this.renaming_entity = None;
-                    if is_folder {
-                        this.toggle_asset_folder(entry_path.clone());
-                    } else if is_script {
-                        this.selection = Some(Selection::Asset(idx));
-                        this.open_in_code_editor(&entry_path);
-                    } else if is_doc {
-                        this.selection = Some(Selection::Asset(idx));
-                        this.open_scene_or_prefab_path(&entry_path);
-                    } else {
-                        this.selection = Some(Selection::Asset(idx));
-                        this.dragging_asset = Some((idx, e.position));
-                    }
+                .child(icon_sm(LAYERS, 0x38_bd_f8))
+                .child(self.project_name.clone())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.expanded = !this.expanded;
                     cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.selection = Some(Selection::Asset(idx));
-                    this.context_menu = Some(super::ContextMenu {
-                        position: e.position,
-                        target: super::ContextTarget::Asset(idx),
-                    });
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-    }
+                })),
+        );
 
-    #[allow(clippy::too_many_lines)]
-    fn browser(&self, cx: &mut Context<Self>) -> Div {
-        if self.left_tab == super::LeftTab::Assets {
-            return self.assets_browser(cx);
+        if self.expanded {
+            for (row_idx, (entity, depth)) in tree.into_iter().enumerate() {
+                let raw_name = self
+                    .scene
+                    .world
+                    .get::<Name>(entity)
+                    .map_or_else(|| "Entity".to_owned(), |n| n.0.clone());
+                if !filter_lower.is_empty()
+                    && !raw_name.to_ascii_lowercase().contains(&filter_lower)
+                {
+                    continue;
+                }
+                let label = if depth > 0 {
+                    gpui::SharedString::from(format!("└ {raw_name}"))
+                } else {
+                    gpui::SharedString::from(raw_name)
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let indent = 8. + (depth.min(6) as f32) * 12.;
+                let (entity_icon, icon_color) =
+                    if self.scene.world.get::<super::PointLight>(entity).is_some() {
+                        (LIGHT_ICON, 0xfb_bf_24)
+                    } else if self
+                        .scene
+                        .world
+                        .get::<ferrix_audio::Emitter>(entity)
+                        .is_some()
+                    {
+                        (AUDIO_ICON, 0x34_d3_99)
+                    } else if self
+                        .scene
+                        .world
+                        .get::<ferrix_nav::NavAgent>(entity)
+                        .is_some()
+                    {
+                        (NAV_ICON, 0xa7_8b_fa)
+                    } else if self.scene.cube == Some(entity)
+                        || self
+                            .scene
+                            .world
+                            .get::<ferrix_render::scene::MeshAsset>(entity)
+                            .is_some()
+                    {
+                        (CUBE, theme.muted)
+                    } else {
+                        (AXES, theme.muted)
+                    };
+                list = list.child(div().pl(px(indent)).child(self.item(
+                    row_idx,
+                    label,
+                    Selection::Entity(entity),
+                    entity_icon,
+                    icon_color,
+                    cx,
+                )));
+            }
         }
-        let theme = self.workspace.palette;
-        let container = div()
+
+        let filter_bar = row()
+            .id("hierarchy-filter")
+            .cursor_text()
+            .mx(px(8.))
+            .mb(px(6.))
+            .px(px(8.))
+            .h(px(26.))
+            .gap(px(5.))
+            .rounded(px(7.))
+            .bg(rgb(theme.chrome))
+            .border_1()
+            .border_color(rgb(if self.filtering_hierarchy {
+                theme.accent
+            } else {
+                theme.border
+            }))
+            .text_size(px(11.))
+            .child(icon_sm(SEARCH_ICON, theme.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(rgb(if self.hierarchy_filter.is_empty() {
+                        theme.muted
+                    } else {
+                        theme.text
+                    }))
+                    .child(if self.filtering_hierarchy {
+                        format!("{}|", self.hierarchy_filter)
+                    } else if self.hierarchy_filter.is_empty() {
+                        "Filter entities…".to_owned()
+                    } else {
+                        self.hierarchy_filter.clone()
+                    }),
+            )
+            .when(!self.hierarchy_filter.is_empty(), |r| {
+                r.child(
+                    div()
+                        .id("hierarchy-filter-clear")
+                        .cursor_pointer()
+                        .px(px(3.))
+                        .rounded(px(4.))
+                        .text_size(px(10.))
+                        .text_color(rgb(theme.muted))
+                        .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
+                        .child("×")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.hierarchy_filter.clear();
+                            this.filtering_hierarchy = false;
+                            cx.notify();
+                        })),
+                )
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.filtering_hierarchy = true;
+                this.timeline_focused = false;
+                cx.notify();
+            }));
+
+        div()
             .flex()
             .flex_col()
             .w(px(self.left))
             .flex_none()
-            .bg(rgb(theme.chrome))
-            .py(px(6.));
-
-        let mut objects: Vec<_> = self.scene.world.query::<SceneId>().collect();
-        objects.sort_by_key(|(_, id)| **id);
-        let mut scene = div()
-            .flex()
-            .flex_col()
-            .flex_1()
+            .rounded(px(12.))
+            .overflow_hidden()
+            .bg(rgb(theme.panel))
+            .border_1()
+            .border_color(rgb(theme.border))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
@@ -862,21 +856,36 @@ impl Editor {
             )
             .child(
                 row()
-                    .h(px(36.))
-                    .px(px(14.))
+                    .h(px(34.))
+                    .px(px(12.))
+                    .flex_none()
                     .justify_between()
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Scene"),
+                        row()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Hierarchy"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(theme.bar))
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(total_count.to_string()),
+                            ),
                     )
                     .child(
                         div()
                             .id("scene-add-entity")
                             .cursor_pointer()
                             .rounded(px(6.))
-                            .px(px(8.))
+                            .px(px(7.))
                             .py(px(2.))
                             .bg(rgb(theme.bar))
                             .border_1()
@@ -892,78 +901,15 @@ impl Editor {
                             })),
                     ),
             )
+            .child(filter_bar)
             .child(
-                row()
-                    .id("root")
-                    .cursor_pointer()
-                    .px(px(14.))
-                    .h(px(32.))
-                    .child(icon(
-                        if self.expanded {
-                            CHEVRON_DOWN
-                        } else {
-                            CHEVRON_RIGHT
-                        },
-                        theme.muted,
-                    ))
-                    .child(self.project_name.clone())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.expanded = !this.expanded;
-                        cx.notify();
-                    })),
-            );
-        if self.expanded {
-            let _ = objects;
-            let tree = ferrix_core::hierarchy::hierarchy_tree(&self.scene.world);
-            for (entity, depth) in tree {
-                let raw_name = self
-                    .scene
-                    .world
-                    .get::<Name>(entity)
-                    .map_or_else(|| "Entity".to_owned(), |n| n.0.clone());
-                let label = if depth > 0 {
-                    gpui::SharedString::from(format!("└ {raw_name}"))
-                } else {
-                    gpui::SharedString::from(raw_name)
-                };
-                #[allow(clippy::cast_precision_loss)]
-                let indent = 14. + (depth.min(6) as f32) * 14.;
-                let entity_icon = if self.scene.world.get::<super::PointLight>(entity).is_some() {
-                    LIGHT_ICON
-                } else if self
-                    .scene
-                    .world
-                    .get::<ferrix_audio::Emitter>(entity)
-                    .is_some()
-                {
-                    AUDIO_ICON
-                } else if self
-                    .scene
-                    .world
-                    .get::<ferrix_nav::NavAgent>(entity)
-                    .is_some()
-                {
-                    NAV_ICON
-                } else if self.scene.cube == Some(entity)
-                    || self
-                        .scene
-                        .world
-                        .get::<ferrix_render::scene::MeshAsset>(entity)
-                        .is_some()
-                {
-                    CUBE
-                } else {
-                    AXES
-                };
-                scene = scene.child(div().pl(px(indent)).child(self.item(
-                    label,
-                    Selection::Entity(entity),
-                    entity_icon,
-                    cx,
-                )));
-            }
-        }
-        container.child(scene)
+                div()
+                    .id("hierarchy-tree")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
     }
 
     fn menu_item(
@@ -1051,10 +997,14 @@ impl Editor {
 
     #[allow(clippy::too_many_lines)]
     fn context_menu_overlay(&self, menu: &super::ContextMenu, cx: &mut Context<Self>) -> Div {
+        let win_w = f32::from(self.window_size.width).max(300.);
+        let win_h = f32::from(self.window_size.height).max(300.);
+        let pos_x = f32::from(menu.position.x).clamp(8., (win_w - 196.).max(8.));
+        let pos_y = f32::from(menu.position.y).clamp(8., (win_h - 240.).max(8.));
         let mut box_el = div()
             .absolute()
-            .left(menu.position.x)
-            .top(menu.position.y)
+            .left(px(pos_x))
+            .top(px(pos_y))
             .w(px(184.))
             .p(px(5.))
             .rounded(px(10.))
@@ -1173,15 +1123,76 @@ impl Editor {
             )
             .child(box_el)
     }
+    fn section_header(
+        &self,
+        key: &'static str,
+        label: &'static str,
+        icon_bytes: Option<&'static [u8]>,
+        active_dot: bool,
+        trailing: Option<Div>,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let theme = self.workspace.palette;
+        let open = self.is_section_open(key);
+        row()
+            .id(key)
+            .cursor_pointer()
+            .h(px(34.))
+            .px(px(12.))
+            .gap(px(6.))
+            .flex_none()
+            .bg(rgb(theme.panel))
+            .border_t_1()
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .hover(|s| s.bg(rgb(theme.bar)))
+            .justify_between()
+            .child(
+                row()
+                    .gap(px(5.))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(icon_sm(
+                        if open { CHEVRON_DOWN } else { CHEVRON_RIGHT },
+                        theme.muted,
+                    ))
+                    .when_some(icon_bytes, |r, bytes| r.child(icon_sm(bytes, theme.muted)))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text))
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
+                    .when(active_dot, |r| {
+                        r.child(div().size(px(5.)).rounded_full().bg(rgb(theme.accent)))
+                    }),
+            )
+            .when_some(trailing, |r, el| {
+                r.child(
+                    div()
+                        .flex_none()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .child(el),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_inspector_section(key);
+                cx.notify();
+            }))
+    }
+
     fn inspector(&self, cx: &mut Context<Self>) -> Div {
         let mut panel = div()
             .flex()
             .flex_col()
             .w(px(self.right))
             .flex_none()
-            .my(px(10.))
-            .mr(px(10.))
-            .rounded(px(14.))
+            .rounded(px(12.))
             .overflow_hidden()
             .bg(rgb(self.workspace.palette.panel))
             .border_1()
@@ -1365,6 +1376,7 @@ impl Editor {
                     .id("source")
                     .overflow_y_scroll()
                     .flex_1()
+                    .min_h_0()
                     .p(px(12.))
                     .text_size(px(11.))
                     .text_color(rgb(theme.muted))
@@ -1426,21 +1438,27 @@ impl Editor {
             )));
         }
         if let Some(t) = world.get::<Transform>(id) {
-            panel = panel.child(
-                line(theme)
-                    .child(icon(AXES, theme.muted))
-                    .child("Transform"),
-            );
-            let (x, y, z) = t.rotation.to_euler(glam::EulerRot::XYZ);
-            for ((tool, ids), (label, values)) in Tool::ALL.into_iter().zip(FIELD_IDS).zip([
-                ("Position", t.translation.to_array()),
-                (
-                    "Rotation (deg)",
-                    [x.to_degrees(), y.to_degrees(), z.to_degrees()],
-                ),
-                ("Scale", t.scale.to_array()),
-            ]) {
-                panel = panel.child(transform_row(self, cx, tool, label, ids, values));
+            panel = panel.child(self.section_header(
+                "transform",
+                "Transform",
+                Some(AXES),
+                false,
+                None,
+                cx,
+            ));
+            if self.is_section_open("transform") {
+                let (x, y, z) = t.rotation.to_euler(glam::EulerRot::XYZ);
+                for ((tool, ids), (label, values)) in Tool::ALL.into_iter().zip(FIELD_IDS).zip([
+                    ("Position", t.translation.to_array()),
+                    (
+                        "Rotation (deg)",
+                        [x.to_degrees(), y.to_degrees(), z.to_degrees()],
+                    ),
+                    ("Scale", t.scale.to_array()),
+                ]) {
+                    panel = panel.child(transform_row(self, cx, tool, label, ids, values));
+                }
+                panel = panel.child(div().h(px(6.)));
             }
         }
         panel
@@ -1514,28 +1532,37 @@ impl Editor {
                 }))
         };
         let plugin_count = ferrix_hub::list_installed_plugins(&self.project_root).len();
-        div()
-            .flex()
-            .flex_col()
-            .pt(px(8.))
-            .child(
-                line(theme).justify_between().child("B-Rep Modeling").child(
+        let open = self.is_section_open("bmesh");
+        let mut sec = div().flex().flex_col().child(
+            self.section_header(
+                "bmesh",
+                "B-Rep Modeling",
+                Some(CUBE),
+                plugin_count > 0,
+                Some(
                     div()
                         .text_size(px(10.))
                         .text_color(rgb(theme.muted))
-                        .child(format!("{plugin_count} WASM plugins")),
+                        .child(format!("{plugin_count} WASM")),
                 ),
-            )
-            .child(
-                row()
+                cx,
+            ),
+        );
+        if open {
+            sec = sec.child(
+                div()
+                    .flex()
+                    .flex_wrap()
                     .gap(px(4.))
-                    .px(px(14.))
-                    .pt(px(6.))
+                    .px(px(12.))
+                    .py(px(8.))
                     .child(btn("bm-subd", "Subdiv", BMeshAction::Subdivide))
                     .child(btn("bm-mir", "Mirror X", BMeshAction::MirrorX))
                     .child(btn("bm-uv", "UV", BMeshAction::UnwrapUv))
                     .child(btn("bm-usda", ".usda", BMeshAction::ExportUsda)),
-            )
+            );
+        }
+        sec
     }
 
     fn inspect_nav_agent(&self, id: ferrix_core::Entity, cx: &mut Context<Self>) -> Div {
@@ -1558,26 +1585,31 @@ impl Editor {
                     cx.notify();
                 }))
         };
-        let mut panel = div().flex().flex_col().pt(px(8.)).child(
-            line(theme)
-                .justify_between()
-                .child("NavMesh AI")
-                .child(button(
-                    "nav-toggle",
-                    if agent.is_some() {
-                        "Remove".into()
-                    } else {
-                        "+ NavAgent".into()
-                    },
-                    NavAction::Toggle,
-                )),
-        );
-        if let Some(a) = agent {
+        let open = self.is_section_open("nav");
+        let mut panel = div().flex().flex_col().child(self.section_header(
+            "nav",
+            "NavMesh AI",
+            Some(NAV_ICON),
+            agent.is_some(),
+            Some(div().child(button(
+                "nav-toggle",
+                if agent.is_some() {
+                    "Remove".into()
+                } else {
+                    "+ Add".into()
+                },
+                NavAction::Toggle,
+            ))),
+            cx,
+        ));
+        if open && let Some(a) = agent {
             panel = panel.child(
-                row()
+                div()
+                    .flex()
+                    .flex_wrap()
                     .gap(px(4.))
-                    .px(px(14.))
-                    .pt(px(6.))
+                    .px(px(12.))
+                    .py(px(8.))
                     .child(button(
                         "nav-chase",
                         if a.chase_player { "Chase" } else { "Target" }.into(),
@@ -1600,10 +1632,22 @@ impl Editor {
 
     fn inspect_animation(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
-        div().flex().flex_col().pt(px(8.)).child(
-            line(theme).justify_between().child("Animation").child(
+        let open = self.is_section_open("anim");
+        let timeline_active = self.bottom_open && self.bottom_tab == super::BottomTab::Timeline;
+        let mut sec = div().flex().flex_col().child(self.section_header(
+            "anim",
+            "Animation",
+            Some(TIMELINE_ICON),
+            !self.anim_editor.clip.tracks.is_empty(),
+            None,
+            cx,
+        ));
+        if open {
+            sec = sec.child(
                 row()
                     .gap(px(4.))
+                    .px(px(12.))
+                    .py(px(8.))
                     .child(
                         div()
                             .id("insp-anim-key")
@@ -1616,7 +1660,7 @@ impl Editor {
                             .hover(|s| s.bg(rgb(theme.border)))
                             .child("+ Key")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.timeline_open = true;
+                                this.open_timeline_dock();
                                 this.anim_capture_selected_key();
                                 cx.notify();
                             })),
@@ -1631,21 +1675,15 @@ impl Editor {
                             .bg(rgb(theme.bar))
                             .text_size(px(11.))
                             .hover(|s| s.bg(rgb(theme.border)))
-                            .child(if self.timeline_open {
-                                "Hide"
-                            } else {
-                                "Timeline"
-                            })
+                            .child(if timeline_active { "Hide" } else { "Timeline" })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.timeline_open = !this.timeline_open;
-                                if this.timeline_open {
-                                    this.anim_sync_from_scene();
-                                }
+                                this.toggle_timeline_dock();
                                 cx.notify();
                             })),
                     ),
-            ),
-        )
+            );
+        }
+        sec
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1671,35 +1709,42 @@ impl Editor {
                     cx.notify();
                 }))
         };
-        let mut panel = div().flex().flex_col().pt(px(8.)).child(
-            line(theme)
-                .justify_between()
-                .child("Spatial audio")
-                .child(button(
-                    "audio-file",
-                    if clip.is_some() {
-                        "Next clip"
-                    } else {
-                        "+ Clip"
-                    }
-                    .into(),
-                    AudioAction::File,
-                )),
-        );
+        let open = self.is_section_open("audio");
+        let mut panel = div().flex().flex_col().child(self.section_header(
+            "audio",
+            "Spatial Audio",
+            Some(AUDIO_ICON),
+            clip.is_some() || zone.is_some(),
+            Some(div().child(button(
+                "audio-file",
+                if clip.is_some() {
+                    "Next".into()
+                } else {
+                    "+ Clip".into()
+                },
+                AudioAction::File,
+            ))),
+            cx,
+        ));
+        if !open {
+            return panel;
+        }
         if let Some(c) = clip {
             panel = panel
                 .child(
                     div()
-                        .px(px(14.))
+                        .px(px(12.))
                         .pt(px(6.))
                         .text_size(px(11.))
                         .text_color(rgb(theme.muted))
                         .child(c.file.display().to_string()),
                 )
                 .child(
-                    row()
+                    div()
+                        .flex()
+                        .flex_wrap()
                         .gap(px(4.))
-                        .px(px(14.))
+                        .px(px(12.))
                         .pt(px(6.))
                         .child(button(
                             "audio-auto",
@@ -1714,9 +1759,11 @@ impl Editor {
                         .child(button("audio-remove", "Remove".into(), AudioAction::Remove)),
                 )
                 .child(
-                    row()
+                    div()
+                        .flex()
+                        .flex_wrap()
                         .gap(px(4.))
-                        .px(px(14.))
+                        .px(px(12.))
                         .pt(px(6.))
                         .child(button(
                             "audio-volume",
@@ -1731,10 +1778,12 @@ impl Editor {
                 );
         }
         panel.child(
-            row()
+            div()
+                .flex()
+                .flex_wrap()
                 .gap(px(4.))
-                .px(px(14.))
-                .pt(px(6.))
+                .px(px(12.))
+                .py(px(8.))
                 .child(button(
                     "reverb-toggle",
                     if zone.is_some() {
@@ -1783,19 +1832,27 @@ impl Editor {
                     cx.notify();
                 }))
         };
-        let mut panel = div().flex().flex_col().pt(px(8.)).child(
-            line(theme).justify_between().child("Physics").child(button(
+        let open = self.is_section_open("physics");
+        let mut panel = div().flex().flex_col().child(self.section_header(
+            "physics",
+            "Physics",
+            None,
+            body.is_some(),
+            Some(div().child(button(
                 "motion",
                 body.map_or_else(|| "Auto".into(), |b| format!("{:?}", b.motion)),
                 Action::Motion,
-            )),
-        );
-        if let Some(b) = body.filter(|b| b.motion != Motion::Disabled) {
+            ))),
+            cx,
+        ));
+        if open && let Some(b) = body.filter(|b| b.motion != Motion::Disabled) {
             panel = panel.child(
-                row()
-                    .px(px(14.))
-                    .pt(px(6.))
-                    .gap(px(5.))
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .px(px(12.))
+                    .pt(px(8.))
+                    .gap(px(4.))
                     .child(button("collider", format!("{:?}", b.shape), Action::Shape))
                     .child(button(
                         "sensor",
@@ -1804,10 +1861,12 @@ impl Editor {
                     )),
             );
             panel = panel.child(
-                row()
-                    .px(px(14.))
-                    .pt(px(6.))
-                    .gap(px(5.))
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .gap(px(4.))
                     .child(button(
                         "joint-target",
                         joint.map_or_else(|| "+ Joint".into(), |j| format!("Target {}", j.target)),
@@ -1886,18 +1945,34 @@ impl Editor {
                     })),
             );
         }
-        div()
-            .flex()
-            .flex_col()
-            .child(line(theme).child(icon(CUBE, theme.muted)).child("Material"))
+        let open = self.is_section_open("material");
+        let mut sec = div().flex().flex_col().child(self.section_header(
+            "material",
+            "Material",
+            Some(CUBE),
+            mesh.is_some() || self.material_preview.enabled,
+            None,
+            cx,
+        ));
+        if !open {
+            return sec;
+        }
+        sec = sec
             .when_some(mesh, |s, m| {
-                s.child(line(theme).child(m.file.display().to_string()))
+                s.child(
+                    div()
+                        .px(px(12.))
+                        .pt(px(6.))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.muted))
+                        .child(m.file.display().to_string()),
+                )
             })
             .child(shapes)
             .child(swatches)
             .child(
                 row()
-                    .px(px(14.))
+                    .px(px(12.))
                     .pt(px(8.))
                     .justify_between()
                     .child(
@@ -1942,9 +2017,11 @@ impl Editor {
                     ),
             )
             .child(
-                row()
-                    .px(px(14.))
-                    .pt(px(8.))
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .px(px(12.))
+                    .py(px(8.))
                     .gap(px(4.))
                     .child(
                         div()
@@ -1954,6 +2031,7 @@ impl Editor {
                             .px(px(7.))
                             .py(px(3.))
                             .text_size(px(10.))
+                            .whitespace_nowrap()
                             .when(self.material_preview.enabled, |s| {
                                 s.bg(rgb(theme.accent))
                                     .text_color(rgb(0xff_ff_ff))
@@ -1965,9 +2043,9 @@ impl Editor {
                                     .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
                             })
                             .child(if self.material_preview.enabled {
-                                "WGSL Preview: On"
+                                "WGSL: On"
                             } else {
-                                "WGSL Preview: Off"
+                                "WGSL: Off"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_material_preview();
@@ -1984,6 +2062,7 @@ impl Editor {
                             .bg(rgb(theme.bar))
                             .text_size(px(10.))
                             .text_color(rgb(theme.text))
+                            .whitespace_nowrap()
                             .hover(|s| s.bg(rgb(theme.border)))
                             .child(self.material_preview.target.label())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2001,6 +2080,7 @@ impl Editor {
                             .bg(rgb(theme.bar))
                             .text_size(px(10.))
                             .text_color(rgb(theme.muted))
+                            .whitespace_nowrap()
                             .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
                             .child("Graph")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2017,46 +2097,57 @@ impl Editor {
                     let has_err = self.material_preview.last_error.is_some();
                     s.child(
                         div()
-                            .px(px(14.))
-                            .pt(px(4.))
+                            .px(px(12.))
+                            .pb(px(6.))
                             .text_size(px(10.))
                             .text_color(rgb(if has_err { 0xf8_71_71 } else { theme.muted }))
                             .child(self.material_preview.status_text()),
                     )
                 },
-            )
+            );
+        sec
     }
 
     fn inspect_light(&self, id: ferrix_core::Entity, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
         let light = self.scene.world.get::<super::PointLight>(id).copied();
-        let mut sec = div().flex().flex_col().pt(px(8.)).child(
-            line(theme).justify_between().child("Point Light").child(
-                div()
-                    .id("insp-light-toggle")
-                    .cursor_pointer()
-                    .rounded(px(5.))
-                    .px(px(7.))
-                    .py(px(2.))
-                    .bg(rgb(theme.bar))
-                    .text_size(px(10.))
-                    .text_color(rgb(if light.is_some() {
-                        0xf8_71_71
-                    } else {
-                        theme.accent
-                    }))
-                    .child(if light.is_some() { "Remove" } else { "+ Add" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_selected_light();
-                        cx.notify();
-                    })),
+        let open = self.is_section_open("light");
+        let mut sec = div().flex().flex_col().child(
+            self.section_header(
+                "light",
+                "Point Light",
+                Some(LIGHT_ICON),
+                light.is_some(),
+                Some(
+                    div().child(
+                        div()
+                            .id("insp-light-toggle")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .bg(rgb(theme.bar))
+                            .text_size(px(10.))
+                            .text_color(rgb(if light.is_some() {
+                                0xf8_71_71
+                            } else {
+                                theme.accent
+                            }))
+                            .child(if light.is_some() { "Remove" } else { "+ Add" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_selected_light();
+                                cx.notify();
+                            })),
+                    ),
+                ),
+                cx,
             ),
         );
-        if let Some(l) = light {
+        if open && let Some(l) = light {
             sec = sec.child(
                 row()
-                    .px(px(14.))
-                    .pt(px(6.))
+                    .px(px(12.))
+                    .py(px(8.))
                     .justify_between()
                     .child(
                         div()
@@ -2107,28 +2198,41 @@ impl Editor {
     fn inspect_script(&self, id: ferrix_core::Entity, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
         let script = self.scene.world.get::<super::Script>(id).cloned();
-        let mut sec = div().flex().flex_col().pt(px(8.)).child(
-            line(theme).justify_between().child("Script").child(
-                div()
-                    .id("insp-script-toggle")
-                    .cursor_pointer()
-                    .rounded(px(5.))
-                    .px(px(7.))
-                    .py(px(2.))
-                    .bg(rgb(theme.bar))
-                    .text_size(px(10.))
-                    .text_color(rgb(if script.is_some() {
-                        0xf8_71_71
-                    } else {
-                        theme.accent
-                    }))
-                    .child(if script.is_some() { "Remove" } else { "+ Add" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_selected_script();
-                        cx.notify();
-                    })),
+        let open = self.is_section_open("script");
+        let mut sec = div().flex().flex_col().child(
+            self.section_header(
+                "script",
+                "Script",
+                Some(CODE_ICON),
+                script.is_some(),
+                Some(
+                    div().child(
+                        div()
+                            .id("insp-script-toggle")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .bg(rgb(theme.bar))
+                            .text_size(px(10.))
+                            .text_color(rgb(if script.is_some() {
+                                0xf8_71_71
+                            } else {
+                                theme.accent
+                            }))
+                            .child(if script.is_some() { "Remove" } else { "+ Add" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_selected_script();
+                                cx.notify();
+                            })),
+                    ),
+                ),
+                cx,
             ),
         );
+        if !open {
+            return sec;
+        }
         if let Some(sc) = script {
             let mut pills = div().flex().flex_wrap().gap(px(4.)).px(px(14.)).pt(px(6.));
             for (i, kind) in super::ScriptKind::ALL.into_iter().enumerate() {
@@ -2264,6 +2368,17 @@ impl Editor {
     }
 
     fn viewport_surface(&self, view: Div) -> Div {
+        let bounds_cell = std::rc::Rc::clone(&self.viewport_bounds);
+        let tracker = gpui::canvas(
+            move |bounds, _, _| {
+                bounds_cell.set(Some(bounds));
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+        let view = view.child(tracker);
         if let Some(message) = &self.error {
             view.child(div().p(px(20.)).child(message.clone()))
         } else if let Some(display) = &self.display {
@@ -2289,28 +2404,55 @@ impl Editor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn viewport_header(&self, cx: &mut Context<Self>) -> Div {
-        let accent = self.workspace.palette.accent;
-        let border = self.workspace.palette.border;
-        let muted = self.workspace.palette.muted;
+        let theme = self.workspace.palette;
+        let accent = theme.accent;
+        let border = theme.border;
+        let muted = theme.muted;
+        let frame_btn = div()
+            .id("frame-selected")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .cursor_pointer()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(0x0c_0e_12))
+            .px(px(7.))
+            .py(px(3.))
+            .text_size(px(11.))
+            .text_color(rgb(muted))
+            .whitespace_nowrap()
+            .hover(|s| s.bg(rgb(border)).text_color(rgb(theme.text)))
+            .child(icon_sm(FRAME_ICON, muted))
+            .child("Frame")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.focus_selected();
+                cx.notify();
+            }));
         let fly_btn = div()
             .id("fly-cam-toggle")
+            .flex_none()
             .cursor_pointer()
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(if self.fly_mode { 0x1f_46_40 } else { border }))
-            .px(px(10.))
+            .px(px(7.))
             .py(px(3.))
-            .text_size(px(12.))
+            .text_size(px(11.))
+            .whitespace_nowrap()
             .when(self.fly_mode, |s| {
                 s.bg(rgb(0x13_26_24)).text_color(rgb(accent))
             })
             .when(!self.fly_mode, |s| {
                 s.bg(rgb(0x0c_0e_12))
                     .text_color(rgb(muted))
-                    .hover(|s| s.bg(rgb(border)))
+                    .hover(|s| s.bg(rgb(border)).text_color(rgb(theme.text)))
             })
-            .child("Fly Cam")
+            .child("Fly")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.fly_mode = !this.fly_mode;
                 if !this.fly_mode {
@@ -2319,7 +2461,16 @@ impl Editor {
                 }
                 cx.notify();
             }));
-        let mut header = line(self.workspace.palette).child(icon(CUBE, accent));
+        let mut header = row()
+            .h(px(36.))
+            .px(px(10.))
+            .gap(px(6.))
+            .flex_none()
+            .overflow_hidden()
+            .bg(rgb(theme.panel))
+            .border_b_1()
+            .border_color(rgb(border))
+            .child(div().flex_none().child(icon_sm(CUBE, accent)));
         header = if self.code_mode {
             header.child(self.code_toolbar(cx))
         } else if self.canvas_mode {
@@ -2327,27 +2478,38 @@ impl Editor {
         } else if self.material_mode {
             header.child(self.material_toolbar(cx))
         } else if self.dcc.is_active() {
-            header.child(self.dcc_mode_strip(cx)).child(fly_btn)
+            header
+                .child(self.dcc_mode_strip(cx))
+                .child(frame_btn)
+                .child(fly_btn)
         } else {
             header
                 .child(self.dcc_mode_strip(cx))
                 .child(self.tools(cx))
+                .child(frame_btn)
                 .child(fly_btn)
         };
-        header.child(spacer()).when(self.extent.x > 520., |s| {
-            s.child(div().text_color(rgb(muted)).child(if self.code_mode {
-                "Ferrix Script (.fx)"
-            } else if self.canvas_mode {
-                "UI Artboard 640×360"
-            } else if self.material_mode {
-                "PBR Material Graph"
-            } else if self.dcc.is_active() {
-                self.dcc.mode.label()
-            } else if self.fly_mode {
-                "Fly Camera"
-            } else {
-                "Perspective"
-            }))
+        header.child(spacer()).when(self.extent.x > 680., |s| {
+            s.child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(rgb(muted))
+                    .whitespace_nowrap()
+                    .child(if self.code_mode {
+                        "Ferrix Script (.fx)"
+                    } else if self.canvas_mode {
+                        "UI Artboard 640×360"
+                    } else if self.material_mode {
+                        "PBR Material Graph"
+                    } else if self.dcc.is_active() {
+                        self.dcc.mode.label()
+                    } else if self.fly_mode {
+                        "Fly Camera"
+                    } else {
+                        "Perspective"
+                    }),
+            )
         })
     }
 
@@ -2399,6 +2561,8 @@ impl Editor {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    this.timeline_focused = false;
+                    this.filtering_hierarchy = false;
                     if e.modifiers.alt {
                         this.controls.hover = None;
                         this.orbit_drag = Some(e.position);
@@ -2485,9 +2649,8 @@ impl Editor {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .my(px(10.))
-            .mx(px(6.))
-            .rounded(px(14.))
+            .min_h_0()
+            .rounded(px(12.))
             .overflow_hidden()
             .bg(rgb(self.workspace.palette.panel))
             .border_1()
@@ -2507,14 +2670,7 @@ impl Editor {
     #[allow(clippy::too_many_lines)]
     fn scene_tab_bar(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.workspace.palette;
-        let mut bar = row()
-            .flex_none()
-            .h(px(32.))
-            .px(px(8.))
-            .gap(px(4.))
-            .bg(rgb(theme.chrome))
-            .border_b_1()
-            .border_color(rgb(theme.border));
+        let mut tabs = row().flex_1().min_w_0().overflow_hidden().gap(px(4.));
 
         for (i, tab) in self.scene_tabs.iter().enumerate() {
             let active = i == self.active_tab;
@@ -2533,14 +2689,16 @@ impl Editor {
                 tab.title.clone()
             };
             let can_close = self.scene_tabs.len() > 1;
-            bar = bar.child(
+            tabs = tabs.child(
                 row()
                     .id(("scene-tab", i))
+                    .flex_none()
                     .cursor_pointer()
-                    .h(px(24.))
+                    .h(px(22.))
                     .px(px(8.))
                     .gap(px(5.))
                     .rounded(px(6.))
+                    .whitespace_nowrap()
                     .when(active, |s| {
                         s.bg(rgb(theme.panel))
                             .border_1()
@@ -2578,11 +2736,12 @@ impl Editor {
             );
         }
 
-        bar.child(
+        tabs = tabs.child(
             div()
                 .id("scene-tab-new")
+                .flex_none()
                 .cursor_pointer()
-                .p(px(4.))
+                .p(px(3.))
                 .rounded(px(5.))
                 .hover(|s| s.bg(rgb(theme.bar)))
                 .child(icon_sm(PLUS_ICON, theme.muted))
@@ -2590,27 +2749,39 @@ impl Editor {
                     this.new_scene_tab();
                     cx.notify();
                 })),
-        )
-        .child(spacer())
-        .child(
-            row()
-                .id("scene-tab-prefab")
-                .cursor_pointer()
-                .h(px(22.))
-                .px(px(7.))
-                .gap(px(4.))
-                .rounded(px(5.))
-                .bg(rgb(theme.bar))
-                .text_size(px(10.))
-                .text_color(rgb(0xc0_84_fc))
-                .hover(|s| s.bg(rgb(theme.border)))
-                .child(icon_sm(PREFAB_ICON, 0xc0_84_fc))
-                .child("Save Prefab")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.save_selected_as_prefab();
-                    cx.notify();
-                })),
-        )
+        );
+
+        row()
+            .flex_none()
+            .h(px(30.))
+            .px(px(8.))
+            .gap(px(6.))
+            .overflow_hidden()
+            .bg(rgb(theme.chrome))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(tabs)
+            .child(
+                row()
+                    .id("scene-tab-prefab")
+                    .flex_none()
+                    .cursor_pointer()
+                    .h(px(22.))
+                    .px(px(7.))
+                    .gap(px(4.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme.bar))
+                    .text_size(px(10.))
+                    .text_color(rgb(0xc0_84_fc))
+                    .whitespace_nowrap()
+                    .hover(|s| s.bg(rgb(theme.border)))
+                    .child(icon_sm(PREFAB_ICON, 0xc0_84_fc))
+                    .child("Save Prefab")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.save_selected_as_prefab();
+                        cx.notify();
+                    })),
+            )
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2738,6 +2909,13 @@ impl Editor {
             .items_center()
             .justify_center()
             .bg(gpui::rgba(0x00_00_00_99))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.open_modal = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .w(px(460.))
@@ -2749,6 +2927,10 @@ impl Editor {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
                     .child(
                         row()
                             .justify_between()
@@ -2774,7 +2956,13 @@ impl Editor {
                                     })),
                             ),
                     )
-                    .child(list)
+                    .child(
+                        div()
+                            .id("open-doc-list")
+                            .max_h(px(320.))
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
                     .child(
                         row()
                             .gap(px(8.))
@@ -2864,6 +3052,13 @@ impl Editor {
             .items_center()
             .justify_center()
             .bg(gpui::rgba(0x00_00_00_99))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings_open = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .w(px(440.))
@@ -2875,6 +3070,10 @@ impl Editor {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
                     .child(
                         row()
                             .justify_between()
@@ -3019,6 +3218,479 @@ impl Editor {
             )
     }
 
+    fn bottom_divider(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .h(px(DIVIDER))
+            .mx(px(8.))
+            .flex_none()
+            .bg(rgb(self.workspace.palette.chrome))
+            .cursor_row_resize()
+            .hover(|s| s.bg(rgb(self.workspace.palette.accent)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.drag = None;
+                    this.resizing = Some(Side::Bottom);
+                }),
+            )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn bottom_asset_row(
+        &self,
+        idx: usize,
+        asset: &super::AssetEntry,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let theme = self.workspace.palette;
+        let active = self.selection == Some(Selection::Asset(idx));
+        let is_folder = asset.kind == super::AssetKind::Folder;
+        let svg_bytes = match asset.kind {
+            super::AssetKind::Folder => FOLDER,
+            super::AssetKind::Prefab => PREFAB_ICON,
+            super::AssetKind::Scene => SCENE_ICON,
+            super::AssetKind::Model => CUBE,
+            super::AssetKind::Audio => AUDIO_ICON,
+            super::AssetKind::Script => CODE_ICON,
+            _ => FILE,
+        };
+        let is_script = asset.kind == super::AssetKind::Script;
+        let is_doc = matches!(
+            asset.kind,
+            super::AssetKind::Scene | super::AssetKind::Prefab
+        );
+        let icon_color = if is_folder {
+            theme.accent
+        } else if is_script {
+            0x4a_de_80
+        } else if asset.kind == super::AssetKind::Prefab {
+            0xc0_84_fc
+        } else if asset.kind == super::AssetKind::Scene {
+            0x38_bd_f8
+        } else if asset.kind == super::AssetKind::Audio {
+            0xfb_bf_24
+        } else if active {
+            0x38_bd_f8
+        } else {
+            theme.muted
+        };
+        let is_expanded = is_folder && self.expanded_dirs.contains(&asset.path);
+        let entry_path = asset.path.clone();
+        row()
+            .id(("asset-card", idx))
+            .when(is_folder || is_script, gpui::Styled::cursor_pointer)
+            .when(!is_folder && !is_script, gpui::Styled::cursor_grab)
+            .h(px(30.))
+            .px(px(9.))
+            .gap(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .when(active, |s| {
+                s.bg(rgb(0x23_23_2a))
+                    .border_color(rgb(theme.accent))
+                    .text_color(rgb(theme.text))
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .when(!active, |s| {
+                s.bg(rgb(theme.chrome))
+                    .border_color(rgb(theme.border))
+                    .text_color(rgb(theme.muted))
+                    .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
+            })
+            .when(is_folder, |s| {
+                s.child(icon_sm(
+                    if is_expanded {
+                        CHEVRON_DOWN
+                    } else {
+                        CHEVRON_RIGHT
+                    },
+                    theme.muted,
+                ))
+            })
+            .child(icon_sm(svg_bytes, icon_color))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .whitespace_nowrap()
+                    .child(gpui::SharedString::from(asset.name.clone())),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.cancel();
+                    this.context_menu = None;
+                    this.renaming_entity = None;
+                    this.timeline_focused = false;
+                    if is_folder {
+                        this.toggle_asset_folder(entry_path.clone());
+                    } else if is_script {
+                        this.selection = Some(Selection::Asset(idx));
+                        this.open_in_code_editor(&entry_path);
+                    } else if is_doc {
+                        this.selection = Some(Selection::Asset(idx));
+                        this.open_scene_or_prefab_path(&entry_path);
+                    } else {
+                        this.selection = Some(Selection::Asset(idx));
+                        this.dragging_asset = Some((idx, e.position));
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.selection = Some(Selection::Asset(idx));
+                    this.context_menu = Some(super::ContextMenu {
+                        position: e.position,
+                        target: super::ContextTarget::Asset(idx),
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn bottom_assets_content(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.workspace.palette;
+        let mut grid = div().flex().flex_wrap().gap(px(6.)).p(px(10.));
+        if self.assets.is_empty() {
+            grid = grid.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.muted))
+                    .child("Empty project. Click + Prefab, + Script, or + Dir to create assets."),
+            );
+        } else {
+            for (idx, asset) in self.assets.iter().enumerate() {
+                grid = grid.child(self.bottom_asset_row(idx, asset, cx));
+            }
+        }
+        div().flex().flex_col().flex_1().min_h_0().child(
+            div()
+                .id("bottom-assets-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(grid),
+        )
+    }
+
+    fn bottom_console_content(&self) -> Div {
+        let theme = self.workspace.palette;
+        let mut rows = div().flex().flex_col().gap(px(3.)).p(px(8.));
+        if self.console_log.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.muted))
+                    .child("No console output."),
+            );
+        } else {
+            for entry in self.console_log.iter().rev() {
+                let (tag, bg_col, text_col) = match entry.level {
+                    super::LogLevel::Info => ("INFO", 0x16_26_38, 0x38_bd_f8),
+                    super::LogLevel::Warn => ("WARN", 0x33_27_14, 0xfb_bf_24),
+                    super::LogLevel::Error => ("ERR", 0x3a_18_20, 0xf8_71_71),
+                };
+                rows = rows.child(
+                    row()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .bg(rgb(theme.chrome))
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(rgb(bg_col))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(text_col))
+                                .child(tag),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme.text))
+                                .child(entry.message.clone()),
+                        ),
+                );
+            }
+        }
+        div().flex().flex_col().flex_1().min_h_0().child(
+            div()
+                .id("bottom-console-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(rows),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn bottom_dock(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.workspace.palette;
+        let err_count = self
+            .console_log
+            .iter()
+            .filter(|e| e.level == super::LogLevel::Error)
+            .count();
+        let tab_btn = |id: &'static str,
+                       tab: super::BottomTab,
+                       svg_bytes: &'static [u8],
+                       label: String,
+                       badge_col: Option<u32>| {
+            let active = self.bottom_open && self.bottom_tab == tab;
+            row()
+                .id(id)
+                .flex_none()
+                .cursor_pointer()
+                .h(px(22.))
+                .px(px(8.))
+                .gap(px(5.))
+                .rounded(px(6.))
+                .text_size(px(11.))
+                .whitespace_nowrap()
+                .when(active, |s| {
+                    s.bg(rgb(theme.panel))
+                        .border_1()
+                        .border_color(rgb(theme.border))
+                        .text_color(rgb(theme.text))
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |s| {
+                    s.text_color(rgb(theme.muted))
+                        .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
+                })
+                .child(icon_sm(
+                    svg_bytes,
+                    if active { 0x38_bd_f8 } else { theme.muted },
+                ))
+                .child(label)
+                .when_some(badge_col, |r, col| {
+                    r.child(div().size(px(6.)).rounded_full().bg(rgb(col)))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_bottom_tab(tab);
+                    cx.notify();
+                }))
+        };
+
+        let header = row()
+            .h(px(if self.bottom_open { 30. } else { 28. }))
+            .px(px(10.))
+            .gap(px(4.))
+            .flex_none()
+            .bg(rgb(if self.bottom_open {
+                theme.chrome
+            } else {
+                theme.panel
+            }))
+            .when(self.bottom_open, |s| {
+                s.border_b_1().border_color(rgb(theme.border))
+            })
+            .child(tab_btn(
+                "bottom-tab-assets",
+                super::BottomTab::Assets,
+                FOLDER,
+                format!("Assets ({})", self.assets.len()),
+                None,
+            ))
+            .child(tab_btn(
+                "bottom-tab-timeline",
+                super::BottomTab::Timeline,
+                TIMELINE_ICON,
+                "Timeline".into(),
+                None,
+            ))
+            .child(tab_btn(
+                "bottom-tab-console",
+                super::BottomTab::Console,
+                CONSOLE_ICON,
+                format!("Console ({})", self.console_log.len()),
+                (err_count > 0).then_some(0xf8_71_71),
+            ))
+            .child(spacer())
+            .when(
+                self.bottom_open && self.bottom_tab == super::BottomTab::Assets,
+                |r| {
+                    r.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.muted))
+                            .mr(px(6.))
+                            .child("res://"),
+                    )
+                    .child(
+                        div()
+                            .id("asset-new-folder")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .bg(rgb(theme.bar))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.text))
+                            .hover(|s| s.bg(rgb(theme.border)))
+                            .child("+ Dir")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.create_new_folder();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("asset-new")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .bg(rgb(theme.bar))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.text))
+                            .hover(|s| s.bg(rgb(theme.border)))
+                            .child("+ Prefab")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.create_new_asset();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("asset-new-script")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .bg(rgb(theme.bar))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.accent))
+                            .hover(|s| s.bg(rgb(theme.border)))
+                            .child("+ Script")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.create_new_script();
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
+            .when(
+                self.bottom_open && self.bottom_tab == super::BottomTab::Console,
+                |r| {
+                    r.child(
+                        div()
+                            .id("console-clear")
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .bg(rgb(theme.bar))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.muted))
+                            .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                            .child("Clear")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_console();
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .id("bottom-dock-toggle")
+                    .cursor_pointer()
+                    .p(px(3.))
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(rgb(theme.bar)))
+                    .child(icon_sm(
+                        if self.bottom_open {
+                            CHEVRON_DOWN
+                        } else {
+                            CHEVRON_UP
+                        },
+                        theme.muted,
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bottom_open = !this.bottom_open;
+                        this.timeline_open =
+                            this.bottom_open && this.bottom_tab == super::BottomTab::Timeline;
+                        this.timeline_focused = this.timeline_open;
+                        if this.timeline_open {
+                            this.anim_sync_from_scene();
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        if !self.bottom_open {
+            return div()
+                .flex_none()
+                .mx(px(8.))
+                .mb(px(4.))
+                .rounded(px(8.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(theme.border))
+                .child(header);
+        }
+
+        let body = match self.bottom_tab {
+            super::BottomTab::Assets => self.bottom_assets_content(cx),
+            super::BottomTab::Timeline => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.timeline_focused = true;
+                        this.filtering_hierarchy = false;
+                    }),
+                )
+                .child(self.anim_timeline_dock(cx)),
+            super::BottomTab::Console => self.bottom_console_content(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(self.bottom_divider(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .h(px(self.bottom_height))
+                    .mx(px(8.))
+                    .mb(px(6.))
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .bg(rgb(theme.panel))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .child(header)
+                    .child(body),
+            )
+    }
+
     fn handle_mouse_move(&mut self, e: &MouseMoveEvent, window: &Window) -> bool {
         if let Some((idx, _)) = self.dragging_asset {
             if e.pressed_button == Some(MouseButton::Left) {
@@ -3075,7 +3747,7 @@ impl Editor {
                     self.camera.pan(dx, dy, self.extent.x, self.extent.y);
                 } else {
                     self.camera.yaw -= dx * 0.008;
-                    self.camera.pitch = (self.camera.pitch + dy * 0.008).clamp(0.04, 1.5);
+                    self.camera.pitch = (self.camera.pitch + dy * 0.008).clamp(-1.45, 1.45);
                 }
                 self.drag = Some(e.position);
                 return true;
@@ -3089,10 +3761,21 @@ impl Editor {
         }
         if let Some(side) = self.resizing {
             let x = f32::from(e.position.x);
+            let y = f32::from(e.position.y);
+            let vp = window.viewport_size();
             match side {
-                Side::Left => self.left = x.clamp(190., 320.),
+                Side::Left => self.left = (x - 8.).clamp(190., 320.),
                 Side::Right => {
-                    self.right = (f32::from(window.viewport_size().width) - x).clamp(250., 360.);
+                    self.right = (f32::from(vp.width) - x - 8.).clamp(250., 360.);
+                }
+                Side::Bottom => {
+                    let status_h = if self.workspace.layout.status {
+                        26.
+                    } else {
+                        0.
+                    };
+                    self.bottom_height =
+                        (f32::from(vp.height) - y - status_h - 6.).clamp(160., 360.);
                 }
             }
             changed = true;
@@ -3103,7 +3786,7 @@ impl Editor {
     fn status_bar(&self) -> Div {
         row()
             .flex_none()
-            .h(px(28.))
+            .h(px(26.))
             .px(px(14.))
             .text_size(px(11.))
             .text_color(rgb(self.workspace.palette.muted))
@@ -3131,10 +3814,9 @@ impl Editor {
             .flex()
             .flex_1()
             .min_h_0()
+            .px(px(8.))
+            .py(px(8.))
             .bg(rgb(self.workspace.palette.chrome));
-        if !self.scene_preview {
-            body = body.child(self.activity_rail(cx));
-        }
         if self.panels && self.workspace.layout.browser {
             body = body
                 .child(self.browser(cx))
@@ -3188,10 +3870,7 @@ impl Editor {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &super::ToggleTimelineDock, _, cx| {
-                this.timeline_open = !this.timeline_open;
-                if this.timeline_open {
-                    this.anim_sync_from_scene();
-                }
+                this.toggle_timeline_dock();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &super::ToggleSidePanels, _, cx| {
@@ -3304,10 +3983,9 @@ impl Editor {
                 s.child(self.toolbar(cx))
             })
             .child(body)
-            .when(
-                self.timeline_open && !self.canvas_mode && !self.code_mode && !self.material_mode,
-                |s| s.child(self.anim_timeline_dock(cx)),
-            )
+            .when(self.bottom_dock_visible(), |s| {
+                s.child(self.bottom_dock(cx))
+            })
             .when(self.workspace.layout.status, |s| s.child(status))
             .when(self.open_modal, |s| s.child(self.open_document_modal(cx)))
             .when(self.settings_open, |s| s.child(self.settings_modal(cx)))

@@ -299,22 +299,41 @@ impl crate::Editor {
                     self.panels = !self.scene_preview;
                     self.left = f32::from(next.layout.browser_width);
                     self.right = f32::from(next.layout.inspector_width);
+                    self.bottom_height = f32::from(next.layout.assets_height);
                 }
                 self.tool_labels = next.keys.labels();
                 self.workspace = *next;
+                self.log_console(crate::LogLevel::Info, "Workspace reloaded");
                 eprintln!("Workspace reloaded");
             }
             Update::Shader(Ok(program)) => {
                 self.viewport.replacement = Some(Box::new(program));
+                self.log_console(crate::LogLevel::Info, "Viewport shader compiled");
                 eprintln!("Viewport shader compiled");
             }
             Update::Hud(Ok(tree)) => {
                 self.canvas.apply_external(*tree);
+                self.log_console(crate::LogLevel::Info, "HUD layout reloaded");
                 eprintln!("HUD layout reloaded");
             }
-            Update::Config(Err(e)) => eprintln!("Workspace reload rejected: {e}"),
-            Update::Shader(Err(e)) => eprintln!("Shader reload rejected: {e}"),
-            Update::Hud(Err(e)) => eprintln!("HUD reload rejected: {e}"),
+            Update::Config(Err(e)) => {
+                self.log_console(
+                    crate::LogLevel::Error,
+                    format!("Workspace reload rejected: {e}"),
+                );
+                eprintln!("Workspace reload rejected: {e}");
+            }
+            Update::Shader(Err(e)) => {
+                self.log_console(
+                    crate::LogLevel::Error,
+                    format!("Shader reload rejected: {e}"),
+                );
+                eprintln!("Shader reload rejected: {e}");
+            }
+            Update::Hud(Err(e)) => {
+                self.log_console(crate::LogLevel::Error, format!("HUD reload rejected: {e}"));
+                eprintln!("HUD reload rejected: {e}");
+            }
         }
     }
 }

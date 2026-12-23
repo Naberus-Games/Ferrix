@@ -233,10 +233,24 @@ enum Selection {
     Asset(usize),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LeftTab {
-    Scene,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BottomTab {
     Assets,
+    Timeline,
+    Console,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsoleEntry {
+    pub level: LogLevel,
+    pub message: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -351,7 +365,16 @@ struct Editor {
     pub(crate) anim_editor: anim_editor::AnimEditorState,
     pub(crate) dcc: dcc_gizmo::DccViewportState,
     code_editor: code_editor::CodeEditor,
-    left_tab: LeftTab,
+    bottom_tab: BottomTab,
+    bottom_open: bool,
+    bottom_height: f32,
+    timeline_focused: bool,
+    hierarchy_filter: String,
+    filtering_hierarchy: bool,
+    collapsed_sections: HashSet<&'static str>,
+    console_log: Vec<ConsoleEntry>,
+    viewport_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    window_size: gpui::Size<Pixels>,
     context_menu: Option<ContextMenu>,
     renaming_entity: Option<(ferrix_core::Entity, String)>,
     fly_mode: bool,
@@ -501,10 +524,11 @@ impl Editor {
         let right = axis("d", "a");
         let up = axis("e", "q");
         if fwd != 0.0 || right != 0.0 || up != 0.0 {
+            let base = self.settings.fly_speed.clamp(1.0, 30.0);
             let speed = if self.fly_keys.contains("shift") {
-                9.5
+                base * 2.2
             } else {
-                4.2
+                base
             };
             self.camera.fly_move(fwd, right, up, speed * dt);
             return true;
@@ -754,21 +778,9 @@ impl Editor {
         self.poll_game();
         let flying = self.step_fly_camera();
         let size = window.viewport_size();
-        let layout = self.workspace.layout;
-        let width = (f32::from(size.width)
-            - self.left_offset()
-            - 6.
-            - if self.panels && layout.inspector {
-                self.right + ui::DIVIDER + 10.
-            } else {
-                0.
-            })
-        .max(64.);
-        let height = (f32::from(size.height)
-            - self.top_offset()
-            - 10.
-            - if layout.status { 28. } else { 0. })
-        .max(64.);
+        self.window_size = size;
+        let width = (f32::from(size.width) - self.left_offset() - self.right_offset()).max(64.);
+        let height = (f32::from(size.height) - self.top_offset() - self.bottom_offset()).max(64.);
         self.extent = glam::vec2(width, height);
         let scale = window.scale_factor().min(1920. / width).min(1440. / height);
         let (w, h) = match self.viewport.mode {
@@ -912,7 +924,10 @@ impl Editor {
                 )),
             }
         } else {
-            ferrix_render::scene::SceneEnvironment::default()
+            ferrix_render::scene::SceneEnvironment {
+                show_grid: self.settings.show_grid,
+                ..ferrix_render::scene::SceneEnvironment::default()
+            }
         };
         let request = Request {
             width: w,
@@ -1182,6 +1197,25 @@ impl Editor {
         } else {
             material_graph::MaterialGraphEditor::load_startup(&init.project_root)
         };
+        let mut collapsed_sections = HashSet::new();
+        collapsed_sections.insert("bmesh");
+        collapsed_sections.insert("audio");
+        collapsed_sections.insert("nav");
+        collapsed_sections.insert("anim");
+        let bottom_open = matches!(init.view.as_str(), "assets" | "timeline");
+        let bottom_tab = if init.view == "timeline" {
+            BottomTab::Timeline
+        } else {
+            BottomTab::Assets
+        };
+        let bottom_height = f32::from(workspace.layout.assets_height);
+        let initial_console = vec![ConsoleEntry {
+            level: LogLevel::Info,
+            message: format!(
+                "Ferrix Studio ready · {} ({})",
+                init.project_name, init.viewport.adapter
+            ),
+        }];
         Self {
             project_root: init.project_root,
             project_name: gpui::SharedString::from(init.project_name),
@@ -1206,11 +1240,16 @@ impl Editor {
             anim_editor: anim_editor::AnimEditorState::default(),
             dcc: dcc_gizmo::DccViewportState::default(),
             code_editor: code_editor::CodeEditor::default(),
-            left_tab: if matches!(init.view.as_str(), "assets" | "code") {
-                LeftTab::Assets
-            } else {
-                LeftTab::Scene
-            },
+            bottom_tab,
+            bottom_open,
+            bottom_height,
+            timeline_focused: init.view == "timeline",
+            hierarchy_filter: String::new(),
+            filtering_hierarchy: false,
+            collapsed_sections,
+            console_log: initial_console,
+            viewport_bounds: Rc::new(std::cell::Cell::new(None)),
+            window_size: size(px(1280.), px(800.)),
             context_menu: None,
             renaming_entity: None,
             fly_mode: in_editor_play,
