@@ -6,6 +6,7 @@ pub mod geometry;
 mod gi;
 pub mod scene;
 pub mod sculpt;
+pub mod terrain_paging;
 pub mod upscale;
 pub mod visibility;
 pub mod vtex;

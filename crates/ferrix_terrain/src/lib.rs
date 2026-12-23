@@ -3,7 +3,13 @@
 
 #[cfg(feature = "meshlets")]
 pub mod meshlets;
+pub mod paging;
 pub mod streaming;
+
+pub use paging::{
+    HeightSource, MAX_TERRAIN_LOD, PageBounds, PageUpdate, TerrainChunkMesh, TerrainFrustum,
+    TerrainLod, TerrainPageKey, TerrainPager, TerrainPagerConfig, TerrainVertex,
+};
 
 use ferrix_bmesh::{
     BMesh,
@@ -179,7 +185,7 @@ fn value_noise(x: f32, z: f32, seed: u64) -> f32 {
     top + (bot - top) * uz
 }
 
-fn fbm(u: f32, v: f32, octaves: u8, freq: f32, seed: u64) -> f32 {
+pub(crate) fn fbm(u: f32, v: f32, octaves: u8, freq: f32, seed: u64) -> f32 {
     let mut sum = 0.0;
     let mut amp = 0.5;
     let mut norm = 0.0;
