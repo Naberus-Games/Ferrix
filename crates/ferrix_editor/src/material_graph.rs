@@ -1,7 +1,7 @@
 //! Headless-testable Visual Node-Graph Material Editor state backed by
 //! `ferrix_bmesh::material` PBR shader graphs and live WGSL compilation.
 
-use ferrix_bmesh::material::{MaterialGraph, MaterialNode, NodeId};
+use ferrix_bmesh::material::{MaterialGraph, MaterialNode, NodeId, TextureChannel};
 use glam::Vec2;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,6 +31,7 @@ pub enum SocketType {
     Color,
     Scalar,
     Uv,
+    Normal,
 }
 
 impl SocketType {
@@ -41,6 +42,7 @@ impl SocketType {
             Self::Color => "RGB",
             Self::Scalar => "f32",
             Self::Uv => "UV",
+            Self::Normal => "Normal",
         }
     }
 
@@ -51,6 +53,7 @@ impl SocketType {
             Self::Color => 0xf5_9e_0b,
             Self::Scalar => 0x38_bd_f8,
             Self::Uv => 0xa7_8b_fa,
+            Self::Normal => 0x81_8c_f8,
         }
     }
 
@@ -58,10 +61,12 @@ impl SocketType {
     #[must_use]
     pub const fn is_compatible_with(self, target: Self) -> bool {
         match (self, target) {
-            (Self::Color, Self::Color)
+            (Self::Color | Self::Normal, Self::Color | Self::Normal)
             | (Self::Scalar, Self::Scalar | Self::Color)
             | (Self::Uv, Self::Uv | Self::Color | Self::Scalar) => true,
-            (Self::Color, Self::Scalar | Self::Uv) | (Self::Scalar, Self::Uv) => false,
+            (Self::Color | Self::Normal, Self::Scalar | Self::Uv)
+            | (Self::Scalar, Self::Uv | Self::Normal)
+            | (Self::Uv, Self::Normal) => false,
         }
     }
 }
@@ -72,6 +77,7 @@ pub enum InputSlot {
     BaseColor,
     Roughness,
     Metallic,
+    Normal,
     Emissive,
     ColorA,
     ColorB,
@@ -79,6 +85,7 @@ pub enum InputSlot {
     ScalarA,
     ScalarB,
     Uv,
+    NormalSource,
 }
 
 impl InputSlot {
@@ -89,6 +96,7 @@ impl InputSlot {
             Self::BaseColor => "Base Color",
             Self::Roughness => "Roughness",
             Self::Metallic => "Metallic",
+            Self::Normal => "Normal",
             Self::Emissive => "Emissive",
             Self::ColorA => "Color A",
             Self::ColorB => "Color B",
@@ -96,6 +104,7 @@ impl InputSlot {
             Self::ScalarA => "Value A",
             Self::ScalarB => "Value B",
             Self::Uv => "UV",
+            Self::NormalSource => "Map RGB",
         }
     }
 
@@ -108,6 +117,7 @@ impl InputSlot {
                 SocketType::Scalar
             }
             Self::Uv => SocketType::Uv,
+            Self::Normal | Self::NormalSource => SocketType::Normal,
         }
     }
 }
@@ -119,6 +129,7 @@ pub enum NodeKind {
     ConstantScalar,
     UvCoord,
     TextureSample,
+    NormalMap,
     CheckerPattern,
     MixColor,
     MultiplyScalar,
@@ -127,11 +138,12 @@ pub enum NodeKind {
 
 impl NodeKind {
     /// All spawnable node kinds in palette order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ConstantColor,
         Self::ConstantScalar,
         Self::UvCoord,
         Self::TextureSample,
+        Self::NormalMap,
         Self::CheckerPattern,
         Self::MixColor,
         Self::MultiplyScalar,
@@ -146,6 +158,7 @@ impl NodeKind {
             Self::ConstantScalar => "Constant Scalar",
             Self::UvCoord => "UV Coord",
             Self::TextureSample => "Texture Sample",
+            Self::NormalMap => "Normal Map",
             Self::CheckerPattern => "Checker Pattern",
             Self::MixColor => "Mix Color",
             Self::MultiplyScalar => "Multiply Scalar",
@@ -161,6 +174,7 @@ impl NodeKind {
             Self::ConstantScalar => "+ Scalar",
             Self::UvCoord => "+ UV",
             Self::TextureSample => "+ Texture",
+            Self::NormalMap => "+ Normal",
             Self::CheckerPattern => "+ Checker",
             Self::MixColor => "+ Mix",
             Self::MultiplyScalar => "+ Mul",
@@ -176,6 +190,7 @@ impl NodeKind {
             Self::ConstantScalar => 0x1e_4e_68,
             Self::UvCoord => 0x4c_33_7c,
             Self::TextureSample => 0x1d_5c_5c,
+            Self::NormalMap => 0x37_30_a3,
             Self::CheckerPattern => 0x26_5c_4b,
             Self::MixColor => 0x6b_38_5b,
             Self::MultiplyScalar => 0x2b_4c_7e,
@@ -191,10 +206,11 @@ impl NodeKind {
             MaterialNode::ConstantScalar(_) => Self::ConstantScalar,
             MaterialNode::UvCoord => Self::UvCoord,
             MaterialNode::TextureSample { .. } => Self::TextureSample,
+            MaterialNode::NormalMap { .. } => Self::NormalMap,
             MaterialNode::CheckerPattern { .. } => Self::CheckerPattern,
             MaterialNode::MixColor { .. } => Self::MixColor,
             MaterialNode::MultiplyScalar { .. } => Self::MultiplyScalar,
-            MaterialNode::PbrOutput { .. } => Self::PbrOutput,
+            MaterialNode::PbrOutput { .. } | MaterialNode::PbrSurface { .. } => Self::PbrOutput,
         }
     }
 }
@@ -809,6 +825,14 @@ impl MaterialGraphEditor {
                 path: String::new(),
                 uv: None,
                 tiling: [1.0, 1.0],
+                channel: TextureChannel::Albedo,
+            },
+            NodeKind::NormalMap => MaterialNode::NormalMap {
+                path: String::new(),
+                source: None,
+                uv: None,
+                tiling: [1.0, 1.0],
+                strength: 1.0,
             },
             NodeKind::CheckerPattern => MaterialNode::CheckerPattern {
                 scale: 6.0,
@@ -847,6 +871,49 @@ impl MaterialGraphEditor {
         id
     }
 
+    /// Spawn a `TextureSample` node pre-configured for a specific PBR texture channel
+    /// (Albedo, Normal, Roughness, or Metallic).
+    pub fn add_texture_channel_node(&mut self, channel: TextureChannel, pos: Vec2) -> NodeId {
+        let before = self.snapshot();
+        let id = self.next_node_id();
+        let snapped = if self.snap_grid {
+            let step = self.grid_step.max(1.0);
+            Vec2::new((pos.x / step).round() * step, (pos.y / step).round() * step)
+        } else {
+            pos
+        };
+        self.graph.nodes.insert(
+            id,
+            MaterialNode::TextureSample {
+                path: String::new(),
+                uv: None,
+                tiling: [1.0, 1.0],
+                channel,
+            },
+        );
+        self.positions.insert(id, snapped);
+        self.selected = Some(id);
+        self.commit_change(
+            before,
+            &format!("Added {} Texture (#{id})", channel.label()),
+        );
+        id
+    }
+
+    /// Spawn a `TextureSample` node for `channel` near the visible canvas center.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn add_texture_channel_near_center(
+        &mut self,
+        channel: TextureChannel,
+        viewport_extent: Vec2,
+    ) -> NodeId {
+        let center_screen = viewport_extent * 0.5;
+        let offset = ((self.graph.nodes.len() % 6) as f32) * 24.0;
+        let pos = self.screen_to_graph(center_screen) - Vec2::new(NODE_WIDTH * 0.5, 48.0)
+            + Vec2::splat(offset);
+        self.add_texture_channel_node(channel, pos)
+    }
+
     /// Spawn a new node near the visible canvas center, cascading slightly by node count.
     #[allow(clippy::cast_precision_loss)]
     pub fn add_node_near_center(&mut self, kind: NodeKind, viewport_extent: Vec2) -> NodeId {
@@ -874,10 +941,13 @@ impl MaterialGraphEditor {
         self.graph.nodes.remove(&id);
         self.positions.remove(&id);
         if self.graph.output == Some(id) {
-            self.graph.output =
-                self.graph.nodes.iter().find_map(|(&nid, n)| {
-                    matches!(n, MaterialNode::PbrOutput { .. }).then_some(nid)
-                });
+            self.graph.output = self.graph.nodes.iter().find_map(|(&nid, n)| {
+                matches!(
+                    n,
+                    MaterialNode::PbrOutput { .. } | MaterialNode::PbrSurface { .. }
+                )
+                .then_some(nid)
+            });
         }
         for node in self.graph.nodes.values_mut() {
             clear_node_reference(node, id);
@@ -966,11 +1036,11 @@ impl MaterialGraphEditor {
         true
     }
 
-    /// Mark a `PbrOutput` node as the active graph output.
+    /// Mark a `PbrOutput` / `PbrSurface` node as the active graph output.
     pub fn set_active_output(&mut self, id: NodeId) -> bool {
         if !matches!(
             self.graph.nodes.get(&id),
-            Some(MaterialNode::PbrOutput { .. })
+            Some(MaterialNode::PbrOutput { .. } | MaterialNode::PbrSurface { .. })
         ) {
             return false;
         }
@@ -1064,37 +1134,100 @@ impl MaterialGraphEditor {
         self.set_constant_scalar(id, next)
     }
 
-    /// Set the texture asset path on a `TextureSample` node.
+    /// Set the texture asset path on a `TextureSample` or `NormalMap` node.
     pub fn set_texture_path(&mut self, id: NodeId, path: String) -> bool {
         if !matches!(
             self.graph.nodes.get(&id),
-            Some(MaterialNode::TextureSample { .. })
+            Some(MaterialNode::TextureSample { .. } | MaterialNode::NormalMap { .. })
         ) {
             return false;
         }
         let before = self.snapshot();
-        if let Some(MaterialNode::TextureSample { path: cur, .. }) = self.graph.nodes.get_mut(&id) {
-            if *cur == path {
-                return false;
+        match self.graph.nodes.get_mut(&id) {
+            Some(
+                MaterialNode::TextureSample { path: cur, .. }
+                | MaterialNode::NormalMap { path: cur, .. },
+            ) => {
+                if *cur == path {
+                    return false;
+                }
+                *cur = path;
             }
-            *cur = path;
+            _ => return false,
         }
         self.commit_change(before, &format!("Updated texture on #{id}"));
         true
     }
 
-    /// Adjust uniform UV tiling on a `TextureSample` node by `delta`.
-    pub fn nudge_texture_tiling(&mut self, id: NodeId, delta: f32) -> bool {
-        let Some(MaterialNode::TextureSample { tiling, .. }) = self.graph.nodes.get(&id) else {
+    /// Set the semantic PBR channel (`Albedo`, `Normal`, `Roughness`, `Metallic`) on a
+    /// `TextureSample` node.
+    pub fn set_texture_channel(&mut self, id: NodeId, channel: TextureChannel) -> bool {
+        let Some(MaterialNode::TextureSample { channel: cur, .. }) = self.graph.nodes.get(&id)
+        else {
             return false;
         };
-        let next = (tiling[0] + delta).clamp(0.25, 32.0);
+        if *cur == channel {
+            return false;
+        }
         let before = self.snapshot();
-        if let Some(MaterialNode::TextureSample { tiling: t, .. }) = self.graph.nodes.get_mut(&id) {
-            *t = [next, next];
+        if let Some(MaterialNode::TextureSample { channel: cur, .. }) =
+            self.graph.nodes.get_mut(&id)
+        {
+            *cur = channel;
+        }
+        self.commit_change(before, &format!("Set #{id} channel -> {}", channel.label()));
+        true
+    }
+
+    /// Adjust uniform UV tiling on a `TextureSample` or `NormalMap` node by `delta`.
+    pub fn nudge_texture_tiling(&mut self, id: NodeId, delta: f32) -> bool {
+        let cur_x = match self.graph.nodes.get(&id) {
+            Some(
+                MaterialNode::TextureSample { tiling, .. } | MaterialNode::NormalMap { tiling, .. },
+            ) => tiling[0],
+            _ => return false,
+        };
+        let next = (cur_x + delta).clamp(0.25, 32.0);
+        let before = self.snapshot();
+        match self.graph.nodes.get_mut(&id) {
+            Some(
+                MaterialNode::TextureSample { tiling: t, .. }
+                | MaterialNode::NormalMap { tiling: t, .. },
+            ) => {
+                *t = [next, next];
+            }
+            _ => return false,
         }
         self.commit_change(before, &format!("Updated tiling on #{id}"));
         true
+    }
+
+    /// Set perturbation strength (`0.0..=4.0`) on a `NormalMap` node.
+    pub fn set_normal_strength(&mut self, id: NodeId, strength: f32) -> bool {
+        if !strength.is_finite()
+            || !matches!(
+                self.graph.nodes.get(&id),
+                Some(MaterialNode::NormalMap { .. })
+            )
+        {
+            return false;
+        }
+        let clamped = strength.clamp(0.0, 4.0);
+        let before = self.snapshot();
+        if let Some(MaterialNode::NormalMap { strength: s, .. }) = self.graph.nodes.get_mut(&id) {
+            *s = clamped;
+        }
+        self.commit_change(before, &format!("Updated normal strength on #{id}"));
+        true
+    }
+
+    /// Adjust perturbation strength on a `NormalMap` node by `delta`.
+    pub fn adjust_normal_strength(&mut self, id: NodeId, delta: f32) -> bool {
+        let Some(MaterialNode::NormalMap { strength, .. }) = self.graph.nodes.get(&id) else {
+            return false;
+        };
+        let next = (((*strength + delta) * 100.0).round() / 100.0).clamp(0.0, 4.0);
+        self.set_normal_strength(id, next)
     }
 
     /// Set tiling scale on a `CheckerPattern` node.
@@ -1262,6 +1395,9 @@ fn input_slots_of(node: &MaterialNode) -> Vec<(InputSlot, Option<NodeId>)> {
         | MaterialNode::UvCoord
         | MaterialNode::CheckerPattern { .. } => Vec::new(),
         MaterialNode::TextureSample { uv, .. } => vec![(InputSlot::Uv, *uv)],
+        MaterialNode::NormalMap { source, uv, .. } => {
+            vec![(InputSlot::NormalSource, *source), (InputSlot::Uv, *uv)]
+        }
         MaterialNode::MixColor { a, b, factor } => vec![
             (InputSlot::ColorA, Some(*a)),
             (InputSlot::ColorB, Some(*b)),
@@ -1282,6 +1418,20 @@ fn input_slots_of(node: &MaterialNode) -> Vec<(InputSlot, Option<NodeId>)> {
             (InputSlot::BaseColor, Some(*base_color)),
             (InputSlot::Roughness, Some(*roughness)),
             (InputSlot::Metallic, Some(*metallic)),
+            (InputSlot::Normal, None),
+            (InputSlot::Emissive, *emissive),
+        ],
+        MaterialNode::PbrSurface {
+            base_color,
+            roughness,
+            metallic,
+            normal,
+            emissive,
+        } => vec![
+            (InputSlot::BaseColor, Some(*base_color)),
+            (InputSlot::Roughness, Some(*roughness)),
+            (InputSlot::Metallic, Some(*metallic)),
+            (InputSlot::Normal, *normal),
             (InputSlot::Emissive, *emissive),
         ],
     }
@@ -1290,11 +1440,32 @@ fn input_slots_of(node: &MaterialNode) -> Vec<(InputSlot, Option<NodeId>)> {
 fn output_socket_of(node: &MaterialNode) -> Option<OutputSocketDesc> {
     match node {
         MaterialNode::ConstantColor(_)
-        | MaterialNode::TextureSample { .. }
         | MaterialNode::CheckerPattern { .. }
         | MaterialNode::MixColor { .. } => Some(OutputSocketDesc {
             label: "Color",
             socket_type: SocketType::Color,
+        }),
+        MaterialNode::TextureSample { channel, .. } => Some(match channel {
+            TextureChannel::Albedo => OutputSocketDesc {
+                label: "Color",
+                socket_type: SocketType::Color,
+            },
+            TextureChannel::Normal => OutputSocketDesc {
+                label: "Normal",
+                socket_type: SocketType::Normal,
+            },
+            TextureChannel::Roughness => OutputSocketDesc {
+                label: "Roughness",
+                socket_type: SocketType::Scalar,
+            },
+            TextureChannel::Metallic => OutputSocketDesc {
+                label: "Metallic",
+                socket_type: SocketType::Scalar,
+            },
+        }),
+        MaterialNode::NormalMap { .. } => Some(OutputSocketDesc {
+            label: "Normal",
+            socket_type: SocketType::Normal,
         }),
         MaterialNode::ConstantScalar(_) | MaterialNode::MultiplyScalar { .. } => {
             Some(OutputSocketDesc {
@@ -1306,7 +1477,7 @@ fn output_socket_of(node: &MaterialNode) -> Option<OutputSocketDesc> {
             label: "UV",
             socket_type: SocketType::Uv,
         }),
-        MaterialNode::PbrOutput { .. } => None,
+        MaterialNode::PbrOutput { .. } | MaterialNode::PbrSurface { .. } => None,
     }
 }
 
@@ -1322,11 +1493,47 @@ fn set_input_slot(node: &mut MaterialNode, slot: InputSlot, value: Option<NodeId
         (MaterialNode::MixColor { b, .. }, InputSlot::ColorB)
         | (MaterialNode::MultiplyScalar { b, .. }, InputSlot::ScalarB) => *b = target,
         (MaterialNode::MixColor { factor, .. }, InputSlot::Factor) => *factor = target,
-        (MaterialNode::PbrOutput { base_color, .. }, InputSlot::BaseColor) => *base_color = target,
-        (MaterialNode::PbrOutput { roughness, .. }, InputSlot::Roughness) => *roughness = target,
-        (MaterialNode::PbrOutput { metallic, .. }, InputSlot::Metallic) => *metallic = target,
-        (MaterialNode::PbrOutput { emissive, .. }, InputSlot::Emissive) => *emissive = value,
-        (MaterialNode::TextureSample { uv, .. }, InputSlot::Uv) => *uv = value,
+        (
+            MaterialNode::PbrOutput { base_color, .. }
+            | MaterialNode::PbrSurface { base_color, .. },
+            InputSlot::BaseColor,
+        ) => *base_color = target,
+        (
+            MaterialNode::PbrOutput { roughness, .. } | MaterialNode::PbrSurface { roughness, .. },
+            InputSlot::Roughness,
+        ) => *roughness = target,
+        (
+            MaterialNode::PbrOutput { metallic, .. } | MaterialNode::PbrSurface { metallic, .. },
+            InputSlot::Metallic,
+        ) => *metallic = target,
+        (
+            MaterialNode::PbrOutput { emissive, .. } | MaterialNode::PbrSurface { emissive, .. },
+            InputSlot::Emissive,
+        ) => *emissive = value,
+        (MaterialNode::PbrSurface { normal, .. }, InputSlot::Normal) => *normal = value,
+        (node @ MaterialNode::PbrOutput { .. }, InputSlot::Normal) => {
+            if let Some(norm_id) = value
+                && let MaterialNode::PbrOutput {
+                    base_color,
+                    roughness,
+                    metallic,
+                    emissive,
+                } = *node
+            {
+                *node = MaterialNode::PbrSurface {
+                    base_color,
+                    roughness,
+                    metallic,
+                    normal: Some(norm_id),
+                    emissive,
+                };
+            }
+        }
+        (
+            MaterialNode::TextureSample { uv, .. } | MaterialNode::NormalMap { uv, .. },
+            InputSlot::Uv,
+        ) => *uv = value,
+        (MaterialNode::NormalMap { source, .. }, InputSlot::NormalSource) => *source = value,
         _ => {}
     }
 }
@@ -1371,7 +1578,38 @@ fn clear_node_reference(node: &mut MaterialNode, removed: NodeId) {
                 *emissive = None;
             }
         }
+        MaterialNode::PbrSurface {
+            base_color,
+            roughness,
+            metallic,
+            normal,
+            emissive,
+        } => {
+            if *base_color == removed {
+                *base_color = UNCONNECTED;
+            }
+            if *roughness == removed {
+                *roughness = UNCONNECTED;
+            }
+            if *metallic == removed {
+                *metallic = UNCONNECTED;
+            }
+            if *normal == Some(removed) {
+                *normal = None;
+            }
+            if *emissive == Some(removed) {
+                *emissive = None;
+            }
+        }
         MaterialNode::TextureSample { uv, .. } => {
+            if *uv == Some(removed) {
+                *uv = None;
+            }
+        }
+        MaterialNode::NormalMap { source, uv, .. } => {
+            if *source == Some(removed) {
+                *source = None;
+            }
             if *uv == Some(removed) {
                 *uv = None;
             }
@@ -1678,5 +1916,85 @@ mod tests {
         assert!(editor.compile_error.is_none());
         assert!(editor.compiled_wgsl.contains("uv.x"));
         assert!(editor.status_text().contains("default_pbr*"));
+    }
+
+    #[test]
+    fn multi_texture_and_normal_map_editor_wiring_compiles_validates_and_round_trips() {
+        let mut editor = MaterialGraphEditor::default();
+        let uv_id = editor.add_node(NodeKind::UvCoord, Vec2::new(32.0, 400.0));
+        let albedo_id =
+            editor.add_texture_channel_node(TextureChannel::Albedo, Vec2::new(160.0, 320.0));
+        let rough_id =
+            editor.add_texture_channel_node(TextureChannel::Roughness, Vec2::new(160.0, 420.0));
+        let metal_id =
+            editor.add_texture_channel_node(TextureChannel::Metallic, Vec2::new(160.0, 520.0));
+        let normal_id = editor.add_node(NodeKind::NormalMap, Vec2::new(160.0, 620.0));
+
+        assert_eq!(
+            editor.output_socket(albedo_id).unwrap().socket_type,
+            SocketType::Color
+        );
+        assert_eq!(
+            editor.output_socket(rough_id).unwrap().socket_type,
+            SocketType::Scalar
+        );
+        assert_eq!(
+            editor.output_socket(metal_id).unwrap().socket_type,
+            SocketType::Scalar
+        );
+        assert_eq!(
+            editor.output_socket(normal_id).unwrap().socket_type,
+            SocketType::Normal
+        );
+
+        assert!(editor.set_texture_path(albedo_id, "assets/tex/brick_albedo.png".into()));
+        assert!(editor.set_texture_path(rough_id, "assets/tex/brick_rough.png".into()));
+        assert!(editor.set_texture_path(metal_id, "assets/tex/brick_metal.png".into()));
+        assert!(editor.set_texture_path(normal_id, "assets/tex/brick_normal.png".into()));
+        assert!(editor.set_normal_strength(normal_id, 1.4));
+        assert!(editor.nudge_texture_tiling(normal_id, 1.0));
+
+        // Wire UVs and all 4 PBR texture channels into output #6 (auto-upgrades PbrOutput -> PbrSurface).
+        assert!(editor.connect(uv_id, albedo_id, InputSlot::Uv).is_ok());
+        assert!(editor.connect(uv_id, normal_id, InputSlot::Uv).is_ok());
+        assert!(editor.connect(albedo_id, 6, InputSlot::BaseColor).is_ok());
+        assert!(editor.connect(rough_id, 6, InputSlot::Roughness).is_ok());
+        assert!(editor.connect(metal_id, 6, InputSlot::Metallic).is_ok());
+        assert!(editor.connect(normal_id, 6, InputSlot::Normal).is_ok());
+
+        assert!(editor.compile_error.is_none());
+        assert!(matches!(
+            editor.graph.nodes.get(&6),
+            Some(MaterialNode::PbrSurface { normal: Some(n), .. }) if *n == normal_id
+        ));
+
+        // Composed WGSL passes full Naga validation.
+        let composed = ferrix_render::scene::compose_material_shader(&editor.compiled_wgsl);
+        let module = wgpu::naga::front::wgsl::parse_str(&composed)
+            .unwrap_or_else(|e| panic!("WGSL parse failed:\n{}", e.emit_to_string(&composed)));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validate failed:\n{}", e.emit_to_string(&composed)));
+
+        // RON round-trip preserves all texture channels, normal strength, and PbrSurface wiring.
+        let ron_str = editor.to_ron_string().expect("serialize RON");
+        let parsed = MaterialGraphEditor::from_ron_string(&ron_str).expect("parse RON");
+        assert_eq!(parsed, editor.graph);
+
+        // Switching channel dynamically updates socket type and binding.
+        assert!(editor.set_texture_channel(metal_id, TextureChannel::Normal));
+        assert_eq!(
+            editor.output_socket(metal_id).unwrap().socket_type,
+            SocketType::Normal
+        );
+        assert!(editor.undo());
+        assert_eq!(
+            editor.output_socket(metal_id).unwrap().socket_type,
+            SocketType::Scalar
+        );
     }
 }

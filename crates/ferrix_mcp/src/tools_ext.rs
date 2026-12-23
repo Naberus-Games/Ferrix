@@ -4,7 +4,7 @@
 
 use crate::state::Session;
 use ferrix_anim::{AnimationClip, AnimationPlayer, Easing, Keyframe, TrackProperty};
-use ferrix_bmesh::material::{MaterialGraph, MaterialNode, NodeId};
+use ferrix_bmesh::material::{MaterialGraph, MaterialNode, NodeId, TextureBinding, TextureChannel};
 use ferrix_core::prelude::{Name, SceneId, Transform};
 use ferrix_plugin::PluginHost;
 use ferrix_render::scene::MeshAsset;
@@ -325,7 +325,7 @@ pub struct MaterialReq {
     pub action: MaterialAction,
     /// Material name saved under `assets/materials/<name>.mat.ron` and `.wgsl`.
     pub name: Option<String>,
-    /// Preset graph builder: `"solid"` (default), `"checker"`, or `"mix"`.
+    /// Preset graph builder: `"solid"` (default), `"checker"`, `"mix"`, or `"textured"`.
     pub preset: Option<String>,
     /// Primary base color `[r, g, b]` in `0.0..=1.0`.
     pub base_color: Option<[f32; 3]>,
@@ -341,6 +341,18 @@ pub struct MaterialReq {
     pub metallic: Option<f32>,
     /// Emissive intensity (default `0.0`).
     pub emissive: Option<f32>,
+    /// Optional project-relative albedo/base-color texture path.
+    pub albedo_texture: Option<String>,
+    /// Optional project-relative tangent-space normal map texture path.
+    pub normal_texture: Option<String>,
+    /// Tangent-space normal map perturbation strength in `0.0..=4.0` (default `1.0`).
+    pub normal_strength: Option<f32>,
+    /// Optional project-relative roughness texture path (grayscale or glTF ORM `.g`).
+    pub roughness_texture: Option<String>,
+    /// Optional project-relative metallic texture path (grayscale or glTF ORM `.b`).
+    pub metallic_texture: Option<String>,
+    /// UV tiling `[u, v]` applied to textured PBR channels (default `[1.0, 1.0]`).
+    pub texture_tiling: Option<[f32; 2]>,
     /// Optional explicit `MaterialGraph` JSON (`{"name":..., "nodes":{...}, "output":...}`).
     pub graph: Option<Value>,
     /// Optional entity ID whose `ferrix.visual` is updated with this material's base color/roughness/emissive.
@@ -349,24 +361,108 @@ pub struct MaterialReq {
     pub revision: Option<u64>,
 }
 
+fn validate_texture_rel(raw: &str) -> Result<String, String> {
+    let rel = safe_rel_path(raw)?;
+    Ok(rel.to_string_lossy().replace('\\', "/"))
+}
+
+fn bindings_json(bindings: &[TextureBinding]) -> Vec<Value> {
+    bindings
+        .iter()
+        .map(|b| {
+            json!({
+                "binding": b.binding,
+                "wgsl_name": b.wgsl_name,
+                "channel": b.channel.wgsl_tag(),
+                "path": b.path,
+                "srgb": b.srgb,
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_lines)]
 fn build_preset_graph(name: &str, req: &MaterialReq) -> Result<MaterialGraph, String> {
     let base = req.base_color.unwrap_or([0.75, 0.78, 0.82]);
     let secondary = req.secondary_color.unwrap_or([0.15, 0.18, 0.24]);
     let roughness = req.roughness.unwrap_or(0.45).clamp(0.04, 1.0);
     let metallic = req.metallic.unwrap_or(0.0).clamp(0.0, 1.0);
     let emissive_val = req.emissive.unwrap_or(0.0).max(0.0);
-    if !base.iter().chain(&secondary).all(|v| v.is_finite())
+    let normal_strength = req.normal_strength.unwrap_or(1.0);
+    let tiling = req.texture_tiling.unwrap_or([1.0, 1.0]);
+    if !base
+        .iter()
+        .chain(&secondary)
+        .chain(&tiling)
+        .all(|v| v.is_finite())
         || !roughness.is_finite()
         || !metallic.is_finite()
         || !emissive_val.is_finite()
+        || !normal_strength.is_finite()
     {
         return Err("material parameters must be finite".into());
     }
+    let tiling = [tiling[0].clamp(0.05, 128.0), tiling[1].clamp(0.05, 128.0)];
+    let normal_strength = normal_strength.clamp(0.0, 4.0);
+
+    let albedo_tex = match &req.albedo_texture {
+        Some(p) => Some(validate_texture_rel(p)?),
+        None => None,
+    };
+    let normal_tex = match &req.normal_texture {
+        Some(p) => Some(validate_texture_rel(p)?),
+        None => None,
+    };
+    let roughness_tex = match &req.roughness_texture {
+        Some(p) => Some(validate_texture_rel(p)?),
+        None => None,
+    };
+    let metallic_tex = match &req.metallic_texture {
+        Some(p) => Some(validate_texture_rel(p)?),
+        None => None,
+    };
+
+    let has_any_tex = albedo_tex.is_some()
+        || normal_tex.is_some()
+        || roughness_tex.is_some()
+        || metallic_tex.is_some();
 
     let mut nodes: BTreeMap<NodeId, MaterialNode> = BTreeMap::new();
+    let uv_node = if has_any_tex {
+        nodes.insert(9, MaterialNode::UvCoord);
+        Some(9)
+    } else {
+        None
+    };
+
     let color_node = match req.preset.as_deref().unwrap_or("solid") {
+        "textured" => {
+            let path = albedo_tex.unwrap_or_default();
+            nodes.insert(
+                1,
+                MaterialNode::TextureSample {
+                    path,
+                    uv: uv_node,
+                    tiling,
+                    channel: TextureChannel::Albedo,
+                },
+            );
+            1
+        }
         "solid" => {
-            nodes.insert(1, MaterialNode::ConstantColor(base));
+            if let Some(path) = albedo_tex {
+                nodes.insert(
+                    1,
+                    MaterialNode::TextureSample {
+                        path,
+                        uv: uv_node,
+                        tiling,
+                        channel: TextureChannel::Albedo,
+                    },
+                );
+            } else {
+                nodes.insert(1, MaterialNode::ConstantColor(base));
+            }
             1
         }
         "checker" => {
@@ -383,7 +479,19 @@ fn build_preset_graph(name: &str, req: &MaterialReq) -> Result<MaterialGraph, St
         }
         "mix" => {
             let factor = req.mix_factor.unwrap_or(0.5).clamp(0.0, 1.0);
-            nodes.insert(1, MaterialNode::ConstantColor(base));
+            if let Some(path) = albedo_tex {
+                nodes.insert(
+                    1,
+                    MaterialNode::TextureSample {
+                        path,
+                        uv: uv_node,
+                        tiling,
+                        channel: TextureChannel::Albedo,
+                    },
+                );
+            } else {
+                nodes.insert(1, MaterialNode::ConstantColor(base));
+            }
             nodes.insert(2, MaterialNode::ConstantColor(secondary));
             nodes.insert(3, MaterialNode::ConstantScalar(factor));
             nodes.insert(
@@ -398,8 +506,51 @@ fn build_preset_graph(name: &str, req: &MaterialReq) -> Result<MaterialGraph, St
         }
         other => return Err(format!("unknown material preset {other:?}")),
     };
-    nodes.insert(10, MaterialNode::ConstantScalar(roughness));
-    nodes.insert(11, MaterialNode::ConstantScalar(metallic));
+
+    let roughness_node = if let Some(path) = roughness_tex {
+        nodes.insert(
+            10,
+            MaterialNode::TextureSample {
+                path,
+                uv: uv_node,
+                tiling,
+                channel: TextureChannel::Roughness,
+            },
+        );
+        if req.roughness.is_some() {
+            nodes.insert(14, MaterialNode::ConstantScalar(roughness));
+            nodes.insert(15, MaterialNode::MultiplyScalar { a: 10, b: 14 });
+            15
+        } else {
+            10
+        }
+    } else {
+        nodes.insert(10, MaterialNode::ConstantScalar(roughness));
+        10
+    };
+
+    let metallic_node = if let Some(path) = metallic_tex {
+        nodes.insert(
+            11,
+            MaterialNode::TextureSample {
+                path,
+                uv: uv_node,
+                tiling,
+                channel: TextureChannel::Metallic,
+            },
+        );
+        if req.metallic.is_some() {
+            nodes.insert(16, MaterialNode::ConstantScalar(metallic));
+            nodes.insert(17, MaterialNode::MultiplyScalar { a: 11, b: 16 });
+            17
+        } else {
+            11
+        }
+    } else {
+        nodes.insert(11, MaterialNode::ConstantScalar(metallic));
+        11
+    };
+
     let emissive = if emissive_val > 0.0 {
         nodes.insert(
             12,
@@ -413,15 +564,34 @@ fn build_preset_graph(name: &str, req: &MaterialReq) -> Result<MaterialGraph, St
     } else {
         None
     };
-    nodes.insert(
-        20,
+
+    let output_node = if let Some(path) = normal_tex {
+        nodes.insert(
+            13,
+            MaterialNode::NormalMap {
+                path,
+                source: None,
+                uv: uv_node,
+                tiling,
+                strength: normal_strength,
+            },
+        );
+        MaterialNode::PbrSurface {
+            base_color: color_node,
+            roughness: roughness_node,
+            metallic: metallic_node,
+            normal: Some(13),
+            emissive,
+        }
+    } else {
         MaterialNode::PbrOutput {
             base_color: color_node,
-            roughness: 10,
-            metallic: 11,
+            roughness: roughness_node,
+            metallic: metallic_node,
             emissive,
-        },
-    );
+        }
+    };
+    nodes.insert(20, output_node);
     Ok(MaterialGraph {
         name: name.to_owned(),
         nodes,
@@ -453,10 +623,14 @@ pub fn execute_material(session: &mut Session, req: MaterialReq) -> Result<Value
             let raw = fs::read_to_string(&ron_path)
                 .map_err(|e| format!("{}: {e}", ron_path.display()))?;
             let graph: MaterialGraph = ron::from_str(&raw).map_err(|e| e.to_string())?;
+            let bindings = graph
+                .resolve_texture_bindings()
+                .map_err(|e| e.to_string())?;
             let wgsl = graph.compile_wgsl().map_err(|e| e.to_string())?;
             Ok(json!({
                 "name": name,
                 "node_count": graph.nodes.len(),
+                "textures": bindings_json(&bindings),
                 "wgsl": wgsl,
             }))
         }
@@ -467,6 +641,9 @@ pub fn execute_material(session: &mut Session, req: MaterialReq) -> Result<Value
             } else {
                 build_preset_graph(&name, &req)?
             };
+            let bindings = graph
+                .resolve_texture_bindings()
+                .map_err(|e| e.to_string())?;
             let wgsl = graph.compile_wgsl().map_err(|e| e.to_string())?;
             fs::create_dir_all(&mat_dir).map_err(|e| e.to_string())?;
             let ron_path = mat_dir.join(format!("{name}.mat.ron"));
@@ -505,6 +682,7 @@ pub fn execute_material(session: &mut Session, req: MaterialReq) -> Result<Value
                 "ron_file": format!("assets/materials/{name}.mat.ron"),
                 "wgsl_file": format!("assets/materials/{name}.wgsl"),
                 "node_count": graph.nodes.len(),
+                "textures": bindings_json(&bindings),
                 "wgsl": wgsl,
                 "applied_entity_id": req.apply_entity_id,
                 "revision": applied_rev.unwrap_or_else(|| session.revision()),
@@ -886,5 +1064,69 @@ pub fn execute_terrain(session: &mut Session, req: TerrainReq) -> Result<Value, 
                 "revision": status["revision"],
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod material_tests {
+    use super::*;
+
+    #[test]
+    fn multi_texture_preset_compiles_deduplicates_and_validates_with_naga() {
+        let req: MaterialReq = serde_json::from_value(json!({
+            "action": "create",
+            "name": "pbr_brick",
+            "preset": "textured",
+            "albedo_texture": "assets/textures/brick_albedo.png",
+            "normal_texture": "assets/textures/brick_normal.png",
+            "normal_strength": 1.25,
+            "roughness_texture": "assets/textures/brick_orm.png",
+            "metallic_texture": "assets/textures/brick_orm.png",
+            "texture_tiling": [2.0, 2.0]
+        }))
+        .expect("parse MaterialReq");
+
+        let graph = build_preset_graph("pbr_brick", &req).expect("build graph");
+        let bindings = graph.resolve_texture_bindings().expect("resolve bindings");
+        // Shared ORM deduplicates to 3 bindings (albedo@1, normal@2, orm@3).
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(bindings[0].binding, 1);
+        assert_eq!(bindings[1].binding, 2);
+        assert_eq!(bindings[2].binding, 3);
+        assert_eq!(bindings[2].path, "assets/textures/brick_orm.png");
+
+        let wgsl = graph.compile_wgsl().expect("compile WGSL");
+        assert!(wgsl.contains("unpack_normal_ts("));
+        assert!(wgsl.contains("1.250000"));
+
+        // RON round-trip check.
+        let ron_str = ron::ser::to_string_pretty(&graph, ron::ser::PrettyConfig::new())
+            .expect("serialize RON");
+        let round_tripped: MaterialGraph = ron::from_str(&ron_str).expect("deserialize RON");
+        assert_eq!(round_tripped, graph);
+
+        // Full Naga validation of composed scene shader.
+        let composed = ferrix_render::scene::compose_material_shader(&wgsl);
+        let module = wgpu::naga::front::wgsl::parse_str(&composed)
+            .unwrap_or_else(|e| panic!("WGSL parse failed:\n{}", e.emit_to_string(&composed)));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validate failed:\n{}", e.emit_to_string(&composed)));
+    }
+
+    #[test]
+    fn texture_path_traversal_is_rejected() {
+        let req: MaterialReq = serde_json::from_value(json!({
+            "action": "create",
+            "name": "bad_path",
+            "preset": "textured",
+            "normal_texture": "../escape.png"
+        }))
+        .expect("parse MaterialReq");
+        assert!(build_preset_graph("bad_path", &req).is_err());
     }
 }

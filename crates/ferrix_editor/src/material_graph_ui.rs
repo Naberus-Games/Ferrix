@@ -4,7 +4,7 @@ use crate::{
     Editor,
     material_graph::{NODE_HEADER_H, NodeKind, SOCKET_ROW_H, SocketType, WireEdge},
 };
-use ferrix_bmesh::material::{MaterialNode, NodeId};
+use ferrix_bmesh::material::{MaterialNode, NodeId, TextureChannel};
 use glam::Vec2;
 use gpui::{
     Context, Div, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -150,6 +150,27 @@ impl Editor {
                         let size = this.material_view_size();
                         this.material_graph
                             .add_node_near_center(NodeKind::MixColor, size);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("mat-add-normal")
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.))
+                    .bg(rgb(0x28_24_54))
+                    .text_color(rgb(0xa5_b4_fc))
+                    .hover(|s| s.bg(rgb(0x37_30_a3)))
+                    .child("+ Normal")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let size = this.material_view_size();
+                        this.material_graph
+                            .add_node_near_center(NodeKind::NormalMap, size);
                         cx.notify();
                     })),
             )
@@ -563,16 +584,42 @@ impl Editor {
                         .bg(rgb(color_f32_to_u32(*color_b))),
                 )
                 .child(div().text_color(rgb(muted)).child(format!("{scale:.0}x"))),
-            MaterialNode::TextureSample { path, tiling, .. } => {
+            MaterialNode::TextureSample {
+                path,
+                tiling,
+                channel,
+                ..
+            } => {
                 let short = std::path::Path::new(path)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or("No texture");
+                div().text_color(rgb(muted)).truncate().child(format!(
+                    "[{}] {short} · {:.1}x",
+                    channel.short_tag(),
+                    tiling[0]
+                ))
+            }
+            MaterialNode::NormalMap {
+                path,
+                source,
+                strength,
+                ..
+            } => {
+                let short = if source.is_some_and(|s| s != 0) {
+                    "Map RGB"
+                } else {
+                    std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Flat Nrm")
+                };
                 div()
                     .text_color(rgb(muted))
                     .truncate()
-                    .child(format!("{short} · {:.1}x", tiling[0]))
+                    .child(format!("{short} · {strength:.1}x"))
             }
             MaterialNode::UvCoord => div().text_color(rgb(muted)).child("uv.xy"),
             _ => div(),
@@ -724,6 +771,36 @@ impl Editor {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let size = this.material_view_size();
                         this.material_graph.add_node_near_center(kind, size);
+                        cx.notify();
+                    })),
+            );
+        }
+        let theme = self.workspace.palette;
+        for (idx, (channel, label)) in [
+            (TextureChannel::Roughness, "+ Rough Map"),
+            (TextureChannel::Metallic, "+ Metal Map"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bar = bar.child(
+                div()
+                    .id(("mat-pal-ch", idx))
+                    .cursor_pointer()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .bg(rgb(theme.bar))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.text))
+                    .hover(|s| s.bg(rgb(theme.border)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let size = this.material_view_size();
+                        this.material_graph
+                            .add_texture_channel_near_center(channel, size);
                         cx.notify();
                     })),
             );
@@ -969,13 +1046,97 @@ impl Editor {
                         .child("Outputs mesh texture coordinates (uv.x, uv.y, 0.0)."),
                 );
             }
-            MaterialNode::TextureSample { path, tiling, .. } => {
+            MaterialNode::TextureSample {
+                path,
+                tiling,
+                channel,
+                ..
+            } => {
                 let label = if path.trim().is_empty() {
                     "Pick Project Texture…".to_owned()
                 } else {
                     path.clone()
                 };
+                let mut channel_pills = div().flex().flex_wrap().gap(px(4.));
+                for (c_idx, ch) in TextureChannel::ALL.into_iter().enumerate() {
+                    let active = *channel == ch;
+                    channel_pills = channel_pills.child(
+                        div()
+                            .id(("mat-tex-ch", c_idx))
+                            .cursor_pointer()
+                            .rounded(px(4.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .text_size(px(10.))
+                            .border_1()
+                            .border_color(rgb(if active { theme.accent } else { theme.border }))
+                            .when(active, |s| {
+                                s.bg(rgb(0x16_2a_3a)).text_color(rgb(theme.accent))
+                            })
+                            .when(!active, |s| {
+                                s.bg(rgb(theme.bar))
+                                    .text_color(rgb(theme.muted))
+                                    .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                            })
+                            .child(ch.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.material_graph.set_texture_channel(id, ch)
+                                    && this.material_preview.enabled
+                                {
+                                    this.sync_material_preview();
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                let binding_info = self
+                    .material_graph
+                    .graph
+                    .resolve_texture_bindings()
+                    .ok()
+                    .and_then(|bindings| {
+                        let trimmed = path.trim();
+                        bindings.into_iter().find(|b| {
+                            !trimmed.is_empty() && b.path == trimmed && b.srgb == channel.is_srgb()
+                        })
+                    })
+                    .map_or_else(
+                        || {
+                            format!(
+                                "Default slot: {} ({})",
+                                channel.default_wgsl_name(),
+                                if channel.is_srgb() { "sRGB" } else { "linear" }
+                            )
+                        },
+                        |b| {
+                            format!(
+                                "@binding({}) {} ({})",
+                                b.binding,
+                                b.wgsl_name,
+                                if b.srgb { "sRGB" } else { "linear" }
+                            )
+                        },
+                    );
                 section = section
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child("Channel"),
+                            )
+                            .child(channel_pills),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .child(binding_info),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1042,10 +1203,196 @@ impl Editor {
                             ),
                     );
             }
+            MaterialNode::NormalMap {
+                path,
+                tiling,
+                strength,
+                ..
+            } => {
+                let label = if path.trim().is_empty() {
+                    "Pick Normal Map…".to_owned()
+                } else {
+                    path.clone()
+                };
+                section = section
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child("Normal Map"),
+                            )
+                            .child(
+                                div()
+                                    .id(("mat-nrm-cycle", id))
+                                    .cursor_pointer()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(theme.bar))
+                                    .border_1()
+                                    .border_color(rgb(theme.border))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.text))
+                                    .truncate()
+                                    .hover(|s| s.bg(rgb(theme.border)))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let textures = this.discover_project_textures();
+                                        if textures.is_empty() {
+                                            this.controls.notice =
+                                                "No .png/.jpg textures found under assets/".into();
+                                        } else {
+                                            let current =
+                                                match this.material_graph.graph.nodes.get(&id) {
+                                                    Some(MaterialNode::NormalMap {
+                                                        path, ..
+                                                    }) => path.as_str(),
+                                                    _ => "",
+                                                };
+                                            let pos = textures.iter().position(|t| t == current);
+                                            let next = pos.map_or_else(
+                                                || textures[0].clone(),
+                                                |i| textures[(i + 1) % textures.len()].clone(),
+                                            );
+                                            if this
+                                                .material_graph
+                                                .set_texture_path(id, next.clone())
+                                            {
+                                                this.controls.notice =
+                                                    format!("Normal map -> {next}");
+                                                this.sync_material_preview();
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(format!("Strength: {strength:.2}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(self.mat_btn("mat-nrm-dec", "-0.1", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.material_graph.adjust_normal_strength(id, -0.1);
+                                            if this.material_preview.enabled {
+                                                this.sync_material_preview();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.mat_btn("mat-nrm-inc", "+0.1", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.material_graph.adjust_normal_strength(id, 0.1);
+                                            if this.material_preview.enabled {
+                                                this.sync_material_preview();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(format!("UV Tiling: {:.2}×", tiling[0])),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(self.mat_btn("mat-ntile-dec", "-", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.material_graph.nudge_texture_tiling(id, -0.5);
+                                            this.sync_material_preview();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.mat_btn("mat-ntile-inc", "+", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.material_graph.nudge_texture_tiling(id, 0.5);
+                                            this.sync_material_preview();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    );
+                for (idx, sock) in self
+                    .material_graph
+                    .input_sockets(id)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let slot = sock.slot;
+                    let status = sock
+                        .connected
+                        .map_or_else(|| "Unconnected".to_owned(), |src| format!("<- #{src}"));
+                    section = section.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.))
+                            .child(
+                                div()
+                                    .text_color(rgb(theme.text))
+                                    .child(format!("{}: {status}", slot.label())),
+                            )
+                            .when(sock.connected.is_some(), |row| {
+                                row.child(
+                                    div()
+                                        .id(("mat-nrm-unlink", idx))
+                                        .cursor_pointer()
+                                        .rounded(px(4.))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .bg(rgb(theme.bar))
+                                        .text_color(rgb(theme.muted))
+                                        .hover(|s| {
+                                            s.bg(rgb(theme.border)).text_color(rgb(theme.text))
+                                        })
+                                        .child("Unlink")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.material_graph.disconnect_input(id, slot);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    );
+                }
+            }
             MaterialNode::MixColor { .. }
             | MaterialNode::MultiplyScalar { .. }
-            | MaterialNode::PbrOutput { .. } => {
-                if matches!(node, MaterialNode::PbrOutput { .. }) {
+            | MaterialNode::PbrOutput { .. }
+            | MaterialNode::PbrSurface { .. } => {
+                if matches!(
+                    node,
+                    MaterialNode::PbrOutput { .. } | MaterialNode::PbrSurface { .. }
+                ) {
                     let is_active = self.material_graph.graph.output == Some(id);
                     section = section.child(
                         self.mat_btn(

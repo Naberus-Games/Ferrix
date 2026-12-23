@@ -32,6 +32,198 @@ pub fn extract_material_texture_path(wgsl: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Parsed multi-channel texture directive from `MaterialGraph::compile_wgsl()` header comments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterialTextureRef {
+    /// 1-based `@group(2) @binding(<binding>)` slot index (`1..=4`).
+    pub binding: u32,
+    /// Semantic channel tag (`"albedo"`, `"normal"`, `"roughness"`, `"metallic"`).
+    pub channel: String,
+    /// Project-relative texture asset path.
+    pub path: String,
+    /// Upload as sRGB when `true`, or linear when `false`.
+    pub srgb: bool,
+}
+
+/// Extract all `// Texture[<channel>@<binding>(:srgb|:linear)]: <path>` directives
+/// emitted by `MaterialGraph::compile_wgsl()`, falling back to legacy `// Texture: <path>`.
+#[must_use]
+pub fn extract_material_textures(wgsl: &str) -> Vec<MaterialTextureRef> {
+    let mut out = Vec::new();
+    for line in wgsl
+        .lines()
+        .take_while(|l| l.trim().is_empty() || l.trim_start().starts_with("//"))
+    {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("// Texture[") else {
+            continue;
+        };
+        let Some((spec, path_part)) = rest.split_once("]:") else {
+            continue;
+        };
+        let path = path_part.trim();
+        if path.is_empty() {
+            continue;
+        }
+        let Some((channel, bind_spec)) = spec.split_once('@') else {
+            continue;
+        };
+        let (bind_str, space) = match bind_spec.split_once(':') {
+            Some((b, s)) => (b, Some(s)),
+            None => (bind_spec, None),
+        };
+        let Ok(binding) = bind_str.parse::<u32>() else {
+            continue;
+        };
+        if !(1..=4).contains(&binding) {
+            continue;
+        }
+        let srgb = match space {
+            Some("srgb") => true,
+            Some("linear") => false,
+            _ => channel == "albedo",
+        };
+        if !out
+            .iter()
+            .any(|r: &MaterialTextureRef| r.binding == binding)
+        {
+            out.push(MaterialTextureRef {
+                binding,
+                channel: channel.to_owned(),
+                path: path.to_owned(),
+                srgb,
+            });
+        }
+    }
+    if out.is_empty() {
+        if let Some(path) = extract_material_texture_path(wgsl) {
+            out.push(MaterialTextureRef {
+                binding: 1,
+                channel: "albedo".to_owned(),
+                path: path.to_owned(),
+                srgb: true,
+            });
+        }
+    }
+    out.sort_by_key(|r| r.binding);
+    out
+}
+
+/// One tightly packed RGBA8 texture slice to upload into a custom material binding slot.
+#[derive(Clone, Copy, Debug)]
+pub struct MaterialTextureSlice<'a> {
+    pub data: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    /// Upload as `Rgba8UnormSrgb` when `true` (albedo), or `Rgba8Unorm` when `false` (normal/roughness/metallic).
+    pub srgb: bool,
+}
+
+impl<'a> MaterialTextureSlice<'a> {
+    /// Create an sRGB RGBA8 texture slice (for albedo / base color maps).
+    #[must_use]
+    pub const fn srgb(data: &'a [u8], width: u32, height: u32) -> Self {
+        Self {
+            data,
+            width,
+            height,
+            srgb: true,
+        }
+    }
+
+    /// Create a linear RGBA8 texture slice (for normal, roughness, or metallic maps).
+    #[must_use]
+    pub const fn linear(data: &'a [u8], width: u32, height: u32) -> Self {
+        Self {
+            data,
+            width,
+            height,
+            srgb: false,
+        }
+    }
+}
+
+/// Multi-channel PBR textures for custom `MaterialGraph` pipelines (`@group(2)` bindings `1..=4`).
+///
+/// Any `None` slot falls back cleanly to a pre-allocated 1×1 default texture:
+/// - `albedo` (`@binding(1)`): white `[255, 255, 255, 255]` (sRGB)
+/// - `normal` (`@binding(2)`): flat tangent-space normal `[128, 128, 255, 255]` (`[0.5, 0.5, 1.0]`, linear)
+/// - `roughness` (`@binding(3)`): white `[255, 255, 255, 255]` (linear)
+/// - `metallic` (`@binding(4)`): white `[255, 255, 255, 255]` (linear)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MaterialTextures<'a> {
+    pub albedo: Option<MaterialTextureSlice<'a>>,
+    pub normal: Option<MaterialTextureSlice<'a>>,
+    pub roughness: Option<MaterialTextureSlice<'a>>,
+    pub metallic: Option<MaterialTextureSlice<'a>>,
+}
+
+impl<'a> MaterialTextures<'a> {
+    /// Returns `true` when all four texture slots are unbound.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.albedo.is_none()
+            && self.normal.is_none()
+            && self.roughness.is_none()
+            && self.metallic.is_none()
+    }
+
+    /// Assign a texture slice by its deterministic 1-based `@group(2)` binding index (`1..=4`).
+    pub fn set_binding(&mut self, binding: u32, slice: MaterialTextureSlice<'a>) {
+        match binding {
+            1 => self.albedo = Some(slice),
+            2 => self.normal = Some(slice),
+            3 => self.roughness = Some(slice),
+            4 => self.metallic = Some(slice),
+            _ => {}
+        }
+    }
+}
+
+fn material_sample_has_normal(eval_src: &str) -> bool {
+    let Some(idx) = eval_src.find("struct MaterialSample") else {
+        return false;
+    };
+    let rest = &eval_src[idx..];
+    let Some(open) = rest.find('{') else {
+        return false;
+    };
+    let after_open = &rest[open + 1..];
+    let Some(close) = after_open.find('}') else {
+        return false;
+    };
+    after_open[..close].lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("normal:") || trimmed.starts_with("normal ")
+    })
+}
+
+/// Compose a complete scene WGSL shader by splicing a `MaterialGraph` `eval_material(uv)`
+/// snippet into `scene.wgsl`, wiring tangent-space normal perturbation when `MaterialSample`
+/// exposes a `normal: vec3<f32>` field.
+#[must_use]
+pub fn compose_material_shader(eval_src: &str) -> String {
+    let base_wgsl = include_str!("scene.wgsl");
+    let mat_needle = "    var albedo = obj.color_roughness.xyz;\n    var roughness = clamp(obj.color_roughness.w, 0.08, 0.98);\n    var metallic = 0.05;\n    var n = base_n;";
+    let mat_hook = if material_sample_has_normal(eval_src) {
+        "    let mg = eval_material(v.uv);\n    var albedo = mg.base_color;\n    var roughness = clamp(mg.roughness, 0.04, 1.0);\n    var metallic = clamp(mg.metallic, 0.0, 1.0);\n    var n = base_n;\n    let dx_mg = dpdx(v.world_pos);\n    let dy_mg = dpdy(v.world_pos);\n    let du_mg = dpdx(v.uv);\n    let dv_mg = dpdy(v.uv);\n    let det_mg = du_mg.x * dv_mg.y - du_mg.y * dv_mg.x;\n    if abs(det_mg) > 1e-12 {\n        let raw_t_mg = (dx_mg * dv_mg.y - dy_mg * du_mg.y) * sign(det_mg);\n        let raw_b_mg = (dy_mg * du_mg.x - dx_mg * dv_mg.x) * sign(det_mg);\n        let t_len_mg = length(raw_t_mg);\n        let b_len_mg = length(raw_b_mg);\n        if t_len_mg > 1e-6 && b_len_mg > 1e-6 {\n            let t_mg = raw_t_mg / t_len_mg;\n            let b_mg = raw_b_mg / b_len_mg;\n            n = normalize(base_n * mg.normal.z + t_mg * mg.normal.x + b_mg * mg.normal.y);\n        }\n    }"
+    } else {
+        "    let mg = eval_material(v.uv);\n    var albedo = mg.base_color;\n    var roughness = clamp(mg.roughness, 0.04, 1.0);\n    var metallic = clamp(mg.metallic, 0.0, 1.0);\n    var n = base_n;"
+    };
+    let glb_mat_needle = "    if material.base_enabled.w > 0.5 {";
+    let glb_mat_hook = "    if false && material.base_enabled.w > 0.5 {";
+    let concrete_needle = "    } else if emissive < 0.1 {";
+    let concrete_hook = "    } else if false && emissive < 0.1 {";
+    let emissive_needle = "    lit = lit + albedo * emissive;";
+    let emissive_hook = "    lit = lit + albedo * emissive + mg.emissive;";
+    let patched = base_wgsl
+        .replacen(mat_needle, mat_hook, 1)
+        .replacen(glb_mat_needle, glb_mat_hook, 1)
+        .replacen(concrete_needle, concrete_hook, 1)
+        .replacen(emissive_needle, emissive_hook, 1);
+    format!("{eval_src}\n{patched}")
+}
+
 /// Maximum dynamic point lights evaluated per frame.
 pub const MAX_SCENE_LIGHTS: usize = 8;
 
@@ -212,6 +404,10 @@ pub struct SceneRenderer {
     point_origins: [Vec3; MAX_SCENE_LIGHTS],
     assets: assets::Assets,
     material_sampler: wgpu::Sampler,
+    default_white_srgb: wgpu::TextureView,
+    default_white_linear: wgpu::TextureView,
+    default_flat_normal: wgpu::TextureView,
+    default_material_uniform: wgpu::Buffer,
     meshlet_cull: meshlet_cull::SceneMeshletCuller,
     shadows: shadows::Shadows,
     pipeline_layout: wgpu::PipelineLayout,
@@ -432,12 +628,57 @@ impl SceneRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let upload_1x1 = |label: &'static str, rgba: [u8; 4], srgb: bool| {
+            device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: if srgb {
+                            TextureFormat::Rgba8UnormSrgb
+                        } else {
+                            TextureFormat::Rgba8Unorm
+                        },
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    },
+                    wgpu::util::TextureDataOrder::default(),
+                    &rgba,
+                )
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let default_white_srgb =
+            upload_1x1("Material default white sRGB", [255, 255, 255, 255], true);
+        let default_white_linear =
+            upload_1x1("Material default white linear", [255, 255, 255, 255], false);
+        let default_flat_normal =
+            upload_1x1("Material default flat normal", [128, 128, 255, 255], false);
+        let default_params: [f32; 8] = [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let default_material_uniform =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Material graph default uniform"),
+                contents: bytemuck::bytes_of(&default_params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
         Self {
             device: device.clone(),
             queue: queue.clone(),
             point_origins: [Vec3::ZERO; MAX_SCENE_LIGHTS],
             assets,
             material_sampler,
+            default_white_srgb,
+            default_white_linear,
+            default_flat_normal,
+            default_material_uniform,
             meshlet_cull,
             shadows,
             pipeline_layout,
@@ -506,18 +747,7 @@ impl SceneRenderer {
     }
 
     fn compile_material_pipeline(&self, eval_src: &str) -> Result<wgpu::RenderPipeline, String> {
-        let base_wgsl = include_str!("scene.wgsl");
-        let mat_needle = "    var albedo = obj.color_roughness.xyz;\n    var roughness = clamp(obj.color_roughness.w, 0.08, 0.98);\n    var metallic = 0.05;";
-        let mat_hook = "    let mg = eval_material(v.uv);\n    var albedo = mg.base_color;\n    var roughness = clamp(mg.roughness, 0.04, 1.0);\n    var metallic = clamp(mg.metallic, 0.0, 1.0);";
-        let concrete_needle = "    } else if emissive < 0.1 {";
-        let concrete_hook = "    } else if false && emissive < 0.1 {";
-        let emissive_needle = "    lit = lit + albedo * emissive;";
-        let emissive_hook = "    lit = lit + albedo * emissive + mg.emissive;";
-        let patched = base_wgsl
-            .replacen(mat_needle, mat_hook, 1)
-            .replacen(concrete_needle, concrete_hook, 1)
-            .replacen(emissive_needle, emissive_hook, 1);
-        let merged = format!("{eval_src}\n{patched}");
+        let merged = compose_material_shader(eval_src);
 
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = self
@@ -576,58 +806,94 @@ impl SceneRenderer {
         Ok(pipeline)
     }
 
-    fn create_albedo_bind_group(&self, rgba: &[u8], width: u32, height: u32) -> wgpu::BindGroup {
-        let upload = |data: &[u8], w: u32, h: u32, srgb: bool| {
-            self.device
-                .create_texture_with_data(
-                    &self.queue,
-                    &wgpu::TextureDescriptor {
-                        label: Some("Material graph texture"),
-                        size: wgpu::Extent3d {
-                            width: w.max(1),
-                            height: h.max(1),
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: if srgb {
-                            TextureFormat::Rgba8UnormSrgb
-                        } else {
-                            TextureFormat::Rgba8Unorm
-                        },
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                        texture_binding_view_dimension: None,
-                    },
-                    wgpu::util::TextureDataOrder::default(),
-                    data,
-                )
-                .create_view(&wgpu::TextureViewDescriptor::default())
-        };
-        let base_view = upload(rgba, width, height, true);
-        let flat_normal = upload(&[128, 128, 255, 255], 1, 1, false);
-        let white = upload(&[255, 255, 255, 255], 1, 1, false);
-        let params: [f32; 8] = [1.0, 1.0, 1.0, 1.0, 0.5, 0.0, 0.0, 0.0];
-        let factors = self
+    fn upload_material_slice(
+        &self,
+        label: &'static str,
+        slice: MaterialTextureSlice<'_>,
+    ) -> Result<wgpu::TextureView, String> {
+        let expected = (slice.width as usize)
+            .saturating_mul(slice.height as usize)
+            .saturating_mul(4);
+        if slice.width == 0 || slice.height == 0 || slice.data.len() != expected {
+            return Err(format!(
+                "{label}: invalid RGBA8 dimensions {}x{} for {} bytes",
+                slice.width,
+                slice.height,
+                slice.data.len()
+            ));
+        }
+        Ok(self
             .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Material graph uniform"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        group(
+            .create_texture_with_data(
+                &self.queue,
+                &wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: slice.width,
+                        height: slice.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: if slice.srgb {
+                        TextureFormat::Rgba8UnormSrgb
+                    } else {
+                        TextureFormat::Rgba8Unorm
+                    },
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                },
+                wgpu::util::TextureDataOrder::default(),
+                slice.data,
+            )
+            .create_view(&wgpu::TextureViewDescriptor::default()))
+    }
+
+    fn create_material_bind_group(
+        &self,
+        textures: MaterialTextures<'_>,
+    ) -> Result<Option<wgpu::BindGroup>, String> {
+        if textures.is_empty() {
+            return Ok(None);
+        }
+        let albedo_owned = match textures.albedo {
+            Some(s) => Some(self.upload_material_slice("Material graph albedo", s)?),
+            None => None,
+        };
+        let normal_owned = match textures.normal {
+            Some(s) => Some(self.upload_material_slice("Material graph normal", s)?),
+            None => None,
+        };
+        let roughness_owned = match textures.roughness {
+            Some(s) => Some(self.upload_material_slice("Material graph roughness", s)?),
+            None => None,
+        };
+        let metallic_owned = match textures.metallic {
+            Some(s) => Some(self.upload_material_slice("Material graph metallic", s)?),
+            None => None,
+        };
+        let base_view = albedo_owned.as_ref().unwrap_or(&self.default_white_srgb);
+        let normal_view = normal_owned.as_ref().unwrap_or(&self.default_flat_normal);
+        let mr_view = roughness_owned
+            .as_ref()
+            .unwrap_or(&self.default_white_linear);
+        let ao_view = metallic_owned
+            .as_ref()
+            .unwrap_or(&self.default_white_linear);
+        Ok(Some(group(
             &self.device,
             &self.assets.layout,
             &[
                 wgpu::BindingResource::Sampler(&self.material_sampler),
-                wgpu::BindingResource::TextureView(&base_view),
-                wgpu::BindingResource::TextureView(&flat_normal),
-                wgpu::BindingResource::TextureView(&white),
-                wgpu::BindingResource::TextureView(&white),
-                factors.as_entire_binding(),
+                wgpu::BindingResource::TextureView(base_view),
+                wgpu::BindingResource::TextureView(normal_view),
+                wgpu::BindingResource::TextureView(mr_view),
+                wgpu::BindingResource::TextureView(ao_view),
+                self.default_material_uniform.as_entire_binding(),
             ],
-        )
+        )))
     }
 
     /// Hot-bind a compiled `MaterialGraph` WGSL snippet (`eval_material(uv)`) onto the scene
@@ -637,7 +903,7 @@ impl SceneRenderer {
     /// # Errors
     /// Returns a validation error if the WGSL snippet does not compile cleanly.
     pub fn set_material_graph_wgsl(&mut self, wgsl_eval: Option<&str>) -> Result<(), String> {
-        self.set_material_graph_wgsl_with_texture(wgsl_eval, None)
+        self.set_material_graph_wgsl_with_textures(wgsl_eval, MaterialTextures::default())
     }
 
     /// Hot-bind a compiled `MaterialGraph` WGSL snippet with an optional custom RGBA8 albedo
@@ -650,12 +916,30 @@ impl SceneRenderer {
         wgsl_eval: Option<&str>,
         albedo_rgba: Option<(&[u8], u32, u32)>,
     ) -> Result<(), String> {
+        let textures = MaterialTextures {
+            albedo: albedo_rgba.map(|(data, w, h)| MaterialTextureSlice::srgb(data, w, h)),
+            ..MaterialTextures::default()
+        };
+        self.set_material_graph_wgsl_with_textures(wgsl_eval, textures)
+    }
+
+    /// Hot-bind a compiled `MaterialGraph` WGSL snippet with multi-channel PBR textures
+    /// (albedo, normal, roughness, metallic). Unbound channels fall back cleanly to default
+    /// flat normal `[0.5, 0.5, 1.0]` / white textures with zero extra GPU allocations.
+    ///
+    /// # Errors
+    /// Returns a validation error if the WGSL snippet or texture dimensions are invalid.
+    pub fn set_material_graph_wgsl_with_textures(
+        &mut self,
+        wgsl_eval: Option<&str>,
+        textures: MaterialTextures<'_>,
+    ) -> Result<(), String> {
         let Some(eval_src) = wgsl_eval else {
             self.custom_pipeline = None;
             return Ok(());
         };
         let pipeline = self.compile_material_pipeline(eval_src)?;
-        let bind_group = albedo_rgba.map(|(data, w, h)| self.create_albedo_bind_group(data, w, h));
+        let bind_group = self.create_material_bind_group(textures)?;
         self.custom_pipeline = Some(CompiledMaterial {
             pipeline,
             bind_group,
@@ -673,8 +957,27 @@ impl SceneRenderer {
         wgsl_eval: &str,
         albedo_rgba: Option<(&[u8], u32, u32)>,
     ) -> Result<(), String> {
+        let textures = MaterialTextures {
+            albedo: albedo_rgba.map(|(data, w, h)| MaterialTextureSlice::srgb(data, w, h)),
+            ..MaterialTextures::default()
+        };
+        self.set_material_slot_with_textures(key, wgsl_eval, textures)
+    }
+
+    /// Compile and bind a named per-object material slot with multi-channel PBR textures
+    /// (albedo, normal, roughness, metallic). Unbound channels fall back cleanly to default
+    /// flat normal `[0.5, 0.5, 1.0]` / white textures.
+    ///
+    /// # Errors
+    /// Returns a validation error if the WGSL snippet or texture dimensions are invalid.
+    pub fn set_material_slot_with_textures(
+        &mut self,
+        key: &str,
+        wgsl_eval: &str,
+        textures: MaterialTextures<'_>,
+    ) -> Result<(), String> {
         let pipeline = self.compile_material_pipeline(wgsl_eval)?;
-        let bind_group = albedo_rgba.map(|(data, w, h)| self.create_albedo_bind_group(data, w, h));
+        let bind_group = self.create_material_bind_group(textures)?;
         self.material_slots.insert(
             key.to_owned(),
             CompiledMaterial {
@@ -957,6 +1260,7 @@ impl SceneRenderer {
                 continue;
             }
             let mut override_group: Option<&wgpu::BindGroup> = None;
+            let mut has_custom_mat = false;
             if shadow.is_none() {
                 let want_preview = self.custom_pipeline.is_some()
                     && (!self.material_preview_selected_only || obj.selected);
@@ -967,6 +1271,7 @@ impl SceneRenderer {
                         .as_deref()
                         .and_then(|key| self.material_slots.get(key))
                 };
+                has_custom_mat = target_mat.is_some();
                 let target_pipeline = target_mat.map_or(&self.pipeline, |m| &m.pipeline);
                 override_group = target_mat.and_then(|m| m.bind_group.as_ref());
                 let target_ptr: *const wgpu::RenderPipeline = target_pipeline;
@@ -984,7 +1289,12 @@ impl SceneRenderer {
                 primitive = false;
                 for (part_idx, part) in parts.iter().enumerate() {
                     if shadow.is_none() {
-                        pass.set_bind_group(2, override_group.unwrap_or(&part.material), &[]);
+                        let mat_group = if has_custom_mat {
+                            override_group.unwrap_or(&self.assets.default)
+                        } else {
+                            &part.material
+                        };
+                        pass.set_bind_group(2, mat_group, &[]);
                     }
                     pass.set_vertex_buffer(0, part.vertices.slice(..));
                     let indirect_arg = if shadow.is_none() {
@@ -1289,6 +1599,125 @@ fn group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn validate_wgsl_naga(source: &str) {
+        let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
+            panic!("WGSL parse failed:\n{}", e.emit_to_string(source));
+        });
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator.validate(&module).unwrap_or_else(|e| {
+            panic!("WGSL validation failed:\n{}", e.emit_to_string(source));
+        });
+    }
+
+    #[test]
+    fn composed_multi_texture_and_normal_material_shader_passes_naga_validation() {
+        let multi_eval = "\
+// Generated by Ferrix MaterialGraph: MultiPbr
+// Texture: assets/tex/albedo.png
+// Texture[albedo@1:srgb]: assets/tex/albedo.png
+// Texture[normal@2:linear]: assets/tex/normal.png
+// Texture[roughness@3:linear]: assets/tex/rough.png
+// Texture[metallic@4:linear]: assets/tex/metal.png
+struct MaterialSample {
+    base_color: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    emissive: vec3<f32>,
+    normal: vec3<f32>,
+}
+
+fn unpack_normal_ts(encoded: vec3<f32>, strength: f32) -> vec3<f32> {
+    let ts = encoded * 2.0 - vec3<f32>(1.0, 1.0, 1.0);
+    return normalize(vec3<f32>(ts.x * strength, ts.y * strength, max(ts.z, 0.0001)));
+}
+
+fn eval_material(uv: vec2<f32>) -> MaterialSample {
+    var out: MaterialSample;
+    out.base_color = textureSample(base_map, linear_sampler, uv * vec2<f32>(2.0, 2.0)).rgb;
+    out.roughness = clamp(textureSample(mr_map, linear_sampler, uv * vec2<f32>(2.0, 2.0)).g, 0.04, 1.0);
+    out.metallic = clamp(textureSample(ao_map, linear_sampler, uv * vec2<f32>(2.0, 2.0)).b, 0.0, 1.0);
+    out.emissive = vec3<f32>(0.0, 0.0, 0.0);
+    out.normal = unpack_normal_ts(textureSample(normal_map, linear_sampler, uv * vec2<f32>(2.0, 2.0)).rgb, 1.25);
+    return out;
+}";
+        let composed = compose_material_shader(multi_eval);
+        assert!(composed.contains("mg.normal.z"));
+        validate_wgsl_naga(&composed);
+
+        // Legacy 4-field MaterialSample without `normal` also validates cleanly.
+        let legacy_eval = "\
+struct MaterialSample {
+    base_color: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    emissive: vec3<f32>,
+}
+fn eval_material(uv: vec2<f32>) -> MaterialSample {
+    var out: MaterialSample;
+    out.base_color = vec3<f32>(0.5, 0.6, 0.7);
+    out.roughness = 0.4;
+    out.metallic = 0.1;
+    out.emissive = vec3<f32>(0.0);
+    return out;
+}";
+        let legacy_composed = compose_material_shader(legacy_eval);
+        assert!(!legacy_composed.contains("mg.normal"));
+        validate_wgsl_naga(&legacy_composed);
+    }
+
+    #[test]
+    fn extract_material_textures_parses_multi_channel_headers_and_legacy_fallback() {
+        let multi = "\
+// Generated by Ferrix MaterialGraph: Brick
+// Texture: assets/tex/brick_albedo.png
+// Texture[albedo@1:srgb]: assets/tex/brick_albedo.png
+// Texture[normal@2:linear]: assets/tex/brick_normal.png
+// Texture[roughness@3:linear]: assets/tex/brick_rough.png
+// Texture[metallic@4:linear]: assets/tex/brick_metal.png
+struct MaterialSample {}";
+        assert_eq!(
+            extract_material_texture_path(multi),
+            Some("assets/tex/brick_albedo.png")
+        );
+        let refs = extract_material_textures(multi);
+        assert_eq!(refs.len(), 4);
+        assert_eq!(refs[0].binding, 1);
+        assert_eq!(refs[0].channel, "albedo");
+        assert!(refs[0].srgb);
+        assert_eq!(refs[1].binding, 2);
+        assert_eq!(refs[1].channel, "normal");
+        assert!(!refs[1].srgb);
+        assert_eq!(refs[2].binding, 3);
+        assert_eq!(refs[2].channel, "roughness");
+        assert_eq!(refs[3].binding, 4);
+        assert_eq!(refs[3].channel, "metallic");
+
+        // Legacy single-texture header falls back to binding 1 sRGB.
+        let legacy = "// Generated by Ferrix\n// Texture: assets/tex/old.png\n";
+        let legacy_refs = extract_material_textures(legacy);
+        assert_eq!(legacy_refs.len(), 1);
+        assert_eq!(legacy_refs[0].binding, 1);
+        assert_eq!(legacy_refs[0].path, "assets/tex/old.png");
+        assert!(legacy_refs[0].srgb);
+
+        // MaterialTextures binding helper assigns all 4 slots cleanly.
+        let px = [255_u8; 4];
+        let mut tex = MaterialTextures::default();
+        assert!(tex.is_empty());
+        tex.set_binding(1, MaterialTextureSlice::srgb(&px, 1, 1));
+        tex.set_binding(2, MaterialTextureSlice::linear(&px, 1, 1));
+        tex.set_binding(3, MaterialTextureSlice::linear(&px, 1, 1));
+        tex.set_binding(4, MaterialTextureSlice::linear(&px, 1, 1));
+        assert!(!tex.is_empty());
+        assert!(tex.albedo.is_some());
+        assert!(tex.normal.is_some());
+        assert!(tex.roughness.is_some());
+        assert!(tex.metallic.is_some());
+    }
 
     #[test]
     #[ignore = "requires compute and a GPU adapter"]
@@ -1624,5 +2053,167 @@ fn eval_material(uv: vec2<f32>) -> MaterialSample {
         readback.unmap();
         renderer.clear_material_slots();
         assert!(!renderer.has_material_slot("assets/materials/red.mat.ron"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    #[ignore = "requires a GPU adapter"]
+    fn multi_texture_normal_map_perturbs_shading_and_falls_back_when_unbound() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let (_, device, queue) =
+            pollster::block_on(crate::adapter::connect(&instance, None)).unwrap();
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = SceneRenderer::new(&device, &queue, format, 128, 128);
+
+        let multi_wgsl = "\
+struct MaterialSample {
+    base_color: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    emissive: vec3<f32>,
+    normal: vec3<f32>,
+}
+fn unpack_normal_ts(encoded: vec3<f32>, strength: f32) -> vec3<f32> {
+    let ts = encoded * 2.0 - vec3<f32>(1.0, 1.0, 1.0);
+    return normalize(vec3<f32>(ts.x * strength, ts.y * strength, max(ts.z, 0.0001)));
+}
+fn eval_material(uv: vec2<f32>) -> MaterialSample {
+    var out: MaterialSample;
+    out.base_color = textureSample(base_map, linear_sampler, uv).rgb;
+    out.roughness = clamp(textureSample(mr_map, linear_sampler, uv).g, 0.04, 1.0);
+    out.metallic = clamp(textureSample(ao_map, linear_sampler, uv).b, 0.0, 1.0);
+    out.emissive = vec3<f32>(0.0);
+    out.normal = unpack_normal_ts(textureSample(normal_map, linear_sampler, uv).rgb, 1.0);
+    return out;
+}";
+        // Left box: unbound multi-texture slot (falls back to white albedo + flat [0.5, 0.5, 1.0] normal).
+        renderer
+            .set_material_slot_with_textures("mat/flat", multi_wgsl, MaterialTextures::default())
+            .unwrap();
+        // Right box: tilted normal pointing away from sun key light (-X, +Y, +Z) -> darker shading.
+        let white_1x1 = [220_u8, 220, 220, 255];
+        let tilted_normal_1x1 = [250_u8, 10, 130, 255];
+        let rough_1x1 = [180_u8, 180, 180, 255];
+        let metal_1x1 = [0_u8, 0, 0, 255];
+        renderer
+            .set_material_slot_with_textures(
+                "mat/bumped",
+                multi_wgsl,
+                MaterialTextures {
+                    albedo: Some(MaterialTextureSlice::srgb(&white_1x1, 1, 1)),
+                    normal: Some(MaterialTextureSlice::linear(&tilted_normal_1x1, 1, 1)),
+                    roughness: Some(MaterialTextureSlice::linear(&rough_1x1, 1, 1)),
+                    metallic: Some(MaterialTextureSlice::linear(&metal_1x1, 1, 1)),
+                },
+            )
+            .unwrap();
+
+        let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("multi texture normal test target"),
+            size: wgpu::Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let objects = [
+            SceneObject {
+                mesh: None,
+                material: Some(std::sync::Arc::new("mat/flat".into())),
+                model: Mat4::from_translation(Vec3::new(-1.1, 0.5, 0.0)),
+                color: [1.0, 1.0, 1.0],
+                roughness: 0.5,
+                emissive: 0.0,
+                shape: PrimitiveShape::Box,
+                selected: false,
+            },
+            SceneObject {
+                mesh: None,
+                material: Some(std::sync::Arc::new("mat/bumped".into())),
+                model: Mat4::from_translation(Vec3::new(1.1, 0.5, 0.0)),
+                color: [1.0, 1.0, 1.0],
+                roughness: 0.5,
+                emissive: 0.0,
+                shape: PrimitiveShape::Box,
+                selected: false,
+            },
+        ];
+        let eye = Vec3::new(0.0, 1.0, 4.0);
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0.0, 0.5, 0.0), Vec3::Y);
+        let proj =
+            glam::camera::rh::proj::directx::perspective(45.0_f32.to_radians(), 1.0, 0.1, 40.0);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        renderer.encode(
+            &mut encoder,
+            &queue,
+            &target_view,
+            &objects,
+            &[],
+            SceneEnvironment::default(),
+            eye,
+            proj * view,
+        );
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("multi texture normal readback"),
+            size: 128 * 128 * 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(128 * 4),
+                    rows_per_image: Some(128),
+                },
+            },
+            target_tex.size(),
+        );
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let pixels = slice.get_mapped_range().unwrap();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * 128 + x) * 4;
+            [
+                pixels[off],
+                pixels[off + 1],
+                pixels[off + 2],
+                pixels[off + 3],
+            ]
+        };
+        let left = px(32, 64);
+        let right = px(96, 64);
+        assert!(
+            left[0] > 40 && left[1] > 40 && left[2] > 40,
+            "expected unbound fallback left box to render lit white, got {left:?}"
+        );
+        assert_ne!(
+            left, right,
+            "expected tilted normal map on right box to perturb shading vs flat left box"
+        );
+        drop(pixels);
+        readback.unmap();
     }
 }
