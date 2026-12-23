@@ -34,12 +34,12 @@ pub fn find_standalone_binary(bin_name: &str) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join(&file);
-        if candidate.is_file() {
-            return Some(candidate);
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(&file);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     if let Some(paths) = env::var_os("PATH") {
@@ -640,10 +640,10 @@ fn terrain(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Resul
         "meshlets" => json!({"action": "meshlets"}),
         _ => return Err("expected terrain create | sculpt | sample | meshlets".into()),
     };
-    if sub != "create"
-        && let Some(v) = id
-    {
-        arg["id"] = json!(v);
+    if sub != "create" {
+        if let Some(v) = id {
+            arg["id"] = json!(v);
+        }
     }
     if let Some(v) = preset {
         arg["preset"] = json!(v);
@@ -1354,7 +1354,10 @@ fn build_project(root: &Path, mut args: Vec<String>) -> Result<()> {
 
     let binary = if no_binary {
         None
-    } else if !rebuild && let Some(prebuilt) = find_standalone_binary("horror_kit") {
+    } else if let Some(prebuilt) = (!rebuild)
+        .then(|| find_standalone_binary("horror_kit"))
+        .flatten()
+    {
         Some(prebuilt)
     } else {
         Some(cargo_build_binary(

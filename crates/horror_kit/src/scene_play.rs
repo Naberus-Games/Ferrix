@@ -662,13 +662,12 @@ impl LiveScene {
             self.physics
                 .borrow_mut()
                 .step(&mut self.world, &self.collected, self.vel);
-        if let Some(gy) = sample_terrains(&self.terrains, self.player_pos.x, self.player_pos.z)
-            && self.player_pos.y <= gy + 0.02
-            && self.vel.y <= 0.0
-        {
-            self.player_pos.y = gy;
-            self.vel.y = 0.0;
-            self.grounded = true;
+        if let Some(gy) = sample_terrains(&self.terrains, self.player_pos.x, self.player_pos.z) {
+            if self.player_pos.y <= gy + 0.02 && self.vel.y <= 0.0 {
+                self.player_pos.y = gy;
+                self.vel.y = 0.0;
+                self.grounded = true;
+            }
         }
 
         let horiz_speed = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();

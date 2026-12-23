@@ -303,14 +303,14 @@ pub fn drawables_png(
 
     if opts.include_hud {
         let hud_path = project_root.join(".ferrix/hud.ron");
-        if let Ok(src) = std::fs::read_to_string(&hud_path)
-            && let Ok(tree) = UiTree::from_ron(&src)
-        {
-            let mut layout = LayoutEngine::new();
-            if layout.solve(&tree, width, height, 1.0).is_ok() {
-                let mut ui = UiRenderer::new(&device, format);
-                ui.prepare(&device, &queue, width, height, layout.instances());
-                ui.encode(&mut encoder, &target_view);
+        if let Ok(src) = std::fs::read_to_string(&hud_path) {
+            if let Ok(tree) = UiTree::from_ron(&src) {
+                let mut layout = LayoutEngine::new();
+                if layout.solve(&tree, width, height, 1.0).is_ok() {
+                    let mut ui = UiRenderer::new(&device, format);
+                    ui.prepare(&device, &queue, width, height, layout.instances());
+                    ui.encode(&mut encoder, &target_view);
+                }
             }
         }
     }

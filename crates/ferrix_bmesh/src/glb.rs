@@ -150,10 +150,10 @@ pub fn encode_glb(mesh: &BMesh, material: GlbMaterial) -> Result<Vec<u8>, String
 /// Returns mesh validation or filesystem I/O errors.
 pub fn write_glb(mesh: &BMesh, material: GlbMaterial, path: &Path) -> Result<(), String> {
     let bytes = encode_glb(mesh, material)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e: io::Error| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e: io::Error| e.to_string())?;
+        }
     }
     fs::write(path, bytes).map_err(|e: io::Error| e.to_string())
 }
@@ -429,51 +429,51 @@ pub fn encode_skinned_glb(
             ));
 
             let target_node = ch.joint_index + 1;
-            if let Some(translations) = &ch.translations
-                && translations.len() == ch.times.len()
-            {
-                buf.clear();
-                for v in translations {
-                    for f in v {
-                        buf.extend_from_slice(&f.to_le_bytes());
+            if let Some(translations) = &ch.translations {
+                if translations.len() == ch.times.len() {
+                    buf.clear();
+                    for v in translations {
+                        for f in v {
+                            buf.extend_from_slice(&f.to_le_bytes());
+                        }
                     }
+                    let bv = push_view(&mut bin, &mut buffer_views, &buf, None);
+                    let out_acc = accessors.len();
+                    accessors.push(format!(
+                        "{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}}",
+                        translations.len()
+                    ));
+                    let s_idx = samplers.len();
+                    samplers.push(format!(
+                        "{{\"input\":{t_acc},\"interpolation\":\"LINEAR\",\"output\":{out_acc}}}"
+                    ));
+                    channels.push(format!(
+                        "{{\"sampler\":{s_idx},\"target\":{{\"node\":{target_node},\"path\":\"translation\"}}}}"
+                    ));
                 }
-                let bv = push_view(&mut bin, &mut buffer_views, &buf, None);
-                let out_acc = accessors.len();
-                accessors.push(format!(
-                    "{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}}",
-                    translations.len()
-                ));
-                let s_idx = samplers.len();
-                samplers.push(format!(
-                    "{{\"input\":{t_acc},\"interpolation\":\"LINEAR\",\"output\":{out_acc}}}"
-                ));
-                channels.push(format!(
-                    "{{\"sampler\":{s_idx},\"target\":{{\"node\":{target_node},\"path\":\"translation\"}}}}"
-                ));
             }
-            if let Some(rotations) = &ch.rotations
-                && rotations.len() == ch.times.len()
-            {
-                buf.clear();
-                for q in rotations {
-                    for f in q {
-                        buf.extend_from_slice(&f.to_le_bytes());
+            if let Some(rotations) = &ch.rotations {
+                if rotations.len() == ch.times.len() {
+                    buf.clear();
+                    for q in rotations {
+                        for f in q {
+                            buf.extend_from_slice(&f.to_le_bytes());
+                        }
                     }
+                    let bv = push_view(&mut bin, &mut buffer_views, &buf, None);
+                    let out_acc = accessors.len();
+                    accessors.push(format!(
+                        "{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{},\"type\":\"VEC4\"}}",
+                        rotations.len()
+                    ));
+                    let s_idx = samplers.len();
+                    samplers.push(format!(
+                        "{{\"input\":{t_acc},\"interpolation\":\"LINEAR\",\"output\":{out_acc}}}"
+                    ));
+                    channels.push(format!(
+                        "{{\"sampler\":{s_idx},\"target\":{{\"node\":{target_node},\"path\":\"rotation\"}}}}"
+                    ));
                 }
-                let bv = push_view(&mut bin, &mut buffer_views, &buf, None);
-                let out_acc = accessors.len();
-                accessors.push(format!(
-                    "{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{},\"type\":\"VEC4\"}}",
-                    rotations.len()
-                ));
-                let s_idx = samplers.len();
-                samplers.push(format!(
-                    "{{\"input\":{t_acc},\"interpolation\":\"LINEAR\",\"output\":{out_acc}}}"
-                ));
-                channels.push(format!(
-                    "{{\"sampler\":{s_idx},\"target\":{{\"node\":{target_node},\"path\":\"rotation\"}}}}"
-                ));
             }
         }
         if !channels.is_empty() {
@@ -552,10 +552,10 @@ pub fn write_skinned_glb(
     path: &Path,
 ) -> Result<(), String> {
     let bytes = encode_skinned_glb(mesh, material, skeleton, weights, animations)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e: io::Error| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e: io::Error| e.to_string())?;
+        }
     }
     fs::write(path, bytes).map_err(|e: io::Error| e.to_string())
 }

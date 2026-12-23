@@ -148,21 +148,23 @@ pub struct CacheSummary {
 #[must_use]
 pub fn resolve_main_scene_rel(project_dir: &Path) -> String {
     let manifest_path = project_dir.join(".ferrix/project.ron");
-    if let Ok(raw) = fs::read_to_string(&manifest_path)
-        && let Ok(manifest) = ProjectManifest::from_ron(&raw)
-        && let Some(configured) = manifest
-            .main_scene
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        if project_dir.join(configured).is_file() {
-            return configured.replace('\\', "/");
+    if let Ok(raw) = fs::read_to_string(&manifest_path) {
+        if let Ok(manifest) = ProjectManifest::from_ron(&raw) {
+            if let Some(configured) = manifest
+                .main_scene
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if project_dir.join(configured).is_file() {
+                    return configured.replace('\\', "/");
+                }
+                if project_dir.join(LEGACY_MAIN_SCENE).is_file() {
+                    return LEGACY_MAIN_SCENE.into();
+                }
+                return configured.replace('\\', "/");
+            }
         }
-        if project_dir.join(LEGACY_MAIN_SCENE).is_file() {
-            return LEGACY_MAIN_SCENE.into();
-        }
-        return configured.replace('\\', "/");
     }
     if project_dir.join(DEFAULT_MAIN_SCENE).is_file() {
         return DEFAULT_MAIN_SCENE.into();

@@ -170,23 +170,25 @@ pub struct Server(Arc<Mutex<ServerState>>);
 /// `main_scene`, falling back to legacy `.ferrix/sandbox.ron`).
 #[must_use]
 pub fn resolve_default_scene(root: &Path) -> PathBuf {
-    if let Ok(raw) = std::fs::read_to_string(root.join(".ferrix/project.ron"))
-        && let Some(line) = raw
+    if let Ok(raw) = std::fs::read_to_string(root.join(".ferrix/project.ron")) {
+        if let Some(line) = raw
             .lines()
             .find(|l| l.trim_start().starts_with("main_scene:"))
-        && let Some((_, rest)) = line.split_once(':')
-    {
-        let trimmed = rest.trim().trim_end_matches(',');
-        let inner = trimmed
-            .strip_prefix("Some(")
-            .and_then(|s| s.strip_suffix(')'))
-            .unwrap_or(trimmed)
-            .trim()
-            .trim_matches('"');
-        if !inner.is_empty() && inner != "None" {
-            let candidate = root.join(inner);
-            if candidate.is_file() {
-                return candidate;
+        {
+            if let Some((_, rest)) = line.split_once(':') {
+                let trimmed = rest.trim().trim_end_matches(',');
+                let inner = trimmed
+                    .strip_prefix("Some(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(trimmed)
+                    .trim()
+                    .trim_matches('"');
+                if !inner.is_empty() && inner != "None" {
+                    let candidate = root.join(inner);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
             }
         }
     }
@@ -315,10 +317,10 @@ impl Server {
                     .map_err(|e| e.to_string())?;
                     if let Some(out_path) = req.output_path {
                         let p = PathBuf::from(&out_path);
-                        if let Some(parent) = p.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        if let Some(parent) = p.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
                         }
                         fs::write(&p, &bytes).map_err(|e| e.to_string())?;
                     }

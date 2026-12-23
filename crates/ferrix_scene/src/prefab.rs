@@ -33,12 +33,13 @@ pub fn save_prefab(
     loop {
         let mut added = false;
         for (&sid, &e) in &by_id {
-            if !included.contains(&sid)
-                && let Some(parent) = world.get::<Parent>(e)
-                && included.contains(&parent.0.0)
-            {
-                included.insert(sid);
-                added = true;
+            if !included.contains(&sid) {
+                if let Some(parent) = world.get::<Parent>(e) {
+                    if included.contains(&parent.0.0) {
+                        included.insert(sid);
+                        added = true;
+                    }
+                }
             }
         }
         if !added {
@@ -69,10 +70,10 @@ pub fn save_prefab(
         }
     }
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
     }
     registry
         .save(&subset, DocumentKind::Prefab, path)
@@ -94,15 +95,15 @@ pub fn instantiate_prefab(
     translation: Option<[f32; 3]>,
     name_override: Option<&str>,
 ) -> Result<Vec<u64>, String> {
-    if let Some(t) = translation
-        && !t.iter().all(|v| v.is_finite())
-    {
-        return Err("prefab translation must be finite".into());
+    if let Some(t) = translation {
+        if !t.iter().all(|v| v.is_finite()) {
+            return Err("prefab translation must be finite".into());
+        }
     }
-    if let Some(n) = name_override
-        && (n.trim().is_empty() || n.len() > 256)
-    {
-        return Err("prefab name override must be non-empty and <= 256 bytes".into());
+    if let Some(n) = name_override {
+        if n.trim().is_empty() || n.len() > 256 {
+            return Err("prefab name override must be non-empty and <= 256 bytes".into());
+        }
     }
 
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -142,9 +143,7 @@ pub fn instantiate_prefab(
             world.insert(root, tf);
         }
     }
-    if let Some(name) = name_override
-        && let Some(&first_root) = roots.first()
-    {
+    if let (Some(name), Some(&first_root)) = (name_override, roots.first()) {
         world.insert(first_root, Name(name.to_owned()));
     }
 

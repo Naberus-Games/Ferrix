@@ -188,15 +188,15 @@ pub fn execute_anim_edit(session: &mut Session, req: AnimEditReq) -> Result<Valu
         AnimAction::SetClip => {
             let id = req.id.ok_or("entity id required for set_clip")?;
             let revision = req.revision.ok_or("revision required for set_clip")?;
-            if let Some(d) = req.duration
-                && (!d.is_finite() || d <= 0.0)
-            {
-                return Err("duration must be positive and finite".into());
+            if let Some(d) = req.duration {
+                if !d.is_finite() || d <= 0.0 {
+                    return Err("duration must be positive and finite".into());
+                }
             }
-            if let Some(s) = req.speed
-                && !s.is_finite()
-            {
-                return Err("speed must be finite".into());
+            if let Some(s) = req.speed {
+                if !s.is_finite() {
+                    return Err("speed must be finite".into());
+                }
             }
             let (status, player) = session.mutate_world(revision, |_reg, world| {
                 let e = find_entity(world, id)?;
@@ -437,10 +437,10 @@ pub fn execute_material(session: &mut Session, req: MaterialReq) -> Result<Value
             if mat_dir.is_dir() {
                 for entry in fs::read_dir(&mat_dir).map_err(|e| e.to_string())? {
                     let path = entry.map_err(|e| e.to_string())?.path();
-                    if let Some(name) = path.file_name().and_then(|s| s.to_str())
-                        && let Some(stem) = name.strip_suffix(".mat.ron")
-                    {
-                        items.push(stem.to_owned());
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        if let Some(stem) = name.strip_suffix(".mat.ron") {
+                            items.push(stem.to_owned());
+                        }
                     }
                 }
             }
@@ -556,10 +556,10 @@ pub fn execute_plugin_run(project_root: &Path, req: &PluginRunReq) -> Result<Val
             if dir.is_dir() {
                 for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
                     let path = entry.map_err(|e| e.to_string())?.path();
-                    if path.is_dir()
-                        && let Ok((manifest, _)) = ferrix_plugin::read_verified_plugin(&path)
-                    {
-                        plugins.push(manifest);
+                    if path.is_dir() {
+                        if let Ok((manifest, _)) = ferrix_plugin::read_verified_plugin(&path) {
+                            plugins.push(manifest);
+                        }
                     }
                 }
             }

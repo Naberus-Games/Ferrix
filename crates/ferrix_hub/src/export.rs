@@ -652,12 +652,13 @@ pub fn preview_export(options: &ExportOptions) -> Result<ExportPreview, ExportEr
     }
 
     let mut will_include_binary = false;
-    if bin_dest.is_some()
-        && let Some(src_bin) = &options.runtime_binary
-        && src_bin.is_file()
-    {
-        total_bytes += fs::metadata(src_bin)?.len();
-        will_include_binary = true;
+    if bin_dest.is_some() {
+        if let Some(src_bin) = &options.runtime_binary {
+            if src_bin.is_file() {
+                total_bytes += fs::metadata(src_bin)?.len();
+                will_include_binary = true;
+            }
+        }
     }
 
     let host_compatible = options.target.is_host_native();
@@ -1161,7 +1162,14 @@ mod tests {
                 include_paths: vec!["README.txt".into()],
                 exclude_patterns: vec!["assets/dev/".into(), "*.psd".into()],
                 metadata,
-                post_export_hook: Some("echo \"$FERRIX_EXPORT_TARGET\" > hook_ran.txt".into()),
+                post_export_hook: Some(
+                    if cfg!(windows) {
+                        "echo %FERRIX_EXPORT_TARGET%>hook_ran.txt"
+                    } else {
+                        "echo \"$FERRIX_EXPORT_TARGET\" > hook_ran.txt"
+                    }
+                    .into(),
+                ),
             },
         })
         .unwrap();

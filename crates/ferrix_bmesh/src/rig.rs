@@ -59,13 +59,13 @@ impl Skeleton {
         if self.bones.iter().any(|b| b.name == bone.name) {
             return Err(format!("duplicate bone name {:?}", bone.name));
         }
-        if let Some(parent) = bone.parent
-            && parent >= self.bones.len()
-        {
-            return Err(format!(
-                "bone {:?} references out-of-range parent index {parent}",
-                bone.name
-            ));
+        if let Some(parent) = bone.parent {
+            if parent >= self.bones.len() {
+                return Err(format!(
+                    "bone {:?} references out-of-range parent index {parent}",
+                    bone.name
+                ));
+            }
         }
         if bone.length() <= 1e-5 {
             return Err(format!("bone {:?} must have non-zero length", bone.name));
@@ -426,10 +426,10 @@ pub fn skin_mesh_cpu(
         let mut skinned = Vec3::ZERO;
         for slot in 0..4 {
             let w = inf.weights[slot];
-            if w > 0.0
-                && let Some(&m) = skin_mats.get(inf.joints[slot] as usize)
-            {
-                skinned += m.transform_point3(p) * w;
+            if w > 0.0 {
+                if let Some(&m) = skin_mats.get(inf.joints[slot] as usize) {
+                    skinned += m.transform_point3(p) * w;
+                }
             }
         }
         v.position = skinned.to_array();

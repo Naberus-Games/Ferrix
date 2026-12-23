@@ -216,20 +216,20 @@ impl SceneMeshletCuller {
                 continue;
             };
             for (part_idx, part) in parts.iter().enumerate() {
-                if let Some(mp) = &part.meshlets
-                    && self.reset_args.len() < MAX_INDIRECT_DRAWS
-                {
-                    let slot = self.reset_args.len() as u32;
-                    let dst_base = total_needed as u32;
-                    total_needed += mp.max_indices as usize;
-                    self.slots.insert((obj_idx, part_idx), slot);
-                    self.reset_args.push(DrawIndexedIndirect {
-                        index_count: 0,
-                        instance_count: 1,
-                        first_index: dst_base,
-                        base_vertex: 0,
-                        first_instance: 0,
-                    });
+                if let Some(mp) = &part.meshlets {
+                    if self.reset_args.len() < MAX_INDIRECT_DRAWS {
+                        let slot = self.reset_args.len() as u32;
+                        let dst_base = total_needed as u32;
+                        total_needed += mp.max_indices as usize;
+                        self.slots.insert((obj_idx, part_idx), slot);
+                        self.reset_args.push(DrawIndexedIndirect {
+                            index_count: 0,
+                            instance_count: 1,
+                            first_index: dst_base,
+                            base_vertex: 0,
+                            first_instance: 0,
+                        });
+                    }
                 }
             }
         }

@@ -653,54 +653,54 @@ pub fn voxel_remesh(mesh: &BMesh, voxel_size: f32) -> Result<(BMesh, RemeshRepor
                 // X-aligned edge (x,y,z) -> (x+1,y,z)
                 if x + 1 < nx {
                     let sx = sdf[idx3(x + 1, y, z)] < 0.0;
-                    if s0 != sx
-                        && let (Some(a), Some(b), Some(c), Some(d)) = (
+                    if s0 != sx {
+                        if let (Some(a), Some(b), Some(c), Some(d)) = (
                             cell_vert[cell_idx(x, y - 1, z - 1)],
                             cell_vert[cell_idx(x, y, z - 1)],
                             cell_vert[cell_idx(x, y, z)],
                             cell_vert[cell_idx(x, y - 1, z)],
-                        )
-                    {
-                        if s0 {
-                            out_faces.push(vec![a, b, c, d]);
-                        } else {
-                            out_faces.push(vec![d, c, b, a]);
+                        ) {
+                            if s0 {
+                                out_faces.push(vec![a, b, c, d]);
+                            } else {
+                                out_faces.push(vec![d, c, b, a]);
+                            }
                         }
                     }
                 }
                 // Y-aligned edge (x,y,z) -> (x,y+1,z)
                 if y + 1 < ny {
                     let sy = sdf[idx3(x, y + 1, z)] < 0.0;
-                    if s0 != sy
-                        && let (Some(a), Some(b), Some(c), Some(d)) = (
+                    if s0 != sy {
+                        if let (Some(a), Some(b), Some(c), Some(d)) = (
                             cell_vert[cell_idx(x - 1, y, z - 1)],
                             cell_vert[cell_idx(x - 1, y, z)],
                             cell_vert[cell_idx(x, y, z)],
                             cell_vert[cell_idx(x, y, z - 1)],
-                        )
-                    {
-                        if s0 {
-                            out_faces.push(vec![a, b, c, d]);
-                        } else {
-                            out_faces.push(vec![d, c, b, a]);
+                        ) {
+                            if s0 {
+                                out_faces.push(vec![a, b, c, d]);
+                            } else {
+                                out_faces.push(vec![d, c, b, a]);
+                            }
                         }
                     }
                 }
                 // Z-aligned edge (x,y,z) -> (x,y,z+1)
                 if z + 1 < nz {
                     let sz = sdf[idx3(x, y, z + 1)] < 0.0;
-                    if s0 != sz
-                        && let (Some(a), Some(b), Some(c), Some(d)) = (
+                    if s0 != sz {
+                        if let (Some(a), Some(b), Some(c), Some(d)) = (
                             cell_vert[cell_idx(x - 1, y - 1, z)],
                             cell_vert[cell_idx(x, y - 1, z)],
                             cell_vert[cell_idx(x, y, z)],
                             cell_vert[cell_idx(x - 1, y, z)],
-                        )
-                    {
-                        if s0 {
-                            out_faces.push(vec![a, b, c, d]);
-                        } else {
-                            out_faces.push(vec![d, c, b, a]);
+                        ) {
+                            if s0 {
+                                out_faces.push(vec![a, b, c, d]);
+                            } else {
+                                out_faces.push(vec![d, c, b, a]);
+                            }
                         }
                     }
                 }

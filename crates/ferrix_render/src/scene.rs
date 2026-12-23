@@ -987,9 +987,12 @@ impl SceneRenderer {
                         pass.set_bind_group(2, override_group.unwrap_or(&part.material), &[]);
                     }
                     pass.set_vertex_buffer(0, part.vertices.slice(..));
-                    if shadow.is_none()
-                        && let Some(arg_offset) = self.meshlet_cull.indirect_slot(idx, part_idx)
-                    {
+                    let indirect_arg = if shadow.is_none() {
+                        self.meshlet_cull.indirect_slot(idx, part_idx)
+                    } else {
+                        None
+                    };
+                    if let Some(arg_offset) = indirect_arg {
                         pass.set_index_buffer(
                             self.meshlet_cull.visible_indices_buffer().slice(..),
                             wgpu::IndexFormat::Uint32,

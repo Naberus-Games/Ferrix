@@ -140,10 +140,10 @@ pub fn execute_prefab(session: &mut Session, req: PrefabReq) -> Result<Value, St
                 for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
                     let entry = entry.map_err(|e| e.to_string())?;
                     let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("ron")
-                        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                    {
-                        items.push(stem.to_owned());
+                    if path.extension().and_then(|e| e.to_str()) == Some("ron") {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            items.push(stem.to_owned());
+                        }
                     }
                 }
             }
@@ -605,10 +605,10 @@ fn maybe_capture_pov(
         .map_err(|e| e.to_string())?;
     if let Some(out) = &req.output_path {
         let path = PathBuf::from(out);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
         }
         fs::write(&path, &bytes).map_err(|e| e.to_string())?;
     }
@@ -674,51 +674,51 @@ fn check_assertion(
     assertion: &PlayAssertion,
 ) -> Result<(), String> {
     let [px, py, pz] = snap.player_pos;
-    if let Some(v) = assertion.min_x
-        && px < v
-    {
-        return Err(format!("step {step_idx}: player x {px:.3} < min_x {v}"));
+    if let Some(v) = assertion.min_x {
+        if px < v {
+            return Err(format!("step {step_idx}: player x {px:.3} < min_x {v}"));
+        }
     }
-    if let Some(v) = assertion.max_x
-        && px > v
-    {
-        return Err(format!("step {step_idx}: player x {px:.3} > max_x {v}"));
+    if let Some(v) = assertion.max_x {
+        if px > v {
+            return Err(format!("step {step_idx}: player x {px:.3} > max_x {v}"));
+        }
     }
-    if let Some(v) = assertion.min_y
-        && py < v
-    {
-        return Err(format!("step {step_idx}: player y {py:.3} < min_y {v}"));
+    if let Some(v) = assertion.min_y {
+        if py < v {
+            return Err(format!("step {step_idx}: player y {py:.3} < min_y {v}"));
+        }
     }
-    if let Some(v) = assertion.max_y
-        && py > v
-    {
-        return Err(format!("step {step_idx}: player y {py:.3} > max_y {v}"));
+    if let Some(v) = assertion.max_y {
+        if py > v {
+            return Err(format!("step {step_idx}: player y {py:.3} > max_y {v}"));
+        }
     }
-    if let Some(v) = assertion.min_z
-        && pz < v
-    {
-        return Err(format!("step {step_idx}: player z {pz:.3} < min_z {v}"));
+    if let Some(v) = assertion.min_z {
+        if pz < v {
+            return Err(format!("step {step_idx}: player z {pz:.3} < min_z {v}"));
+        }
     }
-    if let Some(v) = assertion.max_z
-        && pz > v
-    {
-        return Err(format!("step {step_idx}: player z {pz:.3} > max_z {v}"));
+    if let Some(v) = assertion.max_z {
+        if pz > v {
+            return Err(format!("step {step_idx}: player z {pz:.3} > max_z {v}"));
+        }
     }
-    if let Some(expected_grounded) = assertion.grounded
-        && snap.grounded != expected_grounded
-    {
-        return Err(format!(
-            "step {step_idx}: player grounded={} != expected {expected_grounded}",
-            snap.grounded
-        ));
+    if let Some(expected_grounded) = assertion.grounded {
+        if snap.grounded != expected_grounded {
+            return Err(format!(
+                "step {step_idx}: player grounded={} != expected {expected_grounded}",
+                snap.grounded
+            ));
+        }
     }
-    if let Some(min_c) = assertion.min_collected
-        && snap.collected_count < min_c
-    {
-        return Err(format!(
-            "step {step_idx}: collected {} < min_collected {min_c}",
-            snap.collected_count
-        ));
+    if let Some(min_c) = assertion.min_collected {
+        if snap.collected_count < min_c {
+            return Err(format!(
+                "step {step_idx}: collected {} < min_collected {min_c}",
+                snap.collected_count
+            ));
+        }
     }
     if let Some((entity_id, max_dist)) = assertion.max_distance_to {
         let ent = snap
@@ -776,10 +776,10 @@ pub fn run_play_test(
         };
         let bytes = capture::drawables_png(objects, lights, env, &root, &opts, &[])
             .map_err(|e| e.to_string())?;
-        if let Some(parent) = out.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
         }
         fs::write(out, bytes).map_err(|e| e.to_string())?;
     }
