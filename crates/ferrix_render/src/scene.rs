@@ -1654,8 +1654,10 @@ fn eval_material(uv: vec2<f32>) -> MaterialSample {
         validate_wgsl_naga(&composed);
 
         // Windows CRLF checkouts of scene.wgsl and eval snippets must compose identically.
-        let crlf_base = include_str!("scene.wgsl").replace('\n', "\r\n");
-        let crlf_eval = multi_eval.replace('\n', "\r\n");
+        let crlf_base = include_str!("scene.wgsl")
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n");
+        let crlf_eval = multi_eval.replace("\r\n", "\n").replace('\n', "\r\n");
         let composed_crlf = compose_material_shader_with_base(&crlf_base, &crlf_eval);
         assert_eq!(composed_crlf, composed);
         validate_wgsl_naga(&composed_crlf);
