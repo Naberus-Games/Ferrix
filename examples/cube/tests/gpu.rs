@@ -940,6 +940,7 @@ fn scene_glb_and_shadow_receivers() {
     };
     let floor = SceneObject {
         mesh: None,
+        material: None,
         model: Mat4::from_scale(Vec3::splat(4.)),
         color: [1.; 3],
         roughness: 1.,

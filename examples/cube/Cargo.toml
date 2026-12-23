@@ -9,9 +9,15 @@ exclude = ["**/*.blend", "**/*.blend[0-9]*", "**/.ferrix_cache/**"]
 
 [features]
 blend = ["dep:tempfile"]
+metalfx = ["dep:objc2", "dep:objc2-metal"]
 
-[lints]
-workspace = true
+[lints.rust]
+# Only the opt-in macOS MetalFX FFI module overrides this; runtime crates keep workspace forbid.
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "deny"
+pedantic = "deny"
 
 [dependencies]
 tempfile = { workspace = true, optional = true }
@@ -22,6 +28,10 @@ pollster.workspace = true
 serde.workspace = true
 ferrix_render.workspace = true
 ferrix_ui.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLCommandBuffer", "MTLCommandQueue", "MTLDevice", "MTLPixelFormat", "MTLTexture"], optional = true }
 
 [dev-dependencies]
 bytemuck.workspace = true

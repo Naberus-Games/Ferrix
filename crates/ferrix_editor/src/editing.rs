@@ -1149,6 +1149,155 @@ impl Editor {
         out
     }
 
+    pub fn discover_project_textures(&self) -> Vec<String> {
+        let mut scan_dirs = vec![self.project_root.join("assets")];
+        let mut found = Vec::new();
+        while let Some(dir) = scan_dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    scan_dirs.push(p);
+                    continue;
+                }
+                let is_tex = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("png")
+                        || e.eq_ignore_ascii_case("jpg")
+                        || e.eq_ignore_ascii_case("jpeg")
+                });
+                if is_tex && let Ok(rel) = p.strip_prefix(&self.project_root) {
+                    found.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    pub fn discover_project_materials(&self) -> Vec<String> {
+        let mut scan_dirs = vec![self.project_root.join("assets/materials")];
+        let mut found = Vec::new();
+        while let Some(dir) = scan_dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    scan_dirs.push(p);
+                    continue;
+                }
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.ends_with(".mat.ron")
+                    && let Ok(rel) = p.strip_prefix(&self.project_root)
+                {
+                    found.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    pub fn cycle_material_node_texture(&mut self, id: ferrix_bmesh::material::NodeId) {
+        let textures = self.discover_project_textures();
+        if textures.is_empty() {
+            self.controls.notice =
+                "No .png/.jpg textures found under assets/ — add one to sample it".into();
+            return;
+        }
+        let current = match self.material_graph.graph.nodes.get(&id) {
+            Some(ferrix_bmesh::material::MaterialNode::TextureSample { path, .. }) => path.as_str(),
+            _ => "",
+        };
+        let pos = textures.iter().position(|t| t == current);
+        let next = pos.map_or_else(
+            || textures[0].clone(),
+            |i| textures[(i + 1) % textures.len()].clone(),
+        );
+        if self.material_graph.set_texture_path(id, next.clone()) {
+            self.controls.notice = format!("Texture sample -> {next}");
+            self.sync_material_preview();
+        }
+    }
+
+    pub fn ensure_material_slot_uploaded(&mut self, key: &str) {
+        if self.loaded_material_slots.contains(key) {
+            return;
+        }
+        self.loaded_material_slots.insert(key.to_owned());
+        let full = self.project_root.join(key);
+        let wgsl = if key.ends_with(".mat.ron") {
+            std::fs::read_to_string(&full)
+                .ok()
+                .and_then(|raw| ron::from_str::<ferrix_bmesh::material::MaterialGraph>(&raw).ok())
+                .and_then(|g| g.compile_wgsl().ok())
+                .or_else(|| {
+                    let stem = key.strip_suffix(".mat.ron").unwrap_or(key);
+                    std::fs::read_to_string(self.project_root.join(format!("{stem}.wgsl"))).ok()
+                })
+        } else {
+            std::fs::read_to_string(&full).ok()
+        };
+        if let Some(wgsl) = wgsl {
+            let tex = ferrix_render::scene::extract_material_texture_path(&wgsl).and_then(|rel| {
+                ferrix_render::scene::load_rgba8_texture(&self.project_root.join(rel)).ok()
+            });
+            self.viewport.set_material_slot(key.to_owned(), wgsl, tex);
+        }
+    }
+
+    pub fn cycle_entity_material_slot(&mut self) {
+        let Some(Selection::Entity(id)) = self.selection else {
+            return;
+        };
+        let mats = self.discover_project_materials();
+        if mats.is_empty() {
+            self.controls.notice =
+                "No .mat.ron files in assets/materials/ — save one from the Materials tab".into();
+            return;
+        }
+        let current = self
+            .scene
+            .world
+            .get::<ferrix_scene::MaterialSlots>(id)
+            .and_then(|s| s.slot(0))
+            .map(str::to_owned);
+        let next = match current
+            .as_deref()
+            .and_then(|c| mats.iter().position(|m| m == c))
+        {
+            Some(i) => mats[(i + 1) % mats.len()].clone(),
+            None => mats[0].clone(),
+        };
+        self.scene
+            .world
+            .insert(id, ferrix_scene::MaterialSlots::from_primary(next.clone()));
+        self.loaded_material_slots.remove(&next);
+        self.ensure_material_slot_uploaded(&next);
+        self.controls.notice = format!("Bound material slot -> {next}");
+        self.auto_save_scene();
+    }
+
+    pub fn clear_entity_material_slot(&mut self) {
+        let Some(Selection::Entity(id)) = self.selection else {
+            return;
+        };
+        if self
+            .scene
+            .world
+            .remove::<ferrix_scene::MaterialSlots>(id)
+            .is_some()
+        {
+            self.controls.notice = "Cleared material slot (default PBR)".into();
+            self.auto_save_scene();
+        }
+    }
+
     pub fn discover_project_icons(&self) -> Vec<Option<String>> {
         let mut candidates: Vec<Option<String>> = vec![None];
         let mut scan_dirs = vec![self.project_root.join("assets"), self.project_root.clone()];

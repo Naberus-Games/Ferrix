@@ -104,8 +104,13 @@ fn build_scene_drawables(
                 roughness: 0.42,
                 emissive: 0.0,
             });
+            let material = world
+                .get::<ferrix_scene::MaterialSlots>(e)
+                .and_then(|m| m.slot(0))
+                .map(|s| std::sync::Arc::new(s.to_owned()));
             objects.push(SceneObject {
                 mesh,
+                material,
                 model,
                 color: vis.color,
                 roughness: vis.roughness,

@@ -79,10 +79,15 @@ impl Camera {
     }
 }
 
+type RgbaTexture = (Vec<u8>, u32, u32);
+type MaterialPreviewUpdate = (Option<String>, Option<RgbaTexture>, bool);
+type MaterialSlotUpdate = (String, String, Option<RgbaTexture>);
+
 struct WorkerMessage {
     request: Request,
     replacement: Option<Box<ferrix_render::CubeProgram>>,
-    material: Option<(Option<String>, bool)>,
+    material: Option<MaterialPreviewUpdate>,
+    material_slots: Vec<MaterialSlotUpdate>,
 }
 
 struct WorkerFrame {
@@ -95,7 +100,8 @@ pub struct Viewport {
     tx: SyncSender<WorkerMessage>,
     pub device: wgpu::Device,
     pub replacement: Option<Box<ferrix_render::CubeProgram>>,
-    pending_material: Option<(Option<String>, bool)>,
+    pending_material: Option<MaterialPreviewUpdate>,
+    pending_slots: Vec<MaterialSlotUpdate>,
     material_status: Option<Result<(), String>>,
     rx: Receiver<Result<WorkerFrame, String>>,
     pending: bool,
@@ -129,6 +135,7 @@ impl Viewport {
                     request,
                     replacement,
                     material,
+                    material_slots,
                 }) = requests.recv()
                 {
                     let Request {
@@ -157,10 +164,16 @@ impl Viewport {
                             t.renderer.install(*program);
                             t.custom_shader = true;
                         }
-                        let material_status = material.map(|(wgsl, selected_only)| {
+                        for (key, wgsl, tex) in material_slots {
+                            let tex_ref = tex.as_ref().map(|(d, w, h)| (d.as_slice(), *w, *h));
+                            let _ = t.scene_renderer.set_material_slot(&key, &wgsl, tex_ref);
+                        }
+                        let material_status = material.map(|(wgsl, tex, selected_only)| {
                             t.scene_renderer
                                 .set_material_preview_selected_only(selected_only);
-                            t.scene_renderer.set_material_graph_wgsl(wgsl.as_deref())
+                            let tex_ref = tex.as_ref().map(|(d, w, h)| (d.as_slice(), *w, *h));
+                            t.scene_renderer
+                                .set_material_graph_wgsl_with_texture(wgsl.as_deref(), tex_ref)
                         });
                         let vp = camera.matrix(width as f32 / height as f32);
                         if frames
@@ -186,6 +199,7 @@ impl Viewport {
             device: compiler_device,
             replacement: None,
             pending_material: None,
+            pending_slots: Vec::new(),
             material_status: None,
             rx,
             pending: false,
@@ -202,8 +216,25 @@ impl Viewport {
 
     /// Queue a non-blocking custom material-graph WGSL hot-swap on the viewport worker thread.
     /// Pass `None` to restore the default PBR scene pipeline.
-    pub fn set_material_wgsl(&mut self, wgsl: Option<String>, selected_only: bool) {
-        self.pending_material = Some((wgsl, selected_only));
+    pub fn set_material_wgsl(
+        &mut self,
+        wgsl: Option<String>,
+        albedo_rgba: Option<(Vec<u8>, u32, u32)>,
+        selected_only: bool,
+    ) {
+        self.pending_material = Some((wgsl, albedo_rgba, selected_only));
+        self.last = None;
+    }
+
+    /// Queue a per-object material slot compilation/upload on the viewport worker thread.
+    pub fn set_material_slot(
+        &mut self,
+        key: String,
+        wgsl: String,
+        albedo_rgba: Option<(Vec<u8>, u32, u32)>,
+    ) {
+        self.pending_slots.retain(|(k, _, _)| k != &key);
+        self.pending_slots.push((key, wgsl, albedo_rgba));
         self.last = None;
     }
 
@@ -215,6 +246,7 @@ impl Viewport {
     pub fn is_settled(&self, request: &Request) -> bool {
         !self.pending
             && self.pending_material.is_none()
+            && self.pending_slots.is_empty()
             && self.replacement.is_none()
             && self.last.as_ref() == Some(request)
     }
@@ -242,13 +274,15 @@ impl Viewport {
         if !self.pending
             && (self.last.as_ref() != Some(&request)
                 || self.replacement.is_some()
-                || self.pending_material.is_some())
+                || self.pending_material.is_some()
+                || !self.pending_slots.is_empty())
         {
             self.tx
                 .try_send(WorkerMessage {
                     request: request.clone(),
                     replacement: self.replacement.take(),
                     material: self.pending_material.take(),
+                    material_slots: std::mem::take(&mut self.pending_slots),
                 })
                 .map_err(|e| e.to_string())?;
             self.last = Some(request);

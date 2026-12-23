@@ -520,7 +520,7 @@ impl Editor {
         if row_idx != 0 {
             return div();
         }
-        match *node {
+        match node {
             MaterialNode::ConstantColor(c) => div()
                 .flex()
                 .items_center()
@@ -530,7 +530,7 @@ impl Editor {
                         .w(px(16.0 * zoom))
                         .h(px(12.0 * zoom))
                         .rounded(px(3.))
-                        .bg(rgb(color_f32_to_u32(c)))
+                        .bg(rgb(color_f32_to_u32(*c)))
                         .border_1()
                         .border_color(rgba(0xff_ff_ff_33)),
                 )
@@ -554,15 +554,26 @@ impl Editor {
                     div()
                         .size(px(11.0 * zoom))
                         .rounded(px(2.))
-                        .bg(rgb(color_f32_to_u32(color_a))),
+                        .bg(rgb(color_f32_to_u32(*color_a))),
                 )
                 .child(
                     div()
                         .size(px(11.0 * zoom))
                         .rounded(px(2.))
-                        .bg(rgb(color_f32_to_u32(color_b))),
+                        .bg(rgb(color_f32_to_u32(*color_b))),
                 )
                 .child(div().text_color(rgb(muted)).child(format!("{scale:.0}x"))),
+            MaterialNode::TextureSample { path, tiling, .. } => {
+                let short = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("No texture");
+                div()
+                    .text_color(rgb(muted))
+                    .truncate()
+                    .child(format!("{short} · {:.1}x", tiling[0]))
+            }
             MaterialNode::UvCoord => div().text_color(rgb(muted)).child("uv.xy"),
             _ => div(),
         }
@@ -864,9 +875,10 @@ impl Editor {
                     ),
             );
 
-        match *node {
+        match node {
             MaterialNode::ConstantColor(c) => {
-                section = section.child(self.color_channel_controls(id, false, "RGB Color", c, cx));
+                section =
+                    section.child(self.color_channel_controls(id, false, "RGB Color", *c, cx));
             }
             MaterialNode::ConstantScalar(v) => {
                 section = section.child(
@@ -946,8 +958,8 @@ impl Editor {
                                     )),
                             ),
                     )
-                    .child(self.color_channel_controls(id, false, "Color A", color_a, cx))
-                    .child(self.color_channel_controls(id, true, "Color B", color_b, cx));
+                    .child(self.color_channel_controls(id, false, "Color A", *color_a, cx))
+                    .child(self.color_channel_controls(id, true, "Color B", *color_b, cx));
             }
             MaterialNode::UvCoord => {
                 section = section.child(
@@ -956,6 +968,79 @@ impl Editor {
                         .text_color(rgb(theme.muted))
                         .child("Outputs mesh texture coordinates (uv.x, uv.y, 0.0)."),
                 );
+            }
+            MaterialNode::TextureSample { path, tiling, .. } => {
+                let label = if path.trim().is_empty() {
+                    "Pick Project Texture…".to_owned()
+                } else {
+                    path.clone()
+                };
+                section = section
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child("Texture"),
+                            )
+                            .child(
+                                div()
+                                    .id(("mat-tex-cycle", id))
+                                    .cursor_pointer()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(theme.bar))
+                                    .border_1()
+                                    .border_color(rgb(theme.border))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.text))
+                                    .truncate()
+                                    .hover(|s| s.bg(rgb(theme.border)))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cycle_material_node_texture(id);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(format!("UV Tiling: {:.2}×", tiling[0])),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(self.mat_btn("mat-tile-dec", "-", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.material_graph.nudge_texture_tiling(id, -0.5);
+                                            this.sync_material_preview();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.mat_btn("mat-tile-inc", "+", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.material_graph.nudge_texture_tiling(id, 0.5);
+                                            this.sync_material_preview();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    );
             }
             MaterialNode::MixColor { .. }
             | MaterialNode::MultiplyScalar { .. }

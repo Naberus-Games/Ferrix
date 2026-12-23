@@ -95,6 +95,28 @@ pub struct Script {
     pub file: String,
 }
 
+/// Per-entity `.mat.ron` material slot bindings (`"ferrix.material"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialSlots {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slots: BTreeMap<u32, String>,
+}
+
+impl MaterialSlots {
+    fn slot(&self, idx: u32) -> Option<&str> {
+        if idx == 0 {
+            self.primary.as_deref()
+        } else {
+            self.slots
+                .get(&idx)
+                .map(String::as_str)
+                .or(self.primary.as_deref())
+        }
+    }
+}
+
 const EYE_HEIGHT: f32 = 1.56;
 struct ScriptInstance {
     entity: Entity,
@@ -212,6 +234,7 @@ pub struct LiveScene {
     pub collected_count: u32,
     objects_buf: Vec<SceneObject>,
     lights_buf: Vec<SceneLight>,
+    loaded_materials: HashSet<String>,
 }
 
 impl LiveScene {
@@ -278,6 +301,7 @@ impl LiveScene {
             collected_count: 0,
             objects_buf: Vec::with_capacity(64),
             lights_buf: Vec::with_capacity(8),
+            loaded_materials: HashSet::new(),
         };
         live.refresh_scripts();
         Ok(live)
@@ -440,9 +464,15 @@ impl LiveScene {
             if let Some(em) = anim_ov.and_then(|ov| ov.emissive) {
                 vis.emissive = em;
             }
+            let material = self
+                .world
+                .get::<MaterialSlots>(id)
+                .and_then(|m| m.slot(0))
+                .map(|s| std::sync::Arc::new(s.to_owned()));
             if visual.is_some() || mesh.is_some() || self.world.get::<PointLight>(id).is_none() {
                 self.objects_buf.push(SceneObject {
                     mesh,
+                    material,
                     model: tf.matrix(),
                     color: vis.color,
                     roughness: vis.roughness,
@@ -902,9 +932,15 @@ impl LiveScene {
             if let Some(em) = anim_ov.and_then(|ov| ov.emissive) {
                 vis.emissive = em;
             }
+            let material = self
+                .world
+                .get::<MaterialSlots>(id)
+                .and_then(|m| m.slot(0))
+                .map(|s| std::sync::Arc::new(s.to_owned()));
             if visual.is_some() || mesh.is_some() || self.world.get::<PointLight>(id).is_none() {
                 self.objects_buf.push(SceneObject {
                     mesh,
+                    material,
                     model: tf.matrix(),
                     color: vis.color,
                     roughness: vis.roughness,
@@ -930,6 +966,37 @@ impl LiveScene {
                 ..SceneEnvironment::default()
             }
         };
+
+        for obj in &self.objects_buf {
+            let Some(key) = obj.material.as_deref() else {
+                continue;
+            };
+            if self.loaded_materials.contains(key) {
+                continue;
+            }
+            self.loaded_materials.insert(key.clone());
+            let rel_path = Path::new(key);
+            let wgsl_path = if rel_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wgsl"))
+            {
+                self.project_root.join(rel_path)
+            } else {
+                let stem = key.strip_suffix(".mat.ron").unwrap_or(key);
+                self.project_root.join(format!("{stem}.wgsl"))
+            };
+            if let Ok(wgsl) = std::fs::read_to_string(&wgsl_path) {
+                let tex = ferrix_render::scene::extract_material_texture_path(&wgsl).and_then(
+                    |tex_rel| {
+                        let full = self.project_root.join(tex_rel);
+                        ferrix_render::scene::load_rgba8_texture(&full).ok()
+                    },
+                );
+                let tex_ref = tex.as_ref().map(|(d, w, h)| (d.as_slice(), *w, *h));
+                let _ = renderer.set_material_slot(key, &wgsl, tex_ref);
+            }
+        }
 
         renderer.encode(
             encoder,
@@ -1037,6 +1104,9 @@ fn load_world(path: &Path) -> Result<World, String> {
         .map_err(|e| e.to_string())?;
     registry
         .register::<Script>("ferrix.script")
+        .map_err(|e| e.to_string())?;
+    registry
+        .register::<MaterialSlots>("ferrix.material")
         .map_err(|e| e.to_string())?;
     let mut world = registry.load(path).map_err(|e| e.to_string())?;
     ferrix_render::scene::MeshAsset::resolve_world(&mut world, path);

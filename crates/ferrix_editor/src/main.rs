@@ -364,6 +364,7 @@ struct Editor {
     material_mode: bool,
     pub(crate) material_graph: material_graph::MaterialGraphEditor,
     pub(crate) material_preview: material_preview::MaterialPreviewState,
+    loaded_material_slots: HashSet<String>,
     pub(crate) anim_editor: anim_editor::AnimEditorState,
     pub(crate) dcc: dcc_gizmo::DccViewportState,
     code_editor: code_editor::CodeEditor,
@@ -905,8 +906,18 @@ impl Editor {
                     emissive: 2.2,
                 };
             }
+            let material = self
+                .scene
+                .world
+                .get::<ferrix_scene::MaterialSlots>(id)
+                .and_then(|slots| slots.slot(0))
+                .map(|s| Arc::new(s.to_owned()));
+            if let Some(key) = material.as_deref() {
+                self.ensure_material_slot_uploaded(key);
+            }
             objects.push(ferrix_render::scene::SceneObject {
                 mesh,
+                material,
                 model: m.matrix(),
                 color: vis.color,
                 roughness: vis.roughness,
@@ -944,7 +955,14 @@ impl Editor {
             camera: self.camera,
         };
         if let Some((wgsl, selected_only)) = self.material_preview.take_pending_shader() {
-            self.viewport.set_material_wgsl(wgsl, selected_only);
+            let tex = wgsl
+                .as_deref()
+                .and_then(ferrix_render::scene::extract_material_texture_path)
+                .and_then(|rel| {
+                    let full = self.project_root.join(rel);
+                    ferrix_render::scene::load_rgba8_texture(&full).ok()
+                });
+            self.viewport.set_material_wgsl(wgsl, tex, selected_only);
         }
         match self.viewport.update(request.clone()) {
             Ok((delivered, pending)) => {
@@ -1254,6 +1272,7 @@ impl Editor {
             material_mode: init.view == "materials",
             material_graph,
             material_preview: material_preview::MaterialPreviewState::default(),
+            loaded_material_slots: HashSet::new(),
             anim_editor: anim_editor::AnimEditorState::default(),
             dcc: dcc_gizmo::DccViewportState::default(),
             code_editor: code_editor::CodeEditor::default(),

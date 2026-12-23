@@ -1678,6 +1678,8 @@ dependencies = [
  "ferrix_core",
  "ferrix_render",
  "ferrix_ui",
+ "objc2 0.6.5",
+ "objc2-metal 0.3.2",
  "pollster 0.4.0",
  "serde",
  "tempfile",

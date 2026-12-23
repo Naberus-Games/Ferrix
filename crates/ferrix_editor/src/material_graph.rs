@@ -78,6 +78,7 @@ pub enum InputSlot {
     Factor,
     ScalarA,
     ScalarB,
+    Uv,
 }
 
 impl InputSlot {
@@ -94,6 +95,7 @@ impl InputSlot {
             Self::Factor => "Factor",
             Self::ScalarA => "Value A",
             Self::ScalarB => "Value B",
+            Self::Uv => "UV",
         }
     }
 
@@ -105,6 +107,7 @@ impl InputSlot {
             Self::Roughness | Self::Metallic | Self::Factor | Self::ScalarA | Self::ScalarB => {
                 SocketType::Scalar
             }
+            Self::Uv => SocketType::Uv,
         }
     }
 }
@@ -115,6 +118,7 @@ pub enum NodeKind {
     ConstantColor,
     ConstantScalar,
     UvCoord,
+    TextureSample,
     CheckerPattern,
     MixColor,
     MultiplyScalar,
@@ -123,10 +127,11 @@ pub enum NodeKind {
 
 impl NodeKind {
     /// All spawnable node kinds in palette order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ConstantColor,
         Self::ConstantScalar,
         Self::UvCoord,
+        Self::TextureSample,
         Self::CheckerPattern,
         Self::MixColor,
         Self::MultiplyScalar,
@@ -140,6 +145,7 @@ impl NodeKind {
             Self::ConstantColor => "Constant Color",
             Self::ConstantScalar => "Constant Scalar",
             Self::UvCoord => "UV Coord",
+            Self::TextureSample => "Texture Sample",
             Self::CheckerPattern => "Checker Pattern",
             Self::MixColor => "Mix Color",
             Self::MultiplyScalar => "Multiply Scalar",
@@ -154,6 +160,7 @@ impl NodeKind {
             Self::ConstantColor => "+ Color",
             Self::ConstantScalar => "+ Scalar",
             Self::UvCoord => "+ UV",
+            Self::TextureSample => "+ Texture",
             Self::CheckerPattern => "+ Checker",
             Self::MixColor => "+ Mix",
             Self::MultiplyScalar => "+ Mul",
@@ -168,6 +175,7 @@ impl NodeKind {
             Self::ConstantColor => 0x7c_4a_15,
             Self::ConstantScalar => 0x1e_4e_68,
             Self::UvCoord => 0x4c_33_7c,
+            Self::TextureSample => 0x1d_5c_5c,
             Self::CheckerPattern => 0x26_5c_4b,
             Self::MixColor => 0x6b_38_5b,
             Self::MultiplyScalar => 0x2b_4c_7e,
@@ -182,6 +190,7 @@ impl NodeKind {
             MaterialNode::ConstantColor(_) => Self::ConstantColor,
             MaterialNode::ConstantScalar(_) => Self::ConstantScalar,
             MaterialNode::UvCoord => Self::UvCoord,
+            MaterialNode::TextureSample { .. } => Self::TextureSample,
             MaterialNode::CheckerPattern { .. } => Self::CheckerPattern,
             MaterialNode::MixColor { .. } => Self::MixColor,
             MaterialNode::MultiplyScalar { .. } => Self::MultiplyScalar,
@@ -796,6 +805,11 @@ impl MaterialGraphEditor {
             NodeKind::ConstantColor => MaterialNode::ConstantColor([0.75, 0.78, 0.82]),
             NodeKind::ConstantScalar => MaterialNode::ConstantScalar(0.5),
             NodeKind::UvCoord => MaterialNode::UvCoord,
+            NodeKind::TextureSample => MaterialNode::TextureSample {
+                path: String::new(),
+                uv: None,
+                tiling: [1.0, 1.0],
+            },
             NodeKind::CheckerPattern => MaterialNode::CheckerPattern {
                 scale: 6.0,
                 color_a: [0.85, 0.85, 0.88],
@@ -1050,6 +1064,39 @@ impl MaterialGraphEditor {
         self.set_constant_scalar(id, next)
     }
 
+    /// Set the texture asset path on a `TextureSample` node.
+    pub fn set_texture_path(&mut self, id: NodeId, path: String) -> bool {
+        if !matches!(
+            self.graph.nodes.get(&id),
+            Some(MaterialNode::TextureSample { .. })
+        ) {
+            return false;
+        }
+        let before = self.snapshot();
+        if let Some(MaterialNode::TextureSample { path: cur, .. }) = self.graph.nodes.get_mut(&id) {
+            if *cur == path {
+                return false;
+            }
+            *cur = path;
+        }
+        self.commit_change(before, &format!("Updated texture on #{id}"));
+        true
+    }
+
+    /// Adjust uniform UV tiling on a `TextureSample` node by `delta`.
+    pub fn nudge_texture_tiling(&mut self, id: NodeId, delta: f32) -> bool {
+        let Some(MaterialNode::TextureSample { tiling, .. }) = self.graph.nodes.get(&id) else {
+            return false;
+        };
+        let next = (tiling[0] + delta).clamp(0.25, 32.0);
+        let before = self.snapshot();
+        if let Some(MaterialNode::TextureSample { tiling: t, .. }) = self.graph.nodes.get_mut(&id) {
+            *t = [next, next];
+        }
+        self.commit_change(before, &format!("Updated tiling on #{id}"));
+        true
+    }
+
     /// Set tiling scale on a `CheckerPattern` node.
     pub fn set_checker_scale(&mut self, id: NodeId, scale: f32) -> bool {
         if !scale.is_finite()
@@ -1209,18 +1256,22 @@ pub fn sanitize_material_name(raw: &str) -> String {
 }
 
 fn input_slots_of(node: &MaterialNode) -> Vec<(InputSlot, Option<NodeId>)> {
-    match *node {
+    match node {
         MaterialNode::ConstantColor(_)
         | MaterialNode::ConstantScalar(_)
         | MaterialNode::UvCoord
         | MaterialNode::CheckerPattern { .. } => Vec::new(),
+        MaterialNode::TextureSample { uv, .. } => vec![(InputSlot::Uv, *uv)],
         MaterialNode::MixColor { a, b, factor } => vec![
-            (InputSlot::ColorA, Some(a)),
-            (InputSlot::ColorB, Some(b)),
-            (InputSlot::Factor, Some(factor)),
+            (InputSlot::ColorA, Some(*a)),
+            (InputSlot::ColorB, Some(*b)),
+            (InputSlot::Factor, Some(*factor)),
         ],
         MaterialNode::MultiplyScalar { a, b } => {
-            vec![(InputSlot::ScalarA, Some(a)), (InputSlot::ScalarB, Some(b))]
+            vec![
+                (InputSlot::ScalarA, Some(*a)),
+                (InputSlot::ScalarB, Some(*b)),
+            ]
         }
         MaterialNode::PbrOutput {
             base_color,
@@ -1228,10 +1279,10 @@ fn input_slots_of(node: &MaterialNode) -> Vec<(InputSlot, Option<NodeId>)> {
             metallic,
             emissive,
         } => vec![
-            (InputSlot::BaseColor, Some(base_color)),
-            (InputSlot::Roughness, Some(roughness)),
-            (InputSlot::Metallic, Some(metallic)),
-            (InputSlot::Emissive, emissive),
+            (InputSlot::BaseColor, Some(*base_color)),
+            (InputSlot::Roughness, Some(*roughness)),
+            (InputSlot::Metallic, Some(*metallic)),
+            (InputSlot::Emissive, *emissive),
         ],
     }
 }
@@ -1239,6 +1290,7 @@ fn input_slots_of(node: &MaterialNode) -> Vec<(InputSlot, Option<NodeId>)> {
 fn output_socket_of(node: &MaterialNode) -> Option<OutputSocketDesc> {
     match node {
         MaterialNode::ConstantColor(_)
+        | MaterialNode::TextureSample { .. }
         | MaterialNode::CheckerPattern { .. }
         | MaterialNode::MixColor { .. } => Some(OutputSocketDesc {
             label: "Color",
@@ -1274,6 +1326,7 @@ fn set_input_slot(node: &mut MaterialNode, slot: InputSlot, value: Option<NodeId
         (MaterialNode::PbrOutput { roughness, .. }, InputSlot::Roughness) => *roughness = target,
         (MaterialNode::PbrOutput { metallic, .. }, InputSlot::Metallic) => *metallic = target,
         (MaterialNode::PbrOutput { emissive, .. }, InputSlot::Emissive) => *emissive = value,
+        (MaterialNode::TextureSample { uv, .. }, InputSlot::Uv) => *uv = value,
         _ => {}
     }
 }
@@ -1316,6 +1369,11 @@ fn clear_node_reference(node: &mut MaterialNode, removed: NodeId) {
             }
             if *emissive == Some(removed) {
                 *emissive = None;
+            }
+        }
+        MaterialNode::TextureSample { uv, .. } => {
+            if *uv == Some(removed) {
+                *uv = None;
             }
         }
         MaterialNode::ConstantColor(_)

@@ -2093,6 +2093,77 @@ impl Editor {
                             })),
                     ),
             )
+            .child({
+                let bound = self
+                    .scene
+                    .world
+                    .get::<ferrix_scene::MaterialSlots>(id)
+                    .and_then(|s| s.slot(0))
+                    .map(str::to_owned);
+                let slot_label = bound.as_deref().map_or_else(
+                    || "Slot: Default PBR".to_owned(),
+                    |p| {
+                        std::path::Path::new(p)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(p)
+                            .to_owned()
+                    },
+                );
+                row()
+                    .px(px(12.))
+                    .pb(px(6.))
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("insp-mat-slot")
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(7.))
+                            .py(px(3.))
+                            .bg(rgb(theme.bar))
+                            .border_1()
+                            .border_color(rgb(if bound.is_some() {
+                                theme.accent
+                            } else {
+                                theme.border
+                            }))
+                            .text_size(px(10.))
+                            .text_color(rgb(if bound.is_some() {
+                                theme.text
+                            } else {
+                                theme.muted
+                            }))
+                            .truncate()
+                            .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                            .child(slot_label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_entity_material_slot();
+                                cx.notify();
+                            })),
+                    )
+                    .when(bound.is_some(), |s| {
+                        s.child(
+                            div()
+                                .id("insp-mat-slot-clear")
+                                .cursor_pointer()
+                                .rounded(px(5.))
+                                .px(px(6.))
+                                .py(px(3.))
+                                .bg(rgb(theme.bar))
+                                .text_size(px(10.))
+                                .text_color(rgb(theme.muted))
+                                .hover(|h| h.bg(rgb(theme.border)).text_color(rgb(theme.text)))
+                                .child("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_entity_material_slot();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            })
             .when(
                 self.material_preview.enabled || self.material_preview.last_error.is_some(),
                 |s| {

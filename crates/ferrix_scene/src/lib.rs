@@ -2,6 +2,10 @@
 pub mod hud;
 pub mod prefab;
 use ferrix_core::prelude::{SceneRegistry, Vec3};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Velocity(pub Vec3);
 
@@ -127,6 +131,87 @@ impl Default for Script {
     }
 }
 
+/// Per-entity `.mat.ron` material slot bindings persisted as `"ferrix.material"`.
+///
+/// Slot `0` (`primary`) drives the entity's default surface shader, while optional
+/// indexed overrides in `slots` target multi-part meshes (`1`, `2`, …).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MaterialSlots {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slots: BTreeMap<u32, String>,
+}
+
+impl MaterialSlots {
+    #[must_use]
+    pub fn from_primary(path: impl Into<String>) -> Self {
+        Self {
+            primary: Some(path.into()),
+            slots: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_slot(&mut self, slot: u32, path: impl Into<String>) {
+        let val = path.into();
+        if slot == 0 {
+            self.primary = (!val.trim().is_empty()).then_some(val);
+        } else if val.trim().is_empty() {
+            self.slots.remove(&slot);
+        } else {
+            self.slots.insert(slot, val);
+        }
+    }
+
+    pub fn clear_slot(&mut self, slot: u32) {
+        if slot == 0 {
+            self.primary = None;
+        } else {
+            self.slots.remove(&slot);
+        }
+    }
+
+    #[must_use]
+    pub fn slot(&self, slot: u32) -> Option<&str> {
+        if slot == 0 {
+            self.primary.as_deref()
+        } else {
+            self.slots
+                .get(&slot)
+                .map(String::as_str)
+                .or(self.primary.as_deref())
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.primary.is_none() && self.slots.is_empty()
+    }
+
+    /// Resolve a project-relative material path safely against `project_root`.
+    #[must_use]
+    pub fn resolve_slot(&self, project_root: &Path, slot: u32) -> Option<PathBuf> {
+        let rel = self.slot(slot)?.trim();
+        if rel.is_empty() {
+            return None;
+        }
+        let path = Path::new(rel);
+        if path.is_absolute() {
+            return Some(path.to_path_buf());
+        }
+        if path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            Some(project_root.join(path))
+        } else {
+            None
+        }
+    }
+}
+
 /// Construct the authoring registry.
 /// # Errors
 /// Returns conflicting component registrations.
@@ -152,6 +237,9 @@ pub fn registry() -> Result<SceneRegistry, String> {
         .map_err(|e| e.to_string())?;
     registry
         .register::<Script>("ferrix.script")
+        .map_err(|e| e.to_string())?;
+    registry
+        .register::<MaterialSlots>("ferrix.material")
         .map_err(|e| e.to_string())?;
     Ok(registry)
 }
@@ -193,4 +281,39 @@ pub fn save_hud(
         return Err(err.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrix_core::prelude::{DocumentKind, Name, SceneId, Transform, World};
+
+    #[test]
+    fn material_slots_roundtrip_in_scene_ron() {
+        let reg = registry().unwrap();
+        let mut world = World::new();
+        let mut slots = MaterialSlots::from_primary("assets/materials/brick.mat.ron");
+        slots.set_slot(1, "assets/materials/chrome.mat.ron");
+        world.spawn((
+            SceneId(10),
+            Name("Pillar".into()),
+            Transform::IDENTITY,
+            slots.clone(),
+        ));
+
+        let ron_text = reg.to_ron(&world, DocumentKind::Scene).unwrap();
+        assert!(ron_text.contains("ferrix.material"));
+        assert!(ron_text.contains("assets/materials/brick.mat.ron"));
+        assert!(ron_text.contains("assets/materials/chrome.mat.ron"));
+
+        let loaded = reg.from_ron(&ron_text).unwrap();
+        let (_, loaded_slots) = loaded.query::<MaterialSlots>().next().unwrap();
+        assert_eq!(loaded_slots, &slots);
+        assert_eq!(loaded_slots.slot(0), Some("assets/materials/brick.mat.ron"));
+        assert_eq!(
+            loaded_slots.slot(1),
+            Some("assets/materials/chrome.mat.ron")
+        );
+        assert_eq!(loaded_slots.slot(2), Some("assets/materials/brick.mat.ron"));
+    }
 }

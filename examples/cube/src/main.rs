@@ -3,6 +3,8 @@ mod blend;
 mod character;
 mod cursor;
 mod hud;
+#[cfg(all(target_os = "macos", feature = "metalfx"))]
+mod metalfx;
 mod pacing;
 mod profile;
 mod ui;
@@ -288,6 +290,51 @@ impl Preview {
         Ok(window)
     }
 
+    fn build_scaler(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scale: UpscalerConfig,
+        temporal: bool,
+    ) -> Result<Option<Box<dyn UpscalerBackend>>> {
+        let want_metalfx = std::env::args().any(|a| a == "--metalfx");
+        if temporal {
+            #[cfg(all(target_os = "macos", feature = "metalfx"))]
+            if want_metalfx {
+                return Ok(Some(Box::new(metalfx::MetalFxUpscaler::new(
+                    device, queue, scale, true,
+                )?)));
+            }
+            let _ = want_metalfx;
+            Ok(Some(Box::new(upscale::Temporal::new(
+                device, queue, scale,
+            )?)))
+        } else if std::env::args().any(|a| a == "--upscale-linear") {
+            Ok(Some(Box::new(Spatial::new(
+                device,
+                scale,
+                Backend::Linear,
+            )?)))
+        } else if want_metalfx {
+            #[cfg(all(target_os = "macos", feature = "metalfx"))]
+            {
+                Ok(Some(upscale::select(device, scale, |backend| {
+                    (backend == Backend::MetalFx)
+                        .then(|| metalfx::MetalFxUpscaler::new(device, queue, scale, false).ok())
+                        .flatten()
+                        .map(|s| Box::new(s) as Box<dyn UpscalerBackend>)
+                })?))
+            }
+            #[cfg(not(all(target_os = "macos", feature = "metalfx")))]
+            {
+                Ok(Some(upscale::select(device, scale, |_| None)?))
+            }
+        } else if std::env::args().any(|a| a == "--upscale") {
+            Ok(Some(upscale::select(device, scale, |_| None)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn new(events: &ActiveEventLoop, uncapped: bool) -> Result<Self> {
         let base = prefab()?;
         let fullscreen = std::env::args().any(|arg| arg == "--fullscreen");
@@ -316,15 +363,7 @@ impl Preview {
         let output = [config.width, config.height];
         let scale = UpscalerConfig::quality(output, config.format);
         let temporal = std::env::args().any(|a| a == "--temporal");
-        let scaler: Option<Box<dyn UpscalerBackend>> = if temporal {
-            Some(Box::new(upscale::Temporal::new(&device, &queue, scale)?))
-        } else if std::env::args().any(|a| a == "--upscale-linear") {
-            Some(Box::new(Spatial::new(&device, scale, Backend::Linear)?))
-        } else if std::env::args().any(|a| a == "--upscale") {
-            Some(upscale::select(&device, scale, |_| None)?)
-        } else {
-            None
-        };
+        let scaler = Self::build_scaler(&device, &queue, scale, temporal)?;
         let [width, height] = scaler.as_ref().map_or(output, |s| {
             println!(
                 "Upscaler {:?} | {:?} -> {:?}",
@@ -486,6 +525,7 @@ impl Preview {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn redraw(&mut self) -> Result<()> {
         let profile = self.profile.as_mut().filter(|_| self.frames >= WARMUP);
         let start = (profile.is_some() || self.pacer.is_some()).then(Instant::now);
@@ -541,6 +581,12 @@ impl Preview {
             }
         }
         if let Some(s) = &mut self.scaler {
+            if s.backend() == Backend::MetalFx {
+                self.queue.submit([encoder.finish()]);
+                encoder = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            }
             s.evaluate_profiled(
                 &mut encoder,
                 UpscalerInputs {

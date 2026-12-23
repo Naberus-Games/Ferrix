@@ -6,7 +6,31 @@ use crate::{DEPTH, FRAME_SLOTS, MAX_SCENE_ENTITIES, SAMPLES};
 pub use assets::MeshAsset;
 use bytemuck::{Pod, Zeroable};
 use ferrix_core::prelude::{Mat4, Vec3};
-use wgpu::{Device, TextureFormat, TextureView};
+use std::collections::HashMap;
+use wgpu::{Device, TextureFormat, TextureView, util::DeviceExt as _};
+
+/// Decode an image file (`.png`, `.jpg`, etc.) into tightly packed RGBA8 pixels for
+/// `SceneRenderer::set_material_slot` / `set_material_graph_wgsl_with_texture`.
+///
+/// # Errors
+/// Returns an error if the file cannot be read or decoded.
+pub fn load_rgba8_texture(path: &std::path::Path) -> Result<(Vec<u8>, u32, u32), String> {
+    let img = image::open(path)
+        .map_err(|e| format!("failed to load texture {}: {e}", path.display()))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((img.into_raw(), w, h))
+}
+
+/// Extract an optional `// Texture: <path>` directive emitted by `MaterialGraph::compile_wgsl`.
+#[must_use]
+pub fn extract_material_texture_path(wgsl: &str) -> Option<&str> {
+    wgsl.lines()
+        .take(6)
+        .find_map(|line| line.trim().strip_prefix("// Texture:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
 
 /// Maximum dynamic point lights evaluated per frame.
 pub const MAX_SCENE_LIGHTS: usize = 8;
@@ -25,6 +49,8 @@ pub enum PrimitiveShape {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneObject {
     pub mesh: Option<std::sync::Arc<std::path::PathBuf>>,
+    /// Optional registered material slot key (e.g. project-relative `.mat.ron` path).
+    pub material: Option<std::sync::Arc<String>>,
     pub model: Mat4,
     pub color: [f32; 3],
     pub roughness: f32,
@@ -174,16 +200,24 @@ impl Targets {
     }
 }
 
+struct CompiledMaterial {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: Option<wgpu::BindGroup>,
+}
+
 /// Multi-primitive lit scene renderer with reusable GPU buffers and zero per-frame allocations.
 pub struct SceneRenderer {
     device: Device,
+    queue: wgpu::Queue,
     point_origins: [Vec3; MAX_SCENE_LIGHTS],
     assets: assets::Assets,
+    material_sampler: wgpu::Sampler,
     meshlet_cull: meshlet_cull::SceneMeshletCuller,
     shadows: shadows::Shadows,
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
-    custom_pipeline: Option<wgpu::RenderPipeline>,
+    custom_pipeline: Option<CompiledMaterial>,
+    material_slots: HashMap<String, CompiledMaterial>,
     material_preview_selected_only: bool,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -390,15 +424,26 @@ impl SceneRenderer {
         });
 
         let meshlet_cull = meshlet_cull::SceneMeshletCuller::new(device);
+        let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Material graph sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         Self {
             device: device.clone(),
+            queue: queue.clone(),
             point_origins: [Vec3::ZERO; MAX_SCENE_LIGHTS],
             assets,
+            material_sampler,
             meshlet_cull,
             shadows,
             pipeline_layout,
             pipeline,
             custom_pipeline: None,
+            material_slots: HashMap::new(),
             material_preview_selected_only: false,
             vertex_buffer,
             index_buffer,
@@ -454,17 +499,13 @@ impl SceneRenderer {
         self.custom_pipeline.is_some()
     }
 
-    /// Hot-bind a compiled `MaterialGraph` WGSL snippet (`eval_material(uv)`) onto the scene
-    /// renderer atomically. Retains the previous working pipeline on validation error.
-    /// Pass `None` to restore the default PBR pipeline.
-    ///
-    /// # Errors
-    /// Returns a validation error if the WGSL snippet does not compile cleanly.
-    pub fn set_material_graph_wgsl(&mut self, wgsl_eval: Option<&str>) -> Result<(), String> {
-        let Some(eval_src) = wgsl_eval else {
-            self.custom_pipeline = None;
-            return Ok(());
-        };
+    /// Returns true if a per-object material slot is registered under `key`.
+    #[must_use]
+    pub fn has_material_slot(&self, key: &str) -> bool {
+        self.material_slots.contains_key(key)
+    }
+
+    fn compile_material_pipeline(&self, eval_src: &str) -> Result<wgpu::RenderPipeline, String> {
         let base_wgsl = include_str!("scene.wgsl");
         let mat_needle = "    var albedo = obj.color_roughness.xyz;\n    var roughness = clamp(obj.color_roughness.w, 0.08, 0.98);\n    var metallic = 0.05;";
         let mat_hook = "    let mg = eval_material(v.uv);\n    var albedo = mg.base_color;\n    var roughness = clamp(mg.roughness, 0.04, 1.0);\n    var metallic = clamp(mg.metallic, 0.0, 1.0);";
@@ -532,8 +573,126 @@ impl SceneRenderer {
         if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(err.to_string());
         }
-        self.custom_pipeline = Some(pipeline);
+        Ok(pipeline)
+    }
+
+    fn create_albedo_bind_group(&self, rgba: &[u8], width: u32, height: u32) -> wgpu::BindGroup {
+        let upload = |data: &[u8], w: u32, h: u32, srgb: bool| {
+            self.device
+                .create_texture_with_data(
+                    &self.queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("Material graph texture"),
+                        size: wgpu::Extent3d {
+                            width: w.max(1),
+                            height: h.max(1),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: if srgb {
+                            TextureFormat::Rgba8UnormSrgb
+                        } else {
+                            TextureFormat::Rgba8Unorm
+                        },
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    },
+                    wgpu::util::TextureDataOrder::default(),
+                    data,
+                )
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let base_view = upload(rgba, width, height, true);
+        let flat_normal = upload(&[128, 128, 255, 255], 1, 1, false);
+        let white = upload(&[255, 255, 255, 255], 1, 1, false);
+        let params: [f32; 8] = [1.0, 1.0, 1.0, 1.0, 0.5, 0.0, 0.0, 0.0];
+        let factors = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Material graph uniform"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        group(
+            &self.device,
+            &self.assets.layout,
+            &[
+                wgpu::BindingResource::Sampler(&self.material_sampler),
+                wgpu::BindingResource::TextureView(&base_view),
+                wgpu::BindingResource::TextureView(&flat_normal),
+                wgpu::BindingResource::TextureView(&white),
+                wgpu::BindingResource::TextureView(&white),
+                factors.as_entire_binding(),
+            ],
+        )
+    }
+
+    /// Hot-bind a compiled `MaterialGraph` WGSL snippet (`eval_material(uv)`) onto the scene
+    /// renderer atomically. Retains the previous working pipeline on validation error.
+    /// Pass `None` to restore the default PBR pipeline.
+    ///
+    /// # Errors
+    /// Returns a validation error if the WGSL snippet does not compile cleanly.
+    pub fn set_material_graph_wgsl(&mut self, wgsl_eval: Option<&str>) -> Result<(), String> {
+        self.set_material_graph_wgsl_with_texture(wgsl_eval, None)
+    }
+
+    /// Hot-bind a compiled `MaterialGraph` WGSL snippet with an optional custom RGBA8 albedo
+    /// texture bound to `base_map` (`@group(2) @binding(1)`).
+    ///
+    /// # Errors
+    /// Returns a validation error if the WGSL snippet does not compile cleanly.
+    pub fn set_material_graph_wgsl_with_texture(
+        &mut self,
+        wgsl_eval: Option<&str>,
+        albedo_rgba: Option<(&[u8], u32, u32)>,
+    ) -> Result<(), String> {
+        let Some(eval_src) = wgsl_eval else {
+            self.custom_pipeline = None;
+            return Ok(());
+        };
+        let pipeline = self.compile_material_pipeline(eval_src)?;
+        let bind_group = albedo_rgba.map(|(data, w, h)| self.create_albedo_bind_group(data, w, h));
+        self.custom_pipeline = Some(CompiledMaterial {
+            pipeline,
+            bind_group,
+        });
         Ok(())
+    }
+
+    /// Compile and bind a named per-object material slot (referenced by [`SceneObject::material`]).
+    ///
+    /// # Errors
+    /// Returns a validation error if the WGSL snippet does not compile cleanly.
+    pub fn set_material_slot(
+        &mut self,
+        key: &str,
+        wgsl_eval: &str,
+        albedo_rgba: Option<(&[u8], u32, u32)>,
+    ) -> Result<(), String> {
+        let pipeline = self.compile_material_pipeline(wgsl_eval)?;
+        let bind_group = albedo_rgba.map(|(data, w, h)| self.create_albedo_bind_group(data, w, h));
+        self.material_slots.insert(
+            key.to_owned(),
+            CompiledMaterial {
+                pipeline,
+                bind_group,
+            },
+        );
+        Ok(())
+    }
+
+    /// Remove a previously registered per-object material slot.
+    pub fn remove_material_slot(&mut self, key: &str) {
+        self.material_slots.remove(key);
+    }
+
+    /// Remove all registered per-object material slots.
+    pub fn clear_material_slots(&mut self) {
+        self.material_slots.clear();
     }
 
     /// Request another frame while background GLB uploads are outstanding.
@@ -788,7 +947,7 @@ impl SceneRenderer {
     ) {
         let instance = shadow.unwrap_or(0) as u32;
         let mut primitive = false;
-        let mut using_custom = false;
+        let mut active_pipeline: *const wgpu::RenderPipeline = &raw const self.pipeline;
         for (idx, obj) in objects.iter().enumerate() {
             // A light's own visible bulb must not block all six faces.
             if shadow.is_some_and(|i| i >= 2)
@@ -797,17 +956,23 @@ impl SceneRenderer {
             {
                 continue;
             }
+            let mut override_group: Option<&wgpu::BindGroup> = None;
             if shadow.is_none() {
-                let want_custom = self.custom_pipeline.is_some()
+                let want_preview = self.custom_pipeline.is_some()
                     && (!self.material_preview_selected_only || obj.selected);
-                if want_custom != using_custom {
-                    let target_pipeline = if want_custom {
-                        self.custom_pipeline.as_ref().unwrap_or(&self.pipeline)
-                    } else {
-                        &self.pipeline
-                    };
+                let target_mat = if want_preview {
+                    self.custom_pipeline.as_ref()
+                } else {
+                    obj.material
+                        .as_deref()
+                        .and_then(|key| self.material_slots.get(key))
+                };
+                let target_pipeline = target_mat.map_or(&self.pipeline, |m| &m.pipeline);
+                override_group = target_mat.and_then(|m| m.bind_group.as_ref());
+                let target_ptr: *const wgpu::RenderPipeline = target_pipeline;
+                if target_ptr != active_pipeline {
                     pass.set_pipeline(target_pipeline);
-                    using_custom = want_custom;
+                    active_pipeline = target_ptr;
                 }
             }
             pass.set_bind_group(
@@ -819,7 +984,7 @@ impl SceneRenderer {
                 primitive = false;
                 for (part_idx, part) in parts.iter().enumerate() {
                     if shadow.is_none() {
-                        pass.set_bind_group(2, &part.material, &[]);
+                        pass.set_bind_group(2, override_group.unwrap_or(&part.material), &[]);
                     }
                     pass.set_vertex_buffer(0, part.vertices.slice(..));
                     if shadow.is_none()
@@ -841,12 +1006,12 @@ impl SceneRenderer {
                 continue;
             }
             if !primitive {
-                if shadow.is_none() {
-                    pass.set_bind_group(2, &self.assets.default, &[]);
-                }
                 pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
                 pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                 primitive = true;
+            }
+            if shadow.is_none() {
+                pass.set_bind_group(2, override_group.unwrap_or(&self.assets.default), &[]);
             }
             let mesh_idx = match obj.shape {
                 PrimitiveShape::Box => 0,
@@ -1184,6 +1349,7 @@ fn eval_material(uv: vec2<f32>) -> MaterialSample {
         let objects = [
             SceneObject {
                 mesh: None,
+                material: None,
                 model: Mat4::from_translation(Vec3::new(-1.1, 0.5, 0.0)),
                 color: [0.1, 0.2, 0.9],
                 roughness: 0.5,
@@ -1193,6 +1359,7 @@ fn eval_material(uv: vec2<f32>) -> MaterialSample {
             },
             SceneObject {
                 mesh: None,
+                material: None,
                 model: Mat4::from_translation(Vec3::new(1.1, 0.5, 0.0)),
                 color: [0.1, 0.2, 0.9],
                 roughness: 0.5,
@@ -1281,5 +1448,178 @@ fn eval_material(uv: vec2<f32>) -> MaterialSample {
         // Passing None restores the default PBR pipeline.
         renderer.set_material_graph_wgsl(None).unwrap();
         assert!(!renderer.has_custom_material());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    #[ignore = "requires a GPU adapter"]
+    fn multi_object_material_slots_and_texture_sample_render_distinctly() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let (_, device, queue) =
+            pollster::block_on(crate::adapter::connect(&instance, None)).unwrap();
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = SceneRenderer::new(&device, &queue, format, 128, 128);
+
+        let red_wgsl = "\
+struct MaterialSample {
+    base_color: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    emissive: vec3<f32>,
+}
+fn eval_material(uv: vec2<f32>) -> MaterialSample {
+    var out: MaterialSample;
+    out.base_color = vec3<f32>(0.92, 0.12, 0.12);
+    out.roughness = 0.4;
+    out.metallic = 0.0;
+    out.emissive = vec3<f32>(0.0);
+    return out;
+}";
+        let tex_green_wgsl = "\
+struct MaterialSample {
+    base_color: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    emissive: vec3<f32>,
+}
+fn eval_material(uv: vec2<f32>) -> MaterialSample {
+    var out: MaterialSample;
+    out.base_color = textureSample(base_map, linear_sampler, (uv) * vec2<f32>(2.000000, 2.000000)).rgb;
+    out.roughness = 0.45;
+    out.metallic = 0.0;
+    out.emissive = vec3<f32>(0.0);
+    return out;
+}";
+        let green_2x2: [u8; 16] = [
+            20, 235, 30, 255, 20, 235, 30, 255, 20, 235, 30, 255, 20, 235, 30, 255,
+        ];
+        renderer
+            .set_material_slot("assets/materials/red.mat.ron", red_wgsl, None)
+            .unwrap();
+        renderer
+            .set_material_slot(
+                "assets/materials/green_tex.mat.ron",
+                tex_green_wgsl,
+                Some((&green_2x2, 2, 2)),
+            )
+            .unwrap();
+        assert!(renderer.has_material_slot("assets/materials/red.mat.ron"));
+        assert!(renderer.has_material_slot("assets/materials/green_tex.mat.ron"));
+
+        let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("material slots test target"),
+            size: wgpu::Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let objects = [
+            SceneObject {
+                mesh: None,
+                material: Some(std::sync::Arc::new("assets/materials/red.mat.ron".into())),
+                model: Mat4::from_translation(Vec3::new(-1.1, 0.5, 0.0)),
+                color: [0.2, 0.2, 0.8],
+                roughness: 0.5,
+                emissive: 0.0,
+                shape: PrimitiveShape::Box,
+                selected: false,
+            },
+            SceneObject {
+                mesh: None,
+                material: Some(std::sync::Arc::new(
+                    "assets/materials/green_tex.mat.ron".into(),
+                )),
+                model: Mat4::from_translation(Vec3::new(1.1, 0.5, 0.0)),
+                color: [0.2, 0.2, 0.8],
+                roughness: 0.5,
+                emissive: 0.0,
+                shape: PrimitiveShape::Box,
+                selected: false,
+            },
+        ];
+        let eye = Vec3::new(0.0, 1.0, 4.0);
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0.0, 0.5, 0.0), Vec3::Y);
+        let proj =
+            glam::camera::rh::proj::directx::perspective(45.0_f32.to_radians(), 1.0, 0.1, 40.0);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        renderer.encode(
+            &mut encoder,
+            &queue,
+            &target_view,
+            &objects,
+            &[],
+            SceneEnvironment::default(),
+            eye,
+            proj * view,
+        );
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material slots readback"),
+            size: 128 * 128 * 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(128 * 4),
+                    rows_per_image: Some(128),
+                },
+            },
+            wgpu::Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let pixels = slice.get_mapped_range().unwrap();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * 128 + x) * 4;
+            [
+                pixels[off],
+                pixels[off + 1],
+                pixels[off + 2],
+                pixels[off + 3],
+            ]
+        };
+        let left = px(32, 64);
+        let right = px(96, 64);
+        assert!(
+            left[0] > left[1] && left[0] > left[2],
+            "expected left box to use red material slot, got {left:?}"
+        );
+        assert!(
+            right[1] > right[0] && right[1] > right[2],
+            "expected right box to sample green TextureSample slot, got {right:?}"
+        );
+        drop(pixels);
+        readback.unmap();
+        renderer.clear_material_slots();
+        assert!(!renderer.has_material_slot("assets/materials/red.mat.ron"));
     }
 }
