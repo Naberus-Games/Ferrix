@@ -203,9 +203,14 @@ fn material_sample_has_normal(eval_src: &str) -> bool {
 /// exposes a `normal: vec3<f32>` field.
 #[must_use]
 pub fn compose_material_shader(eval_src: &str) -> String {
-    let base_wgsl = include_str!("scene.wgsl");
+    compose_material_shader_with_base(include_str!("scene.wgsl"), eval_src)
+}
+
+fn compose_material_shader_with_base(base_wgsl: &str, eval_src: &str) -> String {
+    let base_wgsl = base_wgsl.replace("\r\n", "\n");
+    let eval_src = eval_src.replace("\r\n", "\n");
     let mat_needle = "    var albedo = obj.color_roughness.xyz;\n    var roughness = clamp(obj.color_roughness.w, 0.08, 0.98);\n    var metallic = 0.05;\n    var n = base_n;";
-    let mat_hook = if material_sample_has_normal(eval_src) {
+    let mat_hook = if material_sample_has_normal(&eval_src) {
         "    let mg = eval_material(v.uv);\n    var albedo = mg.base_color;\n    var roughness = clamp(mg.roughness, 0.04, 1.0);\n    var metallic = clamp(mg.metallic, 0.0, 1.0);\n    var n = base_n;\n    let dx_mg = dpdx(v.world_pos);\n    let dy_mg = dpdy(v.world_pos);\n    let du_mg = dpdx(v.uv);\n    let dv_mg = dpdy(v.uv);\n    let det_mg = du_mg.x * dv_mg.y - du_mg.y * dv_mg.x;\n    if abs(det_mg) > 1e-12 {\n        let raw_t_mg = (dx_mg * dv_mg.y - dy_mg * du_mg.y) * sign(det_mg);\n        let raw_b_mg = (dy_mg * du_mg.x - dx_mg * dv_mg.x) * sign(det_mg);\n        let t_len_mg = length(raw_t_mg);\n        let b_len_mg = length(raw_b_mg);\n        if t_len_mg > 1e-6 && b_len_mg > 1e-6 {\n            let t_mg = raw_t_mg / t_len_mg;\n            let b_mg = raw_b_mg / b_len_mg;\n            n = normalize(base_n * mg.normal.z + t_mg * mg.normal.x + b_mg * mg.normal.y);\n        }\n    }"
     } else {
         "    let mg = eval_material(v.uv);\n    var albedo = mg.base_color;\n    var roughness = clamp(mg.roughness, 0.04, 1.0);\n    var metallic = clamp(mg.metallic, 0.0, 1.0);\n    var n = base_n;"
@@ -1647,6 +1652,13 @@ fn eval_material(uv: vec2<f32>) -> MaterialSample {
         let composed = compose_material_shader(multi_eval);
         assert!(composed.contains("mg.normal.z"));
         validate_wgsl_naga(&composed);
+
+        // Windows CRLF checkouts of scene.wgsl and eval snippets must compose identically.
+        let crlf_base = include_str!("scene.wgsl").replace('\n', "\r\n");
+        let crlf_eval = multi_eval.replace('\n', "\r\n");
+        let composed_crlf = compose_material_shader_with_base(&crlf_base, &crlf_eval);
+        assert_eq!(composed_crlf, composed);
+        validate_wgsl_naga(&composed_crlf);
 
         // Legacy 4-field MaterialSample without `normal` also validates cleanly.
         let legacy_eval = "\
