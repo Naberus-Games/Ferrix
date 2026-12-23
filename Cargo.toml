@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ferrix_scene", "crates/ferrix_anim", "crates/ferrix_audio", "crates/ferrix_bmesh", "crates/ferrix_input", "crates/ferrix_nav", "crates/ferrix_physics", "crates/ferrix_plugin", "crates/ferrix_terrain", "crates/ferrix_mcp", "crates/ferrix_core", "crates/ferrix_ui", "crates/ferrix_storage", "crates/ferrix_script", "crates/ferrix_hub", "crates/horror_kit", "examples/sandbox", "crates/ferrix_render", "examples/cube", "examples/showcase", "crates/ferrix_editor"]
+members = ["crates/ferrix_scene", "crates/ferrix_anim", "crates/ferrix_audio", "crates/ferrix_bmesh", "crates/ferrix_input", "crates/ferrix_nav", "crates/ferrix_net", "crates/ferrix_physics", "crates/ferrix_plugin", "crates/ferrix_terrain", "crates/ferrix_mcp", "crates/ferrix_core", "crates/ferrix_ui", "crates/ferrix_storage", "crates/ferrix_script", "crates/ferrix_hub", "crates/horror_kit", "examples/sandbox", "crates/ferrix_render", "examples/cube", "examples/showcase", "crates/ferrix_editor"]
 resolver = "3"
 
 [workspace.package]
@@ -31,6 +31,7 @@ ferrix_audio = { path = "crates/ferrix_audio" }
 ferrix_bmesh = { path = "crates/ferrix_bmesh" }
 ferrix_input = { path = "crates/ferrix_input" }
 ferrix_nav = { path = "crates/ferrix_nav" }
+ferrix_net = { path = "crates/ferrix_net" }
 ferrix_physics = { path = "crates/ferrix_physics" }
 ferrix_plugin = { path = "crates/ferrix_plugin" }
 ferrix_terrain = { path = "crates/ferrix_terrain" }

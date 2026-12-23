@@ -2257,6 +2257,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrix_net"
+version = "0.1.0"
+dependencies = [
+ "ferrix_core",
+ "glam 0.34.3",
+ "ron",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ferrix_physics"
 version = "0.1.0"
 dependencies = [
@@ -2302,6 +2314,7 @@ dependencies = [
  "ferrix_audio",
  "ferrix_core",
  "ferrix_nav",
+ "ferrix_net",
  "ferrix_physics",
  "ferrix_render",
  "ferrix_terrain",

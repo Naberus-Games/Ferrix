@@ -14,6 +14,7 @@ ferrix_render.workspace = true
 ferrix_anim.workspace = true
 ferrix_audio.workspace = true
 ferrix_nav.workspace = true
+ferrix_net.workspace = true
 ferrix_physics.workspace = true
 ferrix_terrain.workspace = true
 serde.workspace = true

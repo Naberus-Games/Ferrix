@@ -1,5 +1,6 @@
 //! Shared authoring schema. No window or graphics device is required.
 pub mod hud;
+pub mod net;
 pub mod prefab;
 use ferrix_core::prelude::{SceneRegistry, Vec3};
 use std::{
@@ -220,6 +221,7 @@ pub fn registry() -> Result<SceneRegistry, String> {
     ferrix_core::hierarchy::register(&mut registry).map_err(|e| e.to_string())?;
     ferrix_anim::register(&mut registry)?;
     ferrix_nav::register(&mut registry)?;
+    net::register(&mut registry)?;
     ferrix_physics::register(&mut registry)?;
     ferrix_audio::register(&mut registry)?;
     ferrix_terrain::register(&mut registry)?;
