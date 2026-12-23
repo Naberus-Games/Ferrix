@@ -83,10 +83,10 @@ creation, inspection, edits, validation, presets or host builds.
 
 | Workflow | Ferrix today | Next capability to verify |
 | --- | --- | --- |
-| [Godot command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) | Standalone installable CLI (`ferrix install` / `ferrix doctor`), reusable `.ferrix/export.ron` presets, project creation, multi-scene `--scene` entry points, scene/prefab/mesh/HUD transactions, script syntax and HUD checks, headless 120 Hz `play-test` assertions, host builds and windowed Play Mode | Signed release installers/channels (Homebrew/winget/apt) and multi-target cross-compilation toolchains |
-| [Unreal BuildCookRun](https://dev.epicgames.com/documentation/en-us/unreal-engine/build-operations-cooking-packaging-deploying-and-running-projects-in-unreal-engine) | Asset locks, sparse sync, meshlet cooking, host runtime compilation and deterministic package manifests | Incremental dependency cooking, target SDK builds, signing, deployment and on-device test reports. Mobile bundle layouts alone do not verify mobile execution |
-| Automated authoring | Shared editor and MCP scene schema, full-scene PBR + GLB + HUD offscreen capture, headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, digital sculpting + dyntopo + Surface Nets voxel remesh (`sculpt_mesh`), skeletal rigging + heat-diffusion auto-weight + weight painting (`rig_mesh`), Two-Bone/FABRIK IK + Bézier sequencer + animated skinned `.glb` baking (`ik_animate`), keyframe animation curve editing (`anim_edit`), live WGSL PBR material graphs with `TextureSample` inputs (`material_create`) and multi-object `.ron` `ferrix.material` slot binding, sandboxed Wasm plugin execution (`plugin_run`), visual node-graph PBR material editor panel (`Materials` tab) with live GPU 3D viewport shader preview & hot-reload, interactive 3D viewport sculpting/rigging/weight-paint/IK gizmos, interactive Timeline dope-sheet & Bézier curve editor, Export Project preset modal, interactive focused views | Multi-track curve overlay presets and multi-texture/normal-map graph channels |
-| Runtime coverage | PBR, shadows, physics, audio, navigation, animation, scripts, input, HUD, procedural heightfield terrain (`ferrix_terrain`), chunked world streaming, and opt-in macOS MetalFX spatial/temporal upscaling (`cube --features metalfx --metalfx`) | Integrated multiplayer replication, streaming terrain GPU paging, accessibility and localization workflows, Windows/Linux native upscalers (DLSS/FSR) and platform-specific performance evidence |
+| [Godot command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) | Standalone installable CLI (`ferrix install` / `ferrix doctor --targets`), reusable `.ferrix/export.ron` presets, deterministic release packaging (`ferrix package`/`release` generating Homebrew/winget/Debian manifests, dry-run signing plans, and cross-target matrix probes), project creation, multi-scene `--scene` entry points, scene/prefab/mesh/HUD transactions, script syntax and HUD checks, headless 120 Hz `play-test` assertions, host builds and windowed Play Mode | Signed live release distribution channels (Homebrew tap, winget PR, APT repo) and real cross-compiled target artifacts |
+| [Unreal BuildCookRun](https://dev.epicgames.com/documentation/en-us/unreal-engine/build-operations-cooking-packaging-deploying-and-running-projects-in-unreal-engine) | Asset locks, sparse sync, meshlet cooking, content-addressed incremental dependency cook cache (`ferrix_storage::cook_cache`, `ferrix cook` + integrated into `export_project`), host runtime compilation and deterministic package manifests | Target SDK builds, live signing/notarization, deployment and on-device test reports. Mobile bundle layouts alone do not verify mobile execution |
+| Automated authoring | Shared editor and MCP scene schema, full-scene PBR + GLB + HUD offscreen capture, headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, digital sculpting + dyntopo + Surface Nets voxel remesh (`sculpt_mesh`), skeletal rigging + heat-diffusion auto-weight + weight painting (`rig_mesh`), Two-Bone/FABRIK IK + Bézier sequencer + animated skinned `.glb` baking (`ik_animate`), keyframe animation curve editing (`anim_edit`), reusable Bézier easing presets & multi-track curve overlays (`ferrix_anim::curves` + Timeline `V`/`S`/`M`/overlay/preset editor), multi-texture & tangent-space normal-map PBR material graphs (`ferrix_bmesh::material`, `SceneRenderer` TBN perturbation, editor `Materials` tab & `material_create`), multi-object `.ron` `ferrix.material` slot binding, sandboxed Wasm plugin execution (`plugin_run`), interactive 3D viewport sculpting/rigging/weight-paint/IK gizmos, Export Project preset modal, interactive focused views | Live multi-texture hot-reload from disk asset edits in `Materials` preview and custom user-saved easing preset libraries |
+| Runtime coverage | PBR, shadows, physics, audio, navigation, animation, scripts, input, HUD with localization (`ferrix_ui::l10n`) & WCAG 2.1 accessibility/high-contrast/UI-scale/keyboard-focus (`ferrix_ui::a11y`), procedural heightfield terrain (`ferrix_terrain`) + streaming terrain GPU paging (`TerrainPager` + `TerrainGpuPager`), headless `ferrix_net` multiplayer replication (`ferrix.net` scene codec, delta snapshots, spatial interest, prediction/rollback, deterministic loopback), cross-platform upscaler adapter layer (`ferrix_render::upscale::backends`: MetalFX/DLSS/FSR/portable probing & fallback chains, Halton jitter, quality presets), opt-in macOS MetalFX spatial/temporal upscaling (`cube --features metalfx --metalfx`), and recorded Apple M5 Pro Metal release benchmark evidence (`docs/benchmarks.md`, `tools/bench_evidence.py`) | Real network socket/QUIC/relay transport, live Windows/Linux DLSS & FSR hardware runs and benchmarks, and cross-platform/mobile thermal performance evidence |
 
 Distinguish the sandbox's 60 Hz velocity step and cube-only PNG from the
 120 Hz gameplay host and real scene preview. Track gaps as work to verify,
@@ -334,6 +334,34 @@ and update this table when the implementation and tests land.
     CLI commands (`ferrix sculpt|rig|ik`), verified end-to-end by
     `m8_end_to_end_agent_dcc_pipeline_via_mcp` and GPU compute test
     `gpu_sculpt_grab_and_clay_displace_vertices`.
+- M9 (Tracks 1–3) closes the remaining authoring, runtime, and release-pipeline gaps:
+  - Multi-texture & normal-map PBR material graphs (`ferrix_bmesh::material`
+    `TextureChannel`/`NormalMap`/`PbrSurface` with deterministic binding deduplication,
+    `ferrix_render::scene` TBN normal perturbation with pre-allocated 1×1 fallbacks,
+    editor `Materials` tab & `material_create` MCP channels).
+  - Multi-track curve overlay & Bézier easing presets (`ferrix_anim::curves`
+    8 built-in `EasingPreset`s + batch helpers, editor Timeline multi-track overlay,
+    `V`/`S`/`M` toggles, active-track highlight, and undoable preset application).
+  - Streaming terrain GPU paging (`ferrix_terrain::paging` hysteresis LOD,
+    frustum/budget culling, and crack-free 4-edge skirts + `ferrix_render::terrain_paging`
+    fixed-budget `TerrainPagePool`/`TerrainGpuPager` with zero steady-state allocations).
+  - Headless multiplayer replication (`crates/ferrix_net` + `ferrix_scene` `"ferrix.net"`
+    codec: `SceneId`-keyed delta snapshots, Smallest-Three quaternions, spatial
+    `InterestGrid`, baseline-ack/keyframe fallback, interpolation, prediction/rollback,
+    and deterministic `LoopbackChannel` transport; real network sockets remain to be wired).
+  - Localization & accessibility in `ferrix_ui` (`ferrix_ui::l10n` deterministic RON/JSON
+    catalogs with BCP-47 fallback, `{name}` interpolation, and `one`/`other` plurals;
+    `ferrix_ui::a11y` WCAG 2.1 contrast/AAA high-contrast remapping, `0.75..=2.5` UI scale,
+    and `FocusManager` SDF focus-ring repaint without layout re-solve).
+  - Incremental dependency cook cache (`ferrix_storage::cook_cache`, `ferrix cook` +
+    `export_project`) and release packaging/installers (`ferrix_hub::packaging`,
+    `ferrix package`/`release`, `ferrix doctor --targets` for Homebrew/winget/Debian,
+    dry-run signing verification, and cross-target matrix probes).
+  - Cross-platform upscaler adapter layer (`ferrix_render::upscale::backends`
+    `UpscalerKind`/`QualityPreset`/`HaltonJitter`/capability probing & fallback chains,
+    `cube --probe-upscalers --upscaler --quality --size --json`, `tools/bench_evidence.py`)
+    and recorded Apple M5 Pro (macOS 27.4 Metal) release GPU benchmark evidence in
+    `docs/benchmarks.md` (Windows/Linux DLSS & FSR paths remain runtime-probed/untested on macOS).
 
 Keep `ferrix_core` genre-independent and usable headlessly. Keep rendering,
 editor dependencies, platform UI and game logic outside the core. The PDFs in
