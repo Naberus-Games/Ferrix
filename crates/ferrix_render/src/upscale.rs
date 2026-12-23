@@ -1,5 +1,12 @@
 //! Scene reconstruction before native-resolution overlays.
+pub mod backends;
 mod temporal;
+pub use backends::{
+    GpuVendor, HaltonJitter, QualityPreset, SdkProbeEnv, SdkRuntimeStatus, TargetArch, TargetOs,
+    UpscalerCapability, UpscalerKind, UpscalerProbeReport, UpscalerResolution, halton,
+    halton_jitter, halton_jitter_ndc, halton_jitter_phase_count, probe_upscalers,
+    probe_upscalers_with_env, select_upscaler,
+};
 pub use temporal::Temporal;
 use wgpu::{Device, TextureFormat, TextureView};
 
@@ -24,11 +31,13 @@ impl UpscalerConfig {
     /// Two-thirds linear resolution, rounding up for odd or tiny surfaces.
     #[must_use]
     pub fn quality(output: [u32; 2], format: TextureFormat) -> Self {
-        Self {
-            input: output.map(|n| n - n / 3),
-            output,
-            format,
-        }
+        Self::for_preset(output, format, QualityPreset::Quality)
+    }
+
+    /// Compute render and output dimensions for an explicit [`QualityPreset`].
+    #[must_use]
+    pub fn for_preset(output: [u32; 2], format: TextureFormat, preset: QualityPreset) -> Self {
+        preset.config(output, format)
     }
 }
 
