@@ -3,6 +3,7 @@
 //! Produces deterministic bundle layouts with SHA-256 manifests while strictly
 //! excluding raw `.blend` projects, `.git` metadata, and editor/MCP-only files.
 
+use ferrix_storage::{CookOptions, CookReport, StorageError, run_incremental_cook};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -201,6 +202,8 @@ pub struct ExportManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_target: Option<String>,
     pub scene_entry: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
     pub files: BTreeMap<String, ExportFileEntry>,
@@ -238,6 +241,7 @@ pub struct ExportReport {
     pub excluded_count: usize,
     pub included_binary: bool,
     pub manifest_sha256: String,
+    pub cook: CookReport,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -254,6 +258,19 @@ pub enum ExportError {
     InvalidPreset(String),
     #[error("post-export hook failed: {0}")]
     HookFailed(String),
+    #[error("incremental asset cook failed: {0}")]
+    Cook(#[from] StorageError),
+}
+
+/// Run incremental dependency cooking on `project_dir`, updating `.ferrix_cache/cook_manifest.ron`.
+///
+/// # Errors
+/// Returns [`ExportError::MissingProject`] or [`ExportError::Cook`] if scanning or cooking fails.
+pub fn cook_project(project_dir: &Path, options: &CookOptions) -> Result<CookReport, ExportError> {
+    if !project_dir.exists() {
+        return Err(ExportError::MissingProject(project_dir.to_path_buf()));
+    }
+    Ok(run_incremental_cook(project_dir, options)?)
 }
 
 fn sanitize_slug(name: &str) -> String {
@@ -717,6 +734,7 @@ pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportErr
     if !options.project_dir.exists() {
         return Err(ExportError::MissingProject(options.project_dir.clone()));
     }
+    let cook = run_incremental_cook(&options.project_dir, &CookOptions::default())?;
     let slug = sanitize_slug(&options.app_name);
     let bundle_id = if options.bundle_id.trim().is_empty() {
         format!("com.ferrix.{slug}")
@@ -795,6 +813,7 @@ pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportErr
         custom_target: (options.target == ExportTarget::Custom)
             .then(|| sanitize_slug(options.custom.target_name.as_deref().unwrap_or("custom"))),
         scene_entry,
+        cook_manifest_sha256: Some(cook.manifest_sha256.clone()),
         metadata: options.custom.metadata.clone(),
         files: manifest_files,
     };
@@ -856,6 +875,7 @@ pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportErr
         excluded_count,
         included_binary,
         manifest_sha256,
+        cook,
     })
 }
 
@@ -1226,5 +1246,73 @@ mod tests {
         let report = export_project(&opts).unwrap();
         assert_eq!(preview.files.len(), report.file_count);
         assert_eq!(preview.bundle_root, report.bundle_root);
+    }
+
+    #[test]
+    fn export_integrates_incremental_cook_cache_and_transitive_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("demo");
+        create_project(&proj, "DemoGame", ProjectTemplate::Starter, "0.1.0").unwrap();
+        fs::create_dir_all(proj.join("assets")).unwrap();
+        fs::write(proj.join("assets/hero.glb"), b"glb-v1").unwrap();
+        fs::write(
+            proj.join("scenes/main.ron"),
+            b"(version: 1, mesh: \"assets/hero.glb\")",
+        )
+        .unwrap();
+
+        let opts = ExportOptions {
+            project_dir: proj.clone(),
+            output_dir: tmp.path().join("exports"),
+            target: ExportTarget::LinuxBundle,
+            app_name: "DemoGame".into(),
+            bundle_id: "com.ferrix.demogame".into(),
+            version: "0.1.0".into(),
+            runtime_binary: None,
+            icon_path: None,
+            custom: CustomExport::default(),
+        };
+
+        let first = export_project(&opts).unwrap();
+        assert!(first.cook.cooked >= 2);
+        assert_eq!(first.cook.cached, 0);
+        assert!(proj.join(ferrix_storage::COOK_MANIFEST_REL).is_file());
+        assert!(!first.bundle_root.join("data/.ferrix_cache").exists());
+
+        let second = export_project(&opts).unwrap();
+        assert_eq!(second.cook.cooked, 0);
+        assert_eq!(second.cook.cached, first.cook.cooked);
+        assert_eq!(first.manifest_sha256, second.manifest_sha256);
+
+        // Editing hero.glb transitively invalidates hero.glb -> scenes/main.ron -> .ferrix/project.ron
+        // while keeping unrelated HUD/script artifacts cached.
+        fs::write(proj.join("assets/hero.glb"), b"glb-v2").unwrap();
+        let third = export_project(&opts).unwrap();
+        assert_eq!(
+            third
+                .cook
+                .items
+                .iter()
+                .find(|i| i.path == "assets/hero.glb")
+                .map(|i| (i.decision, i.reason)),
+            Some((
+                ferrix_storage::CookDecision::Cook,
+                ferrix_storage::CookInvalidationReason::SourceChanged
+            ))
+        );
+        assert_eq!(
+            third
+                .cook
+                .items
+                .iter()
+                .find(|i| i.path == "scenes/main.ron")
+                .map(|i| (i.decision, i.reason)),
+            Some((
+                ferrix_storage::CookDecision::Cook,
+                ferrix_storage::CookInvalidationReason::DependencyChanged
+            ))
+        );
+        assert!(third.cook.cached >= 1);
+        assert_ne!(second.manifest_sha256, third.manifest_sha256);
     }
 }

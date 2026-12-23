@@ -1,7 +1,9 @@
 use ferrix_hub::{
-    CustomExport, ExportPreset, ExportTarget, load_export_presets, remove_export_preset,
+    CustomExport, ExportPreset, ExportTarget, PackageFormat, PackageOptions, SigningConfig,
+    cook_project, load_export_presets, package_release, probe_cross_targets, remove_export_preset,
     upsert_export_preset,
 };
+use ferrix_storage::{CookOptions, DEFAULT_COOK_RECIPE_VERSION};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -794,7 +796,9 @@ fn preset(root: &Path, mut args: Vec<String>) -> Result<()> {
     }
 }
 
-fn doctor() {
+fn doctor(mut args: Vec<String>) -> Result<()> {
+    let include_targets = take(&mut args, "--targets");
+    empty(&args)?;
     let checkout = checkout_root();
     let probe = |bin: &str| {
         if let Some(path) = find_standalone_binary(bin) {
@@ -806,18 +810,103 @@ fn doctor() {
         }
     };
     let exe = env::current_exe().ok().map(|p| p.display().to_string());
-    println!(
-        "{}",
-        json!({
-            "ferrix": exe,
-            "ferrix_bin_dir": env::var_os("FERRIX_BIN_DIR").map(|s| PathBuf::from(s).display().to_string()),
-            "binaries": {
-                "ferrix_mcp": probe("ferrix_mcp"),
-                "horror_kit": probe("horror_kit"),
-                "ferrix_editor": probe("ferrix_editor"),
+    let mut payload = json!({
+        "ferrix": exe,
+        "ferrix_bin_dir": env::var_os("FERRIX_BIN_DIR").map(|s| PathBuf::from(s).display().to_string()),
+        "binaries": {
+            "ferrix_mcp": probe("ferrix_mcp"),
+            "horror_kit": probe("horror_kit"),
+            "ferrix_editor": probe("ferrix_editor"),
+        }
+    });
+    if include_targets {
+        payload["cross_targets"] = serde_json::to_value(probe_cross_targets())?;
+    }
+    println!("{payload}");
+    Ok(())
+}
+
+fn cook_cmd(root: &Path, mut args: Vec<String>) -> Result<()> {
+    let clean = take(&mut args, "--clean");
+    let json_output = take(&mut args, "--json");
+    let no_prune = take(&mut args, "--no-prune");
+    let recipe_version = option(&mut args, "--recipe-version")?
+        .map(|raw| raw.parse::<u32>())
+        .transpose()?
+        .unwrap_or(DEFAULT_COOK_RECIPE_VERSION);
+    empty(&args)?;
+
+    let report = cook_project(
+        root,
+        &CookOptions {
+            recipe_version,
+            clean,
+            prune: !no_prune,
+        },
+    )?;
+    if json_output {
+        print!("{}", report.to_json());
+    } else {
+        let short = &report.manifest_sha256[..report.manifest_sha256.len().min(12)];
+        println!(
+            "Cooked {} | cached {} | skipped {} | pruned {} (recipe v{}, manifest sha256={short})",
+            report.cooked, report.cached, report.skipped, report.pruned, report.recipe_version
+        );
+    }
+    Ok(())
+}
+
+fn package_cmd(root: &Path, mut args: Vec<String>) -> Result<()> {
+    let format = match option(&mut args, "--format")? {
+        Some(raw) => PackageFormat::parse(&raw).ok_or_else(|| {
+            format!("unknown package format {raw:?} (use homebrew|winget|deb|all)")
+        })?,
+        None => PackageFormat::All,
+    };
+    let out_dir = match option(&mut args, "--out")? {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                env::current_dir()?.join(p)
             }
-        })
-    );
+        }
+        None => root.join("dist").join("packages"),
+    };
+    let version = option(&mut args, "--version")?;
+    let sign_dry_run = take(&mut args, "--sign-dry-run");
+    let json_output = take(&mut args, "--json");
+    empty(&args)?;
+
+    let report = package_release(&PackageOptions {
+        project_dir: root.to_path_buf(),
+        out_dir,
+        format,
+        version,
+        metadata_override: None,
+        signing: sign_dry_run.then(SigningConfig::default_dry_run_preset),
+        include_cross_matrix: true,
+    })?;
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let short = &report.manifest_sha256[..report.manifest_sha256.len().min(12)];
+        let signing_note = report.signing_plan.as_ref().map_or_else(
+            || "signing=disabled".to_owned(),
+            |plan| format!("signing_dry_run={} steps", plan.steps.len()),
+        );
+        println!(
+            "Packaged {} v{} ({}) -> {} ({} files, {signing_note}, manifest sha256={short})",
+            report.package_slug,
+            report.version,
+            report.format.slug(),
+            report.out_dir.display(),
+            report.files.len(),
+        );
+    }
+    Ok(())
 }
 
 fn default_install_dir() -> Result<PathBuf> {
@@ -1123,9 +1212,7 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
         return run(tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?.args([".", "--tools"]));
     }
     if action == "doctor" {
-        empty(&args)?;
-        doctor();
-        return Ok(());
+        return doctor(args);
     }
     if action == "install" {
         return install(args);
@@ -1140,11 +1227,17 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
         }
         None => ferrix_hub::resolve_main_scene(&root),
     };
-    if !matches!(action.as_str(), "preset" | "plugin") && !scene_path.is_file() {
+    if !matches!(
+        action.as_str(),
+        "preset" | "plugin" | "cook" | "package" | "release"
+    ) && !scene_path.is_file()
+    {
         return Err(format!("missing {}", scene_path.display()).into());
     }
     match action.as_str() {
         "preset" => preset(&root, args),
+        "cook" => cook_cmd(&root, args),
+        "package" | "release" => package_cmd(&root, args),
         "plugin" => plugin_cmd(&root, args),
         "anim" => anim(&root, scene_arg.as_deref(), args),
         "material" => material(&root, scene_arg.as_deref(), args),
@@ -1421,4 +1514,86 @@ fn build_project(root: &Path, mut args: Vec<String>) -> Result<()> {
         export_args.push(h);
     }
     super::cmd_export(&export_args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrix_hub::{ProjectTemplate, create_project};
+
+    #[test]
+    fn cli_cook_and_package_and_doctor_targets_work_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("demo");
+        create_project(&proj, "DemoCli", ProjectTemplate::Starter, "0.2.0").unwrap();
+        fs::write(proj.join("assets/hero.glb"), b"glb-bytes").unwrap();
+
+        execute(vec![
+            "cook".into(),
+            "--project".into(),
+            proj.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(proj.join(ferrix_storage::COOK_MANIFEST_REL).is_file());
+
+        execute(vec![
+            "cook".into(),
+            "--project".into(),
+            proj.display().to_string(),
+            "--clean".into(),
+        ])
+        .unwrap();
+
+        let pkg_out = tmp.path().join("pkg_out");
+        execute(vec![
+            "package".into(),
+            "--project".into(),
+            proj.display().to_string(),
+            "--format".into(),
+            "all".into(),
+            "--out".into(),
+            pkg_out.display().to_string(),
+            "--version".into(),
+            "1.0.0".into(),
+            "--sign-dry-run".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(pkg_out.join("homebrew/democli.rb").is_file());
+        assert!(pkg_out.join("winget/Ferrix.Democli.yaml").is_file());
+        assert!(pkg_out.join("signing_plan.ron").is_file());
+        assert!(pkg_out.join("package_manifest.ron").is_file());
+
+        // `release` alias works identically and invalid format is rejected.
+        let rel_out = tmp.path().join("rel_out");
+        execute(vec![
+            "release".into(),
+            "--project".into(),
+            proj.display().to_string(),
+            "--format".into(),
+            "homebrew".into(),
+            "--out".into(),
+            rel_out.display().to_string(),
+        ])
+        .unwrap();
+        assert!(rel_out.join("homebrew/democli.rb").is_file());
+
+        assert!(
+            execute(vec![
+                "package".into(),
+                "--project".into(),
+                proj.display().to_string(),
+                "--format".into(),
+                "invalid-format".into(),
+                "--out".into(),
+                tmp.path().join("bad_out").display().to_string(),
+            ])
+            .is_err()
+        );
+
+        // `doctor --targets` succeeds cleanly and rejects unknown flags.
+        execute(vec!["doctor".into(), "--targets".into()]).unwrap();
+        assert!(execute(vec!["doctor".into(), "--bogus".into()]).is_err());
+    }
 }

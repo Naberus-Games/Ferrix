@@ -34,8 +34,10 @@ fn usage() -> &'static str {
      ferrix check --project DIR [--scene PATH]\n  \
      ferrix preset list|save|remove --project DIR [--name NAME] [--target TARGET|custom:NAME] [--out DIR] [--app-name APP] [--bundle-id ID] [--version VER] [--icon PATH] [--data-dir SUBDIR] [--include PATH]... [--exclude PAT]... [--meta K=V]... [--hook CMD] [--no-binary] [--debug]\n  \
      ferrix build --project DIR [--preset NAME] [--out NEW_DIR] [--target TARGET|custom:NAME] [--name APP] [--bundle-id ID] [--icon PATH] [--data-dir SUBDIR] [--include PATH]... [--exclude PAT]... [--meta K=V]... [--hook CMD] [--no-binary] [--debug] [--rebuild]\n  \
+     ferrix cook --project DIR [--clean] [--recipe-version N] [--json]\n  \
+     ferrix package|release --project DIR [--format homebrew|winget|deb|all] [--out DIR] [--version V] [--sign-dry-run] [--json]\n  \
      ferrix install [--dir DIR] [--debug] [--with-editor]\n  \
-     ferrix doctor\n  \
+     ferrix doctor [--targets]\n  \
      ferrix list [root_dir]\n  \
      ferrix pin <project_dir> <engine_version>\n  \
      ferrix assets pull --project <dir> --scene <scene_id|*> [--cache <dir>]\n  \
@@ -168,13 +170,15 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         custom,
     })?;
     println!(
-        "Exported {} bundle to {} ({} files, {} B, {} excluded, binary={}, sha256={})",
+        "Exported {} bundle to {} ({} files, {} B, {} excluded, binary={}, cooked={}, cached={}, sha256={})",
         report.target.label(),
         report.bundle_root.display(),
         report.file_count,
         report.total_bytes,
         report.excluded_count,
         report.included_binary,
+        report.cook.cooked,
+        report.cook.cached,
         &report.manifest_sha256[..12]
     );
     Ok(())
@@ -290,7 +294,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(
             "hud" | "check" | "scene" | "prefab" | "mesh" | "anim" | "material" | "terrain"
             | "sculpt" | "rig" | "ik" | "preset" | "tools" | "mcp" | "open" | "play" | "play-test"
-            | "build" | "install" | "doctor",
+            | "build" | "cook" | "package" | "release" | "install" | "doctor",
         ) => workflow::execute(args),
         Some("plugin") if matches!(args.get(1).map(String::as_str), Some("verify" | "run")) => {
             workflow::execute(args)
