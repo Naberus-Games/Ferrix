@@ -1,5 +1,7 @@
 //! Taffy-backed flexbox layout solver with physical pixel scaling, clip propagation,
-//! hit testing, and flat GPU instance generation.
+//! localization/accessibility support, hit testing, and flat GPU instance generation.
+use crate::a11y::{A11yRole, A11ySettings, FocusManager, srgb_to_linear_rgba};
+use crate::l10n::{L10nDiagnostic, LocaleId, LocalizationCatalog};
 use crate::tree::{
     Align, Dim, Direction, Edges, Justify, LayoutStyle, Position, UiError, UiNode, UiTree,
 };
@@ -43,16 +45,74 @@ impl Rect {
     }
 }
 
-/// Solved physical-pixel placement and clip rectangle for a single UI node.
+/// Solved physical-pixel placement, accessibility metadata, and clip rectangle for one UI node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolvedNode {
     pub id: String,
     pub bounds: Rect,
     pub clip: Rect,
     pub widget: crate::Widget,
+    pub a11y_role: A11yRole,
+    pub a11y_label: Option<String>,
+    pub tab_index: Option<i32>,
+    pub disabled: bool,
+    pub hidden: bool,
     pub(crate) font_px: f32,
     pub(crate) opacity: f32,
+    pub(crate) bg_srgb: Option<[f32; 4]>,
     pub(crate) background: Option<QuadInstance>,
+}
+
+impl SolvedNode {
+    /// Effective semantic role (authored `a11y_role` or inferred from `widget`).
+    #[must_use]
+    pub const fn effective_role(&self) -> A11yRole {
+        if self.a11y_role.is_none() {
+            A11yRole::inferred_from_widget(&self.widget)
+        } else {
+            self.a11y_role
+        }
+    }
+
+    /// Effective accessible name (`a11y_label`, or fallback to widget label/button text).
+    #[must_use]
+    pub fn accessible_name(&self) -> Option<&str> {
+        if let Some(label) = self.a11y_label.as_deref() {
+            if !label.trim().is_empty() {
+                return Some(label);
+            }
+        }
+        match &self.widget {
+            crate::Widget::Label(text) | crate::Widget::Button(text) if !text.is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// True if the node is not hidden, has non-zero opacity, and has non-empty clipped bounds.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        if self.hidden || self.opacity <= 0.0 {
+            return false;
+        }
+        let visible = self.bounds.intersect(self.clip);
+        visible.width > 0.0 && visible.height > 0.0
+    }
+
+    /// True if this node can receive programmatic focus (including negative `tab_index`).
+    #[must_use]
+    pub fn is_programmatically_focusable(&self) -> bool {
+        self.is_visible()
+            && !self.disabled
+            && (self.tab_index.is_some() || self.effective_role().is_interactive())
+    }
+
+    /// True if this node participates in sequential `Tab` / `Shift+Tab` focus traversal.
+    #[must_use]
+    pub fn is_tab_focusable(&self) -> bool {
+        self.is_programmatically_focusable() && self.tab_index.is_none_or(|i| i >= 0)
+    }
 }
 
 /// GPU-ready instanced rounded-rectangle descriptor in physical pixel coordinates.
@@ -72,11 +132,24 @@ pub struct QuadInstance {
 }
 
 /// Reusable `taffy` layout solver that retains internal buffers across resizes.
-#[derive(Default)]
 pub struct LayoutEngine {
     taffy: TaffyTree<()>,
     solved: Vec<SolvedNode>,
     instances: Vec<QuadInstance>,
+    effective_scale: f32,
+    solve_count: u64,
+}
+
+impl Default for LayoutEngine {
+    fn default() -> Self {
+        Self {
+            taffy: TaffyTree::default(),
+            solved: Vec::new(),
+            instances: Vec::new(),
+            effective_scale: 1.0,
+            solve_count: 0,
+        }
+    }
 }
 
 impl LayoutEngine {
@@ -125,19 +198,111 @@ impl LayoutEngine {
         scale_factor: f32,
         state: &crate::UiState,
     ) -> Result<(), UiError> {
+        self.solve_with_a11y(
+            tree,
+            width,
+            height,
+            scale_factor,
+            state,
+            &A11ySettings::default(),
+            None,
+        )
+    }
+
+    /// Solve `tree` with accessibility settings (UI scale factor, high-contrast remapping)
+    /// and optional keyboard focus-ring rendering.
+    ///
+    /// # Errors
+    /// Returns [`UiError`] if `tree` fails validation.
+    ///
+    /// # Panics
+    /// Only on an internal Taffy invariant violation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_with_a11y(
+        &mut self,
+        tree: &UiTree,
+        width: u32,
+        height: u32,
+        display_scale: f32,
+        state: &crate::UiState,
+        a11y: &A11ySettings,
+        focus: Option<&FocusManager>,
+    ) -> Result<(), UiError> {
+        let mut unused_diags = Vec::new();
+        self.solve_internal(
+            tree,
+            None,
+            width,
+            height,
+            display_scale,
+            state,
+            a11y,
+            focus,
+            &mut unused_diags,
+        )
+    }
+
+    /// Solve `tree` while resolving node `text_key` values against `catalog` and `locale`
+    /// without mutating `tree`, applying accessibility settings and focus-ring emission.
+    ///
+    /// # Errors
+    /// Returns [`UiError`] if `tree` fails validation.
+    ///
+    /// # Panics
+    /// Only on an internal Taffy invariant violation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_localized_with_a11y(
+        &mut self,
+        tree: &UiTree,
+        catalog: &LocalizationCatalog,
+        locale: &LocaleId,
+        width: u32,
+        height: u32,
+        display_scale: f32,
+        state: &crate::UiState,
+        a11y: &A11ySettings,
+        focus: Option<&FocusManager>,
+    ) -> Result<Vec<L10nDiagnostic>, UiError> {
+        let mut diagnostics = Vec::new();
+        self.solve_internal(
+            tree,
+            Some((catalog, locale)),
+            width,
+            height,
+            display_scale,
+            state,
+            a11y,
+            focus,
+            &mut diagnostics,
+        )?;
+        Ok(diagnostics)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_internal(
+        &mut self,
+        tree: &UiTree,
+        l10n: Option<(&LocalizationCatalog, &LocaleId)>,
+        width: u32,
+        height: u32,
+        display_scale: f32,
+        state: &crate::UiState,
+        a11y: &A11ySettings,
+        focus: Option<&FocusManager>,
+        diagnostics: &mut Vec<L10nDiagnostic>,
+    ) -> Result<(), UiError> {
         tree.validate()?;
         self.taffy.clear();
         self.solved.clear();
         self.instances.clear();
+        self.solve_count = self.solve_count.saturating_add(1);
+
+        let scale = a11y.effective_scale(display_scale);
+        self.effective_scale = scale;
 
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let scale = if scale_factor.is_finite() {
-            scale_factor.max(0.25)
-        } else {
-            1.0
-        };
         #[allow(clippy::cast_precision_loss)]
         let viewport = Rect {
             x: 0.0,
@@ -155,25 +320,72 @@ impl LayoutEngine {
             .compute_layout(root_id, logical_size)
             .expect("taffy layout computation");
 
+        let mut ctx = CollectContext {
+            scale,
+            a11y,
+            l10n,
+            diagnostics,
+            solved: &mut self.solved,
+        };
         collect(
             &self.taffy,
             root_id,
             &tree.root,
             0.0,
             0.0,
-            scale,
             1.0,
+            false,
+            false,
             viewport,
-            &mut self.solved,
+            &mut ctx,
         );
-        self.repaint(state);
+        self.repaint_with_a11y(state, a11y, focus);
         Ok(())
     }
 
     /// Refresh widget visuals without recomputing geometry.
     pub fn repaint(&mut self, state: &crate::UiState) {
+        self.repaint_with_a11y(state, &A11ySettings::default(), None);
+    }
+
+    /// Refresh widget visuals and keyboard focus-ring SDF quad without re-solving layout.
+    pub fn repaint_with_focus(
+        &mut self,
+        state: &crate::UiState,
+        focus: &FocusManager,
+        a11y: &A11ySettings,
+    ) {
+        self.repaint_with_a11y(state, a11y, Some(focus));
+    }
+
+    fn repaint_with_a11y(
+        &mut self,
+        state: &crate::UiState,
+        a11y: &A11ySettings,
+        focus: Option<&FocusManager>,
+    ) {
         self.instances.clear();
-        state.paint(&self.solved, &mut self.instances);
+        state.paint_with_a11y(&self.solved, a11y, &mut self.instances);
+        if let Some(focus) = focus {
+            focus.emit_focus_ring(
+                &self.solved,
+                a11y,
+                self.effective_scale,
+                &mut self.instances,
+            );
+        }
+    }
+
+    /// Effective physical pixel scale (`display_scale * clamped_ui_scale`) used in the last solve.
+    #[must_use]
+    pub const fn effective_scale(&self) -> f32 {
+        self.effective_scale
+    }
+
+    /// Number of full Taffy layout solves performed by this engine.
+    #[must_use]
+    pub const fn solve_count(&self) -> u64 {
+        self.solve_count
     }
 
     /// All solved nodes in pre-order (paint order).
@@ -194,13 +406,14 @@ impl LayoutEngine {
         self.solved.iter().find(|n| n.id == id)
     }
 
-    /// Return the topmost node covering physical pixel `(x, y)` within its active clip rectangle.
+    /// Return the topmost visible node covering physical pixel `(x, y)` within its active clip
+    /// rectangle.
     #[must_use]
     pub fn hit_test(&self, x: f32, y: f32) -> Option<&str> {
         self.solved
             .iter()
             .rev()
-            .find(|n| n.bounds.intersect(n.clip).contains(x, y))
+            .find(|n| !n.hidden && n.bounds.intersect(n.clip).contains(x, y))
             .map(|n| n.id.as_str())
     }
 }
@@ -326,25 +539,12 @@ fn build_taffy(taffy: &mut TaffyTree<()>, node: &UiNode) -> NodeId {
         .expect("taffy node creation")
 }
 
-/// Convert an sRGB channel (`0.0..=1.0`) to linear space for sRGB swapchains.
-fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn to_linear_rgba(color: Option<[f32; 4]>, opacity: f32) -> [f32; 4] {
-    let Some([r, g, b, a]) = color else {
-        return [0.0; 4];
-    };
-    [
-        srgb_to_linear(r),
-        srgb_to_linear(g),
-        srgb_to_linear(b),
-        (a * opacity).clamp(0.0, 1.0),
-    ]
+struct CollectContext<'a> {
+    scale: f32,
+    a11y: &'a A11ySettings,
+    l10n: Option<(&'a LocalizationCatalog, &'a LocaleId)>,
+    diagnostics: &'a mut Vec<L10nDiagnostic>,
+    solved: &'a mut Vec<SolvedNode>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -354,39 +554,72 @@ fn collect(
     node: &UiNode,
     parent_x: f32,
     parent_y: f32,
-    scale: f32,
     parent_opacity: f32,
+    parent_disabled: bool,
+    parent_hidden: bool,
     clip: Rect,
-    solved: &mut Vec<SolvedNode>,
+    ctx: &mut CollectContext<'_>,
 ) {
     let layout = taffy.layout(id).expect("solved layout");
     let logical_x = parent_x + layout.location.x;
     let logical_y = parent_y + layout.location.y;
+    let scale = ctx.scale;
     let bounds = Rect {
         x: (logical_x * scale).round(),
         y: (logical_y * scale).round(),
         width: (layout.size.width * scale).round(),
         height: (layout.size.height * scale).round(),
     };
-    let effective_opacity = (parent_opacity * node.style.opacity).clamp(0.0, 1.0);
+
+    let widget = if let Some((catalog, locale)) = ctx.l10n {
+        node.resolve_widget_text(catalog, locale, ctx.diagnostics)
+    } else {
+        node.widget.clone()
+    };
+    let effective_role = if node.a11y_role.is_none() {
+        A11yRole::inferred_from_widget(&widget)
+    } else {
+        node.a11y_role
+    };
+    let effective_disabled = parent_disabled || node.disabled;
+    let effective_hidden = parent_hidden || node.hidden;
+    let paint_style = if ctx.a11y.high_contrast {
+        ctx.a11y
+            .high_contrast_palette
+            .remap_paint(node.style, effective_role.is_interactive())
+    } else {
+        node.style
+    };
+    let effective_opacity = if effective_hidden {
+        0.0
+    } else {
+        (parent_opacity * paint_style.opacity).clamp(0.0, 1.0)
+    };
+
     let mut item = SolvedNode {
-        widget: node.widget.clone(),
-        font_px: node.font_size * scale,
-        opacity: effective_opacity,
-        background: None,
         id: node.id.clone(),
         bounds,
         clip,
+        widget,
+        a11y_role: node.a11y_role,
+        a11y_label: node.a11y_label.clone(),
+        tab_index: node.tab_index,
+        disabled: effective_disabled,
+        hidden: effective_hidden,
+        font_px: node.font_size * scale,
+        opacity: effective_opacity,
+        bg_srgb: paint_style.fill,
+        background: None,
     };
 
     let visible = bounds.intersect(clip);
-    let fill = to_linear_rgba(node.style.fill, effective_opacity);
-    let border_color = to_linear_rgba(node.style.border_color, effective_opacity);
-    let border_width = (node.style.border_width * scale).max(0.0);
+    let fill = srgb_to_linear_rgba(paint_style.fill, effective_opacity);
+    let border_color = srgb_to_linear_rgba(paint_style.border_color, effective_opacity);
+    let border_width = (paint_style.border_width * scale).max(0.0);
     let has_paint = fill[3] > 0.0 || (border_color[3] > 0.0 && border_width > 0.0);
-    if has_paint && visible.width > 0.0 && visible.height > 0.0 {
+    if !effective_hidden && has_paint && visible.width > 0.0 && visible.height > 0.0 {
         let max_radius = 0.5 * bounds.width.min(bounds.height);
-        let radius = (node.style.radius * scale).clamp(0.0, max_radius);
+        let radius = (paint_style.radius * scale).clamp(0.0, max_radius);
         item.background = Some(QuadInstance {
             rect: [bounds.x, bounds.y, bounds.width, bounds.height],
             clip: [clip.x, clip.y, clip.x + clip.width, clip.y + clip.height],
@@ -396,7 +629,7 @@ fn collect(
         });
     }
 
-    solved.push(item);
+    ctx.solved.push(item);
     let child_clip = if node.layout.clip { visible } else { clip };
     let child_ids = taffy.children(id).expect("taffy children");
     for (child_id, child_node) in child_ids.into_iter().zip(&node.children) {
@@ -406,10 +639,164 @@ fn collect(
             child_node,
             logical_x,
             logical_y,
-            scale,
             effective_opacity,
+            effective_disabled,
+            effective_hidden,
             child_clip,
-            solved,
+            ctx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::a11y::{FocusDirection, WcagLevel, meets_wcag};
+    use crate::l10n::StringTable;
+    use crate::tree::PaintStyle;
+    use crate::{UiState, Widget};
+
+    fn sample_scaled_tree() -> UiTree {
+        UiTree::new(
+            UiNode::new("root")
+                .with_layout(LayoutStyle {
+                    direction: Direction::Column,
+                    width: Dim::Percent(100.0),
+                    height: Dim::Percent(100.0),
+                    padding: Edges::all(10.0),
+                    gap: [0.0, 8.0],
+                    ..LayoutStyle::default()
+                })
+                .with_children(vec![
+                    UiNode::new("card")
+                        .with_layout(LayoutStyle {
+                            width: Dim::Px(100.0),
+                            height: Dim::Px(40.0),
+                            ..LayoutStyle::default()
+                        })
+                        .with_style(PaintStyle {
+                            fill: Some([0.3, 0.32, 0.34, 0.5]),
+                            border_color: Some([0.35, 0.37, 0.4, 0.6]),
+                            border_width: 1.0,
+                            radius: 4.0,
+                            opacity: 0.8,
+                        })
+                        .with_widget(Widget::Button("Play".into()))
+                        .with_text_key("menu.play"),
+                    UiNode::new("hidden_box")
+                        .with_layout(LayoutStyle {
+                            width: Dim::Px(100.0),
+                            height: Dim::Px(40.0),
+                            ..LayoutStyle::default()
+                        })
+                        .with_style(PaintStyle {
+                            fill: Some([0.8, 0.2, 0.2, 1.0]),
+                            ..PaintStyle::default()
+                        })
+                        .with_hidden(true)
+                        .with_children(vec![
+                            UiNode::new("hidden_child")
+                                .with_layout(LayoutStyle {
+                                    width: Dim::Px(50.0),
+                                    height: Dim::Px(20.0),
+                                    ..LayoutStyle::default()
+                                })
+                                .with_widget(Widget::Button("Ghost".into())),
+                        ]),
+                ]),
+        )
+    }
+
+    #[test]
+    fn ui_scale_factor_scales_layout_geometry_and_typography() {
+        let tree = sample_scaled_tree();
+        let state = UiState::default();
+        let mut engine = LayoutEngine::new();
+
+        for (user_scale, expected_clamped) in [(0.75, 0.75), (1.0, 1.0), (1.5, 1.5), (2.5, 2.5)] {
+            let a11y = A11ySettings::new().with_ui_scale(user_scale);
+            engine
+                .solve_with_a11y(&tree, 1600, 900, 2.0, &state, &a11y, None)
+                .unwrap();
+            let effective = 2.0 * expected_clamped;
+            assert!((engine.effective_scale() - effective).abs() < 1e-4);
+            let card = engine.find("card").unwrap();
+            assert!((card.bounds.x - 10.0 * effective).abs() < 1.0);
+            assert!((card.bounds.y - 10.0 * effective).abs() < 1.0);
+            assert!((card.bounds.width - 100.0 * effective).abs() < 1.0);
+            assert!((card.bounds.height - 40.0 * effective).abs() < 1.0);
+            assert!((card.font_px - 16.0 * effective).abs() < 1e-3);
+        }
+
+        // Hidden node and its descendants are excluded from hit_test and paint
+        let hidden = engine.find("hidden_box").unwrap();
+        assert!(hidden.hidden);
+        assert!(hidden.background.is_none());
+        assert!(engine.find("hidden_child").unwrap().hidden);
+        assert_ne!(
+            engine.hit_test(hidden.bounds.x + 5.0, hidden.bounds.y + 5.0),
+            Some("hidden_box")
+        );
+    }
+
+    #[test]
+    fn high_contrast_and_localized_solve_with_focus_only_repaint() {
+        let tree = sample_scaled_tree();
+        let en = LocaleId::new("en").unwrap();
+        let fr = LocaleId::new("fr").unwrap();
+        let mut catalog = LocalizationCatalog::new(en.clone());
+        let mut fr_table = StringTable::new();
+        fr_table.insert_text("menu.play", "Jouer").unwrap();
+        catalog.insert_table(fr.clone(), fr_table);
+
+        let state = UiState::default();
+        let a11y = A11ySettings::new()
+            .with_high_contrast(true)
+            .with_reduced_motion(true);
+        let mut focus = FocusManager::new();
+        let mut engine = LayoutEngine::new();
+
+        let diags = engine
+            .solve_localized_with_a11y(
+                &tree,
+                &catalog,
+                &fr,
+                1280,
+                720,
+                1.0,
+                &state,
+                &a11y,
+                Some(&focus),
+            )
+            .unwrap();
+        assert_eq!(diags, []);
+        assert_eq!(engine.solve_count(), 1);
+
+        let card = engine.find("card").unwrap();
+        assert_eq!(card.widget, Widget::Button("Jouer".into()));
+        assert_eq!(card.accessible_name(), Some("Jouer"));
+        assert_eq!(card.effective_role(), A11yRole::Button);
+        assert_eq!(
+            card.bg_srgb,
+            Some(a11y.high_contrast_palette.interactive_surface)
+        );
+        assert!(meets_wcag(
+            a11y.high_contrast_palette.foreground,
+            card.bg_srgb.unwrap(),
+            WcagLevel::AaaNormal
+        ));
+        // Source tree remains unmutated
+        assert_eq!(tree.root.children[0].widget, Widget::Button("Play".into()));
+
+        // Moving keyboard focus updates instances without re-solving layout
+        let before_count = engine.instances().len();
+        assert_eq!(
+            focus.navigate(engine.nodes(), FocusDirection::Next),
+            Some("card")
+        );
+        assert!(focus.take_dirty());
+        engine.repaint_with_focus(&state, &focus, &a11y);
+        assert_eq!(engine.solve_count(), 1);
+        assert_eq!(engine.instances().len(), before_count + 1);
     }
 }

@@ -1,5 +1,5 @@
 //! Single-pass instanced SDF 2D vector HUD renderer composited post-upscale.
-use crate::layout::QuadInstance;
+use crate::layout::{LayoutEngine, QuadInstance};
 use wgpu::{Device, Queue, TextureFormat, TextureView};
 
 const FRAME_SLOTS: usize = 3;
@@ -228,6 +228,19 @@ impl UiRenderer {
         self.count = instances.len().min(u32::MAX as usize) as u32;
     }
 
+    /// Convenience helper to upload all solved instances (including any SDF focus-ring quad)
+    /// from `layout` for native post-upscale compositing.
+    pub fn prepare_layout(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        width: u32,
+        height: u32,
+        layout: &LayoutEngine,
+    ) {
+        self.prepare(device, queue, width, height, layout.instances());
+    }
+
     /// Composite the prepared UI instances onto `target` without clearing existing pixels.
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, target: &TextureView) {
         if self.count == 0 {
@@ -265,10 +278,56 @@ fn create_instance_buffer(device: &Device, capacity: usize) -> wgpu::Buffer {
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        A11ySettings, Dim, FocusManager, LayoutEngine, LayoutStyle, UiNode, UiState, UiTree, Widget,
+    };
+
     #[test]
     fn shader_source_is_nonempty_and_has_entry_points() {
         let src = include_str!("ui.wgsl");
         assert!(src.contains("fn vertex("));
         assert!(src.contains("fn fragment("));
+    }
+
+    #[test]
+    fn focus_ring_emits_border_only_sdf_quad_in_native_pass() {
+        let tree = UiTree::new(
+            UiNode::new("root")
+                .with_layout(LayoutStyle {
+                    width: Dim::Percent(100.0),
+                    height: Dim::Percent(100.0),
+                    ..LayoutStyle::default()
+                })
+                .with_children(vec![
+                    UiNode::new("play")
+                        .with_layout(LayoutStyle {
+                            width: Dim::Px(120.0),
+                            height: Dim::Px(32.0),
+                            ..LayoutStyle::default()
+                        })
+                        .with_widget(Widget::Button("Play".into())),
+                ]),
+        );
+        let mut engine = LayoutEngine::new();
+        let state = UiState::default();
+        let a11y = A11ySettings::new();
+        let mut focus = FocusManager::new();
+        engine
+            .solve_with_a11y(&tree, 800, 600, 2.0, &state, &a11y, Some(&focus))
+            .unwrap();
+        let base_count = engine.instances().len();
+        assert_eq!(engine.solve_count(), 1);
+
+        assert_eq!(focus.tab_next(engine.nodes()), Some("play"));
+        engine.repaint_with_focus(&state, &focus, &a11y);
+        assert_eq!(engine.solve_count(), 1);
+        assert_eq!(engine.instances().len(), base_count + 1);
+
+        let ring = engine.instances().last().unwrap();
+        // Border-only SDF quad: zero fill alpha, positive border alpha & width, non-glyph.
+        assert!((ring.fill[3]).abs() < f32::EPSILON);
+        assert!(ring.border_color[3] > 0.0);
+        assert!(ring.metrics[1] >= 1.0);
+        assert!((ring.metrics[2]).abs() < f32::EPSILON);
     }
 }

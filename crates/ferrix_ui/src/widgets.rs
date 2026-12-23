@@ -1,4 +1,7 @@
-//! Pointer routing and retained values, independent of window and GPU APIs.
+//! Pointer routing, keyboard activation, and retained values, independent of window and GPU APIs.
+use crate::a11y::{
+    A11ySettings, FocusManager, WCAG_AAA_NORMAL_RATIO, ensure_contrast, srgb_to_linear_rgba,
+};
 use crate::{LayoutEngine, QuadInstance, Rect, SolvedNode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -79,7 +82,9 @@ impl UiState {
     fn hit<'a>(&self, nodes: &'a [SolvedNode]) -> Option<(&'a SolvedNode, Option<usize>)> {
         let (x, y) = self.cursor?;
         if let Some(id) = &self.open {
-            let n = nodes.iter().find(|n| n.id == *id)?;
+            let n = nodes
+                .iter()
+                .find(|n| n.id == *id && !n.hidden && !n.disabled)?;
             if let Widget::Menu(items) = &n.widget {
                 for i in 0..items.len() {
                     if row(n, i).intersect(n.clip).contains(x, y) {
@@ -97,7 +102,9 @@ impl UiState {
             .iter()
             .rev()
             .find(|n| {
-                n.opacity > 0.
+                !n.hidden
+                    && !n.disabled
+                    && n.opacity > 0.
                     && matches!(
                         n.widget,
                         Widget::Button(_) | Widget::Slider(_) | Widget::Menu(_)
@@ -180,18 +187,85 @@ impl UiState {
         (true, action)
     }
 
-    pub(crate) fn paint(&self, nodes: &[SolvedNode], out: &mut Vec<QuadInstance>) {
+    /// Trigger keyboard activation (`Enter` / `Space`) on the currently focused node.
+    pub fn activate_focused<'a>(
+        &mut self,
+        layout: &'a LayoutEngine,
+        focus: &FocusManager,
+    ) -> Option<UiAction<'a>> {
+        let id = focus.focused()?;
+        let n = layout.find(id)?;
+        if !n.is_programmatically_focusable() {
+            return None;
+        }
+        match &n.widget {
+            Widget::Button(_) => {
+                self.dirty = true;
+                Some(UiAction::Click(&n.id))
+            }
+            Widget::Menu(items) if !items.is_empty() => {
+                let next = (self.choices.get(&n.id).copied().unwrap_or(0) + 1) % items.len();
+                self.choices.insert(n.id.clone(), next);
+                self.dirty = true;
+                Some(UiAction::Selected(&n.id, next))
+            }
+            _ => None,
+        }
+    }
+
+    /// Adjust a keyboard-focused slider by `delta` (clamped to `0.0..=1.0`).
+    pub fn adjust_focused_slider<'a>(
+        &mut self,
+        layout: &'a LayoutEngine,
+        focus: &FocusManager,
+        delta: f32,
+    ) -> Option<UiAction<'a>> {
+        if !delta.is_finite() {
+            return None;
+        }
+        let id = focus.focused()?;
+        let n = layout.find(id)?;
+        if !n.is_programmatically_focusable() {
+            return None;
+        }
+        let Widget::Slider(initial) = &n.widget else {
+            return None;
+        };
+        let entry = self.values.entry(n.id.clone()).or_insert(*initial);
+        let next = (*entry + delta).clamp(0.0, 1.0);
+        if entry.to_bits() != next.to_bits() {
+            *entry = next;
+            self.dirty = true;
+            return Some(UiAction::Changed(&n.id, next));
+        }
+        None
+    }
+
+    pub(crate) fn paint_with_a11y(
+        &self,
+        nodes: &[SolvedNode],
+        a11y: &A11ySettings,
+        out: &mut Vec<QuadInstance>,
+    ) {
         let hit = self.hit(nodes);
         let mut popup = None;
+        let palette = &a11y.high_contrast_palette;
         for n in nodes {
-            if let Some(bg) = n.background {
+            if n.hidden {
+                continue;
+            }
+            if let Some(mut bg) = n.background {
+                if n.disabled && !a11y.high_contrast {
+                    bg.fill[3] *= 0.5;
+                    bg.border_color[3] *= 0.5;
+                }
                 out.push(bg);
             }
             let b = n.bounds;
             if n.opacity <= 0. || b.width <= 0. || b.height <= 0. {
                 continue;
             }
-            if hit.is_some_and(|(h, i)| h.id == n.id && i.is_none()) {
+            if !n.disabled && hit.is_some_and(|(h, i)| h.id == n.id && i.is_none()) {
                 let alpha = if self.pressed.is_some() { 0.24 } else { 0.11 };
                 out.push(quad(
                     b,
@@ -200,45 +274,17 @@ impl UiState {
                     n.background.map_or(0., |q| q.metrics[0]),
                 ));
             }
+            let text_color = widget_text_color(n, a11y);
             match &n.widget {
                 Widget::Panel => {}
-                Widget::Label(s) | Widget::Button(s) => text(out, n, b, s),
+                Widget::Label(s) | Widget::Button(s) => text(out, n, b, s, text_color),
                 Widget::Slider(initial) => {
                     let v = *self.values.get(&n.id).unwrap_or(initial);
-                    let h = b.height.min(n.font_px) * 0.25;
-                    let track = Rect {
-                        y: b.y + (b.height - h) * 0.5,
-                        height: h,
-                        ..b
-                    };
-                    out.push(quad(track, n, [0.2, 0.25, 0.3, 1.], h * 0.5));
-                    if v > 0. {
-                        out.push(quad(
-                            Rect {
-                                width: b.width * v,
-                                ..track
-                            },
-                            n,
-                            [0.14, 0.74, 0.65, 1.],
-                            h * 0.5,
-                        ));
-                    }
-                    let d = (h * 3.).min(b.width);
-                    out.push(quad(
-                        Rect {
-                            x: b.x + (b.width - d) * v,
-                            y: b.y + (b.height - d) * 0.5,
-                            width: d,
-                            height: d,
-                        },
-                        n,
-                        [1.; 4],
-                        d * 0.5,
-                    ));
+                    paint_slider(out, n, b, v, a11y);
                 }
                 Widget::Menu(items) => {
                     let i = self.choices.get(&n.id).copied().unwrap_or(0);
-                    text(out, n, b, items.get(i).unwrap_or(&items[0]));
+                    text(out, n, b, items.get(i).unwrap_or(&items[0]), text_color);
                     if self.open.as_ref() == Some(&n.id) {
                         popup = Some((n, items));
                     }
@@ -246,17 +292,104 @@ impl UiState {
             }
         }
         if let Some((n, items)) = popup {
-            for (i, s) in items.iter().enumerate() {
-                let b = row(n, i);
-                let color = if hit.is_some_and(|(_, j)| j == Some(i)) {
-                    [0.08, 0.24, 0.25, 1.]
-                } else {
-                    [0.025, 0.04, 0.065, 1.]
-                };
-                out.push(quad(b, n, color, 0.));
-                text(out, n, b, s);
-            }
+            paint_menu_popup(out, n, items, hit, a11y, palette);
         }
+    }
+}
+
+fn widget_text_color(n: &SolvedNode, a11y: &A11ySettings) -> [f32; 4] {
+    if a11y.high_contrast {
+        let palette = &a11y.high_contrast_palette;
+        let bg = n.bg_srgb.unwrap_or(palette.surface);
+        let srgb = ensure_contrast(palette.foreground, bg, WCAG_AAA_NORMAL_RATIO);
+        srgb_to_linear_rgba(Some(srgb), 1.0)
+    } else {
+        let alpha = if n.disabled { 0.5 } else { 1.0 };
+        [1., 1., 1., alpha]
+    }
+}
+
+fn paint_slider(
+    out: &mut Vec<QuadInstance>,
+    n: &SolvedNode,
+    b: Rect,
+    value: f32,
+    a11y: &A11ySettings,
+) {
+    let h = b.height.min(n.font_px) * 0.25;
+    let track = Rect {
+        y: b.y + (b.height - h) * 0.5,
+        height: h,
+        ..b
+    };
+    let palette = &a11y.high_contrast_palette;
+    let (track_color, fill_color, thumb_color) = if a11y.high_contrast {
+        (
+            srgb_to_linear_rgba(Some(palette.border), 0.35),
+            srgb_to_linear_rgba(Some(palette.accent), 1.0),
+            srgb_to_linear_rgba(Some(palette.foreground), 1.0),
+        )
+    } else {
+        ([0.2, 0.25, 0.3, 1.], [0.14, 0.74, 0.65, 1.], [1.; 4])
+    };
+    out.push(quad(track, n, track_color, h * 0.5));
+    if value > 0. {
+        out.push(quad(
+            Rect {
+                width: b.width * value,
+                ..track
+            },
+            n,
+            fill_color,
+            h * 0.5,
+        ));
+    }
+    let d = (h * 3.).min(b.width);
+    out.push(quad(
+        Rect {
+            x: b.x + (b.width - d) * value,
+            y: b.y + (b.height - d) * 0.5,
+            width: d,
+            height: d,
+        },
+        n,
+        thumb_color,
+        d * 0.5,
+    ));
+}
+
+fn paint_menu_popup(
+    out: &mut Vec<QuadInstance>,
+    n: &SolvedNode,
+    items: &[String],
+    hit: Option<(&SolvedNode, Option<usize>)>,
+    a11y: &A11ySettings,
+    palette: &crate::a11y::HighContrastPalette,
+) {
+    for (i, s) in items.iter().enumerate() {
+        let b = row(n, i);
+        let hovered = hit.is_some_and(|(_, j)| j == Some(i));
+        let (bg_color, item_text_color) = if a11y.high_contrast {
+            let bg_srgb = if hovered {
+                palette.interactive_border
+            } else {
+                palette.surface
+            };
+            let fg_srgb = ensure_contrast(palette.foreground, bg_srgb, WCAG_AAA_NORMAL_RATIO);
+            (
+                srgb_to_linear_rgba(Some(bg_srgb), 1.0),
+                srgb_to_linear_rgba(Some(fg_srgb), 1.0),
+            )
+        } else {
+            let color = if hovered {
+                [0.08, 0.24, 0.25, 1.]
+            } else {
+                [0.025, 0.04, 0.065, 1.]
+            };
+            (color, [1.; 4])
+        };
+        out.push(quad(b, n, bg_color, 0.));
+        text(out, n, b, s, item_text_color);
     }
 }
 
@@ -304,7 +437,7 @@ fn glyphs(s: &str) -> impl Iterator<Item = ([f32; 9], f32)> + '_ {
     })
 }
 #[allow(clippy::many_single_char_names)]
-fn text(out: &mut Vec<QuadInstance>, n: &SolvedNode, b: Rect, s: &str) {
+fn text(out: &mut Vec<QuadInstance>, n: &SolvedNode, b: Rect, s: &str, color: [f32; 4]) {
     let size = n.font_px;
     let width = glyphs(s).map(|(g, k)| g[0] + k).sum::<f32>() * size;
     let mut x = b.x + ((b.width - width) * 0.5).max(0.);
@@ -315,12 +448,105 @@ fn text(out: &mut Vec<QuadInstance>, n: &SolvedNode, b: Rect, s: &str) {
             break;
         }
         if w > 0. && h > 0. {
-            let mut q = quad(b, n, [1.; 4], 0.);
+            let mut q = quad(b, n, color, 0.);
             q.rect = [x + left * size, baseline + top * size, w * size, h * size];
             q.border_color = [u, v, r, t];
             q.metrics[2] = (6. * size / 48.).max(1.);
             out.push(q);
         }
         x += advance * size;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Dim, Direction, LayoutStyle, UiNode, UiTree};
+
+    #[test]
+    fn disabled_and_hidden_widgets_ignore_pointer_and_support_keyboard_activation() {
+        let tree = UiTree::new(
+            UiNode::new("root")
+                .with_layout(LayoutStyle {
+                    direction: Direction::Column,
+                    width: Dim::Px(300.0),
+                    height: Dim::Px(200.0),
+                    ..LayoutStyle::default()
+                })
+                .with_children(vec![
+                    UiNode::new("btn_disabled")
+                        .with_layout(LayoutStyle {
+                            width: Dim::Px(120.0),
+                            height: Dim::Px(30.0),
+                            ..LayoutStyle::default()
+                        })
+                        .with_widget(Widget::Button("Disabled".into()))
+                        .with_disabled(true),
+                    UiNode::new("btn_active")
+                        .with_layout(LayoutStyle {
+                            width: Dim::Px(120.0),
+                            height: Dim::Px(30.0),
+                            ..LayoutStyle::default()
+                        })
+                        .with_widget(Widget::Button("Go".into())),
+                    UiNode::new("vol")
+                        .with_layout(LayoutStyle {
+                            width: Dim::Px(120.0),
+                            height: Dim::Px(30.0),
+                            ..LayoutStyle::default()
+                        })
+                        .with_widget(Widget::Slider(0.5)),
+                    UiNode::new("mode")
+                        .with_layout(LayoutStyle {
+                            width: Dim::Px(120.0),
+                            height: Dim::Px(30.0),
+                            ..LayoutStyle::default()
+                        })
+                        .with_widget(Widget::Menu(vec!["Low".into(), "High".into()])),
+                ]),
+        );
+
+        let mut engine = LayoutEngine::new();
+        engine.solve(&tree, 300, 200, 1.0).unwrap();
+        let mut ui = UiState::default();
+
+        // Pointer over disabled button is ignored
+        let disabled_bounds = engine.find("btn_disabled").unwrap().bounds;
+        assert!(
+            !ui.pointer(
+                &engine,
+                Pointer::Move(disabled_bounds.x + 10.0, disabled_bounds.y + 10.0)
+            )
+            .0
+        );
+        assert!(!ui.pointer(&engine, Pointer::Down).0);
+
+        // Keyboard focus skips disabled button and activates button/slider/menu cleanly
+        let mut focus = FocusManager::new();
+        assert_eq!(focus.tab_next(engine.nodes()), Some("btn_active"));
+        assert_eq!(
+            ui.activate_focused(&engine, &focus),
+            Some(UiAction::Click("btn_active"))
+        );
+
+        assert_eq!(focus.tab_next(engine.nodes()), Some("vol"));
+        assert_eq!(
+            ui.adjust_focused_slider(&engine, &focus, 0.25),
+            Some(UiAction::Changed("vol", 0.75))
+        );
+        assert_eq!(
+            ui.adjust_focused_slider(&engine, &focus, 1.0),
+            Some(UiAction::Changed("vol", 1.0))
+        );
+
+        assert_eq!(focus.tab_next(engine.nodes()), Some("mode"));
+        assert_eq!(
+            ui.activate_focused(&engine, &focus),
+            Some(UiAction::Selected("mode", 1))
+        );
+        assert_eq!(
+            ui.activate_focused(&engine, &focus),
+            Some(UiAction::Selected("mode", 0))
+        );
     }
 }
