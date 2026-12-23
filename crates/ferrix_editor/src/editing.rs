@@ -31,10 +31,9 @@ impl Scene {
             });
         Ok(Self { world, cube })
     }
-    pub fn startup_in(ferrix_dir: &Path, smoke: bool) -> Result<Self, String> {
-        let save_path = ferrix_dir.join("sandbox.ron");
-        if !smoke && save_path.try_exists().map_err(|e| e.to_string())? {
-            Self::open(&save_path)
+    pub fn startup_at(scene_path: &Path, smoke: bool) -> Result<Self, String> {
+        if !smoke && scene_path.try_exists().map_err(|e| e.to_string())? {
+            Self::open(scene_path)
         } else {
             Self::load()
         }
@@ -497,34 +496,118 @@ impl Editor {
         }
     }
 
+    pub fn find_runtime_binary() -> Option<std::path::PathBuf> {
+        let bin_name = format!("horror_kit{}", std::env::consts::EXE_SUFFIX);
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(&bin_name)))
+            .filter(|p| p.is_file())
+    }
+
+    pub fn open_export_modal(&mut self) {
+        self.open_modal = false;
+        self.settings_open = false;
+        let host_bin = Self::find_runtime_binary();
+        self.export_mgr.open_dialog(
+            &self.project_root,
+            &self.project_name,
+            self.export_target,
+            self.settings.game_icon.as_deref(),
+            host_bin,
+        );
+    }
+
+    pub fn export_refresh_preview(&mut self) {
+        let host_bin = Self::find_runtime_binary();
+        self.export_mgr.refresh_preview(
+            &self.project_root,
+            self.settings.game_icon.as_deref(),
+            host_bin,
+        );
+    }
+
+    pub fn export_select_preset(&mut self, idx: usize) {
+        self.export_mgr.select_preset(idx);
+        self.export_target = self.export_mgr.active_target();
+        self.export_refresh_preview();
+    }
+
+    pub fn export_add_preset(&mut self, target: ferrix_hub::ExportTarget) {
+        self.export_mgr.add_preset(
+            target,
+            &self.project_name,
+            self.settings.game_icon.as_deref(),
+        );
+        self.export_target = self.export_mgr.active_target();
+        self.export_refresh_preview();
+    }
+
+    pub fn export_duplicate_preset(&mut self) {
+        if self.export_mgr.duplicate_selected().is_some() {
+            self.export_target = self.export_mgr.active_target();
+            self.export_refresh_preview();
+        }
+    }
+
+    pub fn export_delete_preset(&mut self) {
+        if self.export_mgr.delete_selected() {
+            self.export_target = self.export_mgr.active_target();
+            self.export_refresh_preview();
+        }
+    }
+
+    pub fn export_set_target(&mut self, target: ferrix_hub::ExportTarget) {
+        self.export_mgr.set_active_target(target);
+        self.export_target = target;
+        self.settings.export_target = target;
+        self.export_refresh_preview();
+    }
+
+    pub fn export_cycle_preset_icon(&mut self) {
+        let candidates = self.discover_project_icons();
+        let current = self
+            .export_mgr
+            .active_preset()
+            .and_then(|p| p.icon_path.clone());
+        let pos = candidates.iter().position(|c| *c == current).unwrap_or(0);
+        let next = candidates[(pos + 1) % candidates.len()].clone();
+        self.export_mgr.set_active_icon(next);
+        self.export_refresh_preview();
+    }
+
+    pub fn export_save_presets(&mut self) {
+        match self.export_mgr.save_presets(&self.project_root) {
+            Ok(()) => {
+                let msg = format!(
+                    "Saved {} export preset(s) to .ferrix/export.ron",
+                    self.export_mgr.presets.len()
+                );
+                self.log_console(super::LogLevel::Info, msg.clone());
+                self.controls.notice = msg;
+                self.export_refresh_preview();
+            }
+            Err(err) => {
+                let msg = format!("Save presets failed: {err}");
+                self.log_console(super::LogLevel::Error, msg.clone());
+                self.controls.notice = msg;
+            }
+        }
+    }
+
     pub fn export_active_project(&mut self) {
         self.save();
-        let binary_candidate = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("horror_kit")))
-            .filter(|p| p.is_file());
-        let opts = ferrix_hub::ExportOptions {
-            project_dir: self.project_root.clone(),
-            output_dir: self.project_root.join("exports"),
-            target: self.export_target,
-            app_name: self.project_name.to_string(),
-            bundle_id: String::new(),
-            version: "0.1.0".into(),
-            runtime_binary: binary_candidate,
-            icon_path: self
-                .settings
-                .game_icon
-                .as_deref()
-                .map(std::path::PathBuf::from),
-            custom: ferrix_hub::CustomExport::default(),
-        };
-        match ferrix_hub::export_project(&opts) {
+        let host_bin = Self::find_runtime_binary();
+        match self.export_mgr.export_selected(
+            &self.project_root,
+            self.settings.game_icon.as_deref(),
+            host_bin,
+        ) {
             Ok(report) => {
                 let msg = format!(
-                    "Exported {} ({} files, {} KB) -> {}",
+                    "Exported {} ({} files, {}) -> {}",
                     report.target.label(),
                     report.file_count,
-                    report.total_bytes / 1024,
+                    crate::export_modal::format_bytes(report.total_bytes),
                     report.bundle_root.display()
                 );
                 self.log_console(super::LogLevel::Info, msg.clone());
@@ -535,6 +618,35 @@ impl Editor {
                 self.log_console(super::LogLevel::Error, msg.clone());
                 self.controls.notice = msg;
             }
+        }
+    }
+
+    pub fn export_all_presets(&mut self) {
+        self.save();
+        let host_bin = Self::find_runtime_binary();
+        match self.export_mgr.export_all(
+            &self.project_root,
+            self.settings.game_icon.as_deref(),
+            host_bin,
+        ) {
+            Ok(reports) => {
+                let msg = format!("Exported all {} presets", reports.len());
+                self.log_console(super::LogLevel::Info, msg.clone());
+                self.controls.notice = msg;
+            }
+            Err(err) => {
+                let msg = format!("Export All failed: {err}");
+                self.log_console(super::LogLevel::Error, msg.clone());
+                self.controls.notice = msg;
+            }
+        }
+    }
+
+    pub fn reveal_export_path(&mut self, path: &std::path::Path) {
+        if let Err(err) = ferrix_hub::reveal_in_file_manager(path) {
+            let msg = format!("Could not open folder: {err}");
+            self.log_console(super::LogLevel::Warn, msg.clone());
+            self.controls.notice = msg;
         }
     }
 
@@ -819,7 +931,12 @@ impl Editor {
 
     pub fn active_tab_target(&self) -> (std::path::PathBuf, DocumentKind) {
         self.scene_tabs.get(self.active_tab).map_or_else(
-            || (self.ferrix_dir().join("sandbox.ron"), DocumentKind::Scene),
+            || {
+                (
+                    ferrix_hub::resolve_main_scene(&self.project_root),
+                    DocumentKind::Scene,
+                )
+            },
             |t| (t.path.clone(), t.kind),
         )
     }
@@ -1032,7 +1149,7 @@ impl Editor {
         out
     }
 
-    pub fn cycle_game_icon(&mut self) {
+    pub fn discover_project_icons(&self) -> Vec<Option<String>> {
         let mut candidates: Vec<Option<String>> = vec![None];
         let mut scan_dirs = vec![self.project_root.join("assets"), self.project_root.clone()];
         let mut found = Vec::new();
@@ -1061,6 +1178,11 @@ impl Editor {
         found.sort();
         found.dedup();
         candidates.extend(found.into_iter().map(Some));
+        candidates
+    }
+
+    pub fn cycle_game_icon(&mut self) {
+        let candidates = self.discover_project_icons();
         let pos = candidates
             .iter()
             .position(|c| *c == self.settings.game_icon)
@@ -1115,7 +1237,7 @@ impl Editor {
             }
         }
         if self.controls.edit.is_none() && self.renaming_entity.is_none() {
-            let path = self.ferrix_dir().join("sandbox.ron");
+            let (path, _) = self.active_tab_target();
             let mtime = std::fs::metadata(&path)
                 .ok()
                 .and_then(|m| m.modified().ok());
@@ -2156,6 +2278,20 @@ impl Editor {
         let command = stroke.modifiers.control || stroke.modifiers.platform;
         if self.renaming_entity.is_some() {
             return self.rename_key(event);
+        }
+        if self.export_mgr.open {
+            match self
+                .export_mgr
+                .handle_key_input(key, stroke.key_char.as_deref(), command)
+            {
+                crate::export_modal::ExportKeyOutcome::NeedsPreviewRefresh => {
+                    self.export_refresh_preview();
+                    return true;
+                }
+                crate::export_modal::ExportKeyOutcome::Consumed
+                | crate::export_modal::ExportKeyOutcome::Closed => return true,
+                crate::export_modal::ExportKeyOutcome::Ignored => {}
+            }
         }
         if key == "escape" {
             if self.context_menu.take().is_some() {

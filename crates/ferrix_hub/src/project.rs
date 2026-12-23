@@ -10,6 +10,12 @@ use thiserror::Error;
 /// Default Ferrix engine version pinned into newly created projects.
 pub const DEFAULT_ENGINE_VERSION: &str = "0.1.0";
 
+/// Default project-relative entry scene for newly created projects.
+pub const DEFAULT_MAIN_SCENE: &str = "scenes/main.ron";
+
+/// Legacy entry scene path supported for backward compatibility with older projects.
+pub const LEGACY_MAIN_SCENE: &str = ".ferrix/sandbox.ron";
+
 /// Errors returned by Ferrix Hub project and toolchain operations.
 #[derive(Debug, Error)]
 pub enum HubError {
@@ -78,6 +84,10 @@ pub struct ProjectManifest {
     /// Optional project-relative or absolute custom game icon (`.png`, `.icns`, or `.ico`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Project-relative entry scene path (defaults to `scenes/main.ron`, falling back to
+    /// `.ferrix/sandbox.ron` for older projects).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_scene: Option<String>,
 }
 
 impl ProjectManifest {
@@ -131,6 +141,44 @@ pub struct CacheSummary {
     pub total_bytes: u64,
 }
 
+/// Resolve the project-relative entry scene path for `project_dir`.
+///
+/// Checks `.ferrix/project.ron`'s `main_scene`, then `scenes/main.ron`, then the
+/// legacy `.ferrix/sandbox.ron` fallback.
+#[must_use]
+pub fn resolve_main_scene_rel(project_dir: &Path) -> String {
+    let manifest_path = project_dir.join(".ferrix/project.ron");
+    if let Ok(raw) = fs::read_to_string(&manifest_path)
+        && let Ok(manifest) = ProjectManifest::from_ron(&raw)
+        && let Some(configured) = manifest
+            .main_scene
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        if project_dir.join(configured).is_file() {
+            return configured.replace('\\', "/");
+        }
+        if project_dir.join(LEGACY_MAIN_SCENE).is_file() {
+            return LEGACY_MAIN_SCENE.into();
+        }
+        return configured.replace('\\', "/");
+    }
+    if project_dir.join(DEFAULT_MAIN_SCENE).is_file() {
+        return DEFAULT_MAIN_SCENE.into();
+    }
+    if project_dir.join(LEGACY_MAIN_SCENE).is_file() {
+        return LEGACY_MAIN_SCENE.into();
+    }
+    DEFAULT_MAIN_SCENE.into()
+}
+
+/// Resolve the full filesystem path to the project's entry scene.
+#[must_use]
+pub fn resolve_main_scene(project_dir: &Path) -> PathBuf {
+    project_dir.join(resolve_main_scene_rel(project_dir))
+}
+
 /// Scaffold a new Ferrix project at `dir`.
 /// # Errors
 /// Returns [`HubError`] if the name/version is invalid, a project already exists at `dir`,
@@ -148,6 +196,7 @@ pub fn create_project(
         template,
         asset_remote: None,
         icon: None,
+        main_scene: Some(DEFAULT_MAIN_SCENE.into()),
     };
     manifest.validate()?;
 
@@ -161,10 +210,7 @@ pub fn create_project(
     fs::create_dir_all(dir.join("scripts"))?;
 
     atomic_write(&manifest_path, &manifest.to_ron()?)?;
-    atomic_write(
-        &dir.join(".ferrix/sandbox.ron"),
-        template_scene_ron(template),
-    )?;
+    atomic_write(&dir.join(DEFAULT_MAIN_SCENE), template_scene_ron(template))?;
     if let Some((file, body)) = template_starter_prefab(template) {
         atomic_write(&dir.join("assets").join(file), body)?;
     }

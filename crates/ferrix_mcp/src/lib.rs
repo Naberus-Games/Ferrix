@@ -166,22 +166,62 @@ struct ServerState {
 #[derive(Clone)]
 pub struct Server(Arc<Mutex<ServerState>>);
 
+/// Resolve the project's default entry scene (`scenes/main.ron` or `.ferrix/project.ron`'s
+/// `main_scene`, falling back to legacy `.ferrix/sandbox.ron`).
+#[must_use]
+pub fn resolve_default_scene(root: &Path) -> PathBuf {
+    if let Ok(raw) = std::fs::read_to_string(root.join(".ferrix/project.ron"))
+        && let Some(line) = raw
+            .lines()
+            .find(|l| l.trim_start().starts_with("main_scene:"))
+        && let Some((_, rest)) = line.split_once(':')
+    {
+        let trimmed = rest.trim().trim_end_matches(',');
+        let inner = trimmed
+            .strip_prefix("Some(")
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(trimmed)
+            .trim()
+            .trim_matches('"');
+        if !inner.is_empty() && inner != "None" {
+            let candidate = root.join(inner);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let main_scene = root.join("scenes/main.ron");
+    if main_scene.is_file() {
+        return main_scene;
+    }
+    let legacy = root.join(".ferrix/sandbox.ron");
+    if legacy.is_file() {
+        return legacy;
+    }
+    if root.join(".ferrix/project.ron").is_file() {
+        main_scene
+    } else {
+        legacy
+    }
+}
+
 impl Server {
-    /// Open the editor's saved scene (`.ferrix/sandbox.ron`), falling back to the bundled sandbox.
+    /// Open the project's default entry scene (`scenes/main.ron` or `.ferrix/sandbox.ron`),
+    /// falling back to the bundled starter scene.
     /// # Errors
     /// Returns an error for an unreadable or invalid saved scene.
     pub fn open(root: &Path) -> Result<Self, String> {
         Self::open_scene(root, None)
     }
 
-    /// Open a specific scene file within `root` (defaults to `.ferrix/sandbox.ron`).
+    /// Open a specific scene file within `root` (defaults to `scenes/main.ron` or legacy `.ferrix/sandbox.ron`).
     /// # Errors
     /// Returns an error for an unreadable or invalid saved scene.
     pub fn open_scene(root: &Path, scene: Option<&Path>) -> Result<Self, String> {
         let scene_path = match scene {
             Some(p) if p.is_absolute() => p.to_path_buf(),
             Some(p) => root.join(p),
-            None => root.join(".ferrix/sandbox.ron"),
+            None => resolve_default_scene(root),
         };
         Ok(Self(Arc::new(Mutex::new(ServerState {
             session: Session::open_scene(root.to_path_buf(), scene_path)?,

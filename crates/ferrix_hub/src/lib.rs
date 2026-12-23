@@ -14,17 +14,20 @@ pub use auth::{AuthStatus, detect_gh_auth};
 pub use blender::{BlenderAddonStatus, detect_blender_addon, install_blender_addon};
 pub use export::{
     CustomExport, ExportError, ExportFileEntry, ExportManifest, ExportOptions, ExportPreset,
-    ExportPresetStore, ExportReport, ExportTarget, export_project, is_excluded_path,
-    load_export_presets, remove_export_preset, save_export_presets, upsert_export_preset,
+    ExportPresetStore, ExportPreview, ExportReport, ExportTarget, export_project, is_excluded_path,
+    load_export_presets, preview_export, remove_export_preset, save_export_presets,
+    upsert_export_preset,
 };
 pub use plugins::{
     CatalogEntry, InstalledPlugin, PluginManagerError, install_plugin, list_installed_plugins,
     remove_plugin, search_catalog,
 };
 pub use project::{
-    CacheSummary, DiscoveredProject, HubError, ProjectManifest, ProjectTemplate, create_project,
-    delete_project, discover_projects, pin_engine_version, pull_project_scene, rename_project,
-    reveal_in_file_manager, set_project_icon, summarize_cache, verify_project_assets,
+    CacheSummary, DEFAULT_MAIN_SCENE, DiscoveredProject, HubError, LEGACY_MAIN_SCENE,
+    ProjectManifest, ProjectTemplate, create_project, delete_project, discover_projects,
+    pin_engine_version, pull_project_scene, rename_project, resolve_main_scene,
+    resolve_main_scene_rel, reveal_in_file_manager, set_project_icon, summarize_cache,
+    verify_project_assets,
 };
 pub use updater::{
     ReleaseChannel, ToolchainRecord, UpdaterError, UpdaterState, load_updater_state,

@@ -595,8 +595,12 @@ fn main() -> Result<()> {
             } else {
                 dir.join("data")
             };
-            let entry = data.join(".ferrix/sandbox.ron");
-            entry.is_file().then_some(entry)
+            let main_entry = data.join("scenes/main.ron");
+            if main_entry.is_file() {
+                return Some(main_entry);
+            }
+            let legacy = data.join(".ferrix/sandbox.ron");
+            legacy.is_file().then_some(legacy)
         });
     let horror_mood = args.iter().any(|a| a == "--horror");
     let mut host = Host {

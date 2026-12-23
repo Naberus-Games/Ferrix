@@ -22,7 +22,7 @@ macro_rules! svg_icon {
     };
 }
 
-const LOGO: &[u8] = svg_icon!("M3 5h18l-3 4H7l-4-4M7 12h10l-3 4H7v5l-4-4v-5z");
+const LOGO: &[u8] = svg_icon!("M12 2.5 21 7.5 12 12.5 3 7.5z M3 7.5v9l9 5v-9 M12 17l7.5-4.2");
 const CUBE: &[u8] = svg_icon!("M12 2 3 7v10l9 5 9-5V7z M3 7l9 5 9-5M12 12v10");
 const FOLDER: &[u8] =
     svg_icon!("M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z");
@@ -456,6 +456,7 @@ impl Editor {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_modal = !this.open_modal;
                         this.settings_open = false;
+                        this.export_mgr.close_dialog();
                         cx.notify();
                     })),
             )
@@ -469,62 +470,63 @@ impl Editor {
             )
             .child(
                 row()
+                    .id("export-open")
                     .flex_none()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .id("export-target")
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .cursor_pointer()
-                            .h(px(28.))
-                            .px(px(7.))
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(rgb(theme.border))
-                            .bg(rgb(theme.panel))
-                            .text_size(px(10.5))
-                            .text_color(rgb(theme.muted))
-                            .whitespace_nowrap()
-                            .hover(|s| s.bg(rgb(theme.bar)).text_color(rgb(theme.text)))
-                            .child(self.export_target.label())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_target = this.export_target.next();
-                                this.settings.export_target = this.export_target;
-                                this.controls.notice =
-                                    format!("Export target: {}", this.export_target.label());
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        row()
-                            .id("export-run")
-                            .flex_none()
-                            .cursor_pointer()
-                            .h(px(28.))
-                            .px(px(9.))
-                            .gap(px(4.))
-                            .rounded(px(7.))
-                            .bg(rgb(0x25_63_eb))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xff_ff_ff))
-                            .whitespace_nowrap()
-                            .hover(|s| s.bg(rgb(0x3b_82_f6)))
-                            .child(icon_sm(EXPORT_ICON, 0xff_ff_ff))
-                            .child("Export")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_active_project();
-                                cx.notify();
-                            })),
-                    ),
+                    .cursor_pointer()
+                    .h(px(28.))
+                    .px(px(9.))
+                    .gap(px(5.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(if self.export_mgr.open {
+                        theme.accent
+                    } else {
+                        theme.border
+                    }))
+                    .bg(rgb(if self.export_mgr.open {
+                        theme.accent
+                    } else {
+                        theme.panel
+                    }))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if self.export_mgr.open {
+                        0xff_ff_ff
+                    } else {
+                        theme.text
+                    }))
+                    .whitespace_nowrap()
+                    .hover(|s| {
+                        s.bg(rgb(if self.export_mgr.open {
+                            0x3b_82_f6
+                        } else {
+                            theme.bar
+                        }))
+                    })
+                    .child(icon_sm(
+                        EXPORT_ICON,
+                        if self.export_mgr.open {
+                            0xff_ff_ff
+                        } else {
+                            0x60_a5_fa
+                        },
+                    ))
+                    .child("Export…")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.export_mgr.open {
+                            this.export_mgr.close_dialog();
+                        } else {
+                            this.open_export_modal();
+                        }
+                        cx.notify();
+                    })),
             )
             .child(
                 self.toolbar_btn("settings-btn", SETTINGS_ICON)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings_open = !this.settings_open;
                         this.open_modal = false;
+                        this.export_mgr.close_dialog();
                         cx.notify();
                     })),
             )
@@ -2833,8 +2835,8 @@ impl Editor {
                 })),
             )
             .child(
-                item("mb-export", "Export").on_click(cx.listener(|this, _, _, cx| {
-                    this.export_active_project();
+                item("mb-export", "Export…").on_click(cx.listener(|this, _, _, cx| {
+                    this.open_export_modal();
                     cx.notify();
                 })),
             )
@@ -2843,6 +2845,7 @@ impl Editor {
                 item("mb-settings", "Settings").on_click(cx.listener(|this, _, _, cx| {
                     this.settings_open = !this.settings_open;
                     this.open_modal = false;
+                    this.export_mgr.close_dialog();
                     cx.notify();
                 })),
             )
@@ -3176,20 +3179,42 @@ impl Editor {
                     .child(field(
                         theme,
                         "Default Export",
-                        div()
-                            .id("set-export")
-                            .cursor_pointer()
-                            .px(px(10.))
-                            .py(px(4.))
-                            .rounded(px(6.))
-                            .bg(rgb(theme.bar))
-                            .text_size(px(11.))
-                            .child(self.settings.export_target.label())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.export_target = this.settings.export_target.next();
-                                this.apply_and_save_settings();
-                                cx.notify();
-                            })),
+                        row()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("set-export")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme.bar))
+                                    .text_size(px(11.))
+                                    .hover(|s| s.bg(rgb(theme.border)))
+                                    .child(self.settings.export_target.label())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.export_target =
+                                            this.settings.export_target.next();
+                                        this.apply_and_save_settings();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("set-export-manage")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme.accent))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(0xff_ff_ff))
+                                    .child("Presets…")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_export_modal();
+                                        cx.notify();
+                                    })),
+                            ),
                     ))
                     .child(field(
                         theme,
@@ -3847,6 +3872,7 @@ impl Editor {
             .on_action(cx.listener(|this, _: &super::OpenDocumentModal, _, cx| {
                 this.open_modal = !this.open_modal;
                 this.settings_open = false;
+                this.export_mgr.close_dialog();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &super::SaveDocument, _, cx| {
@@ -3858,7 +3884,11 @@ impl Editor {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &super::ExportBundle, _, cx| {
-                this.export_active_project();
+                if this.export_mgr.open {
+                    this.export_mgr.close_dialog();
+                } else {
+                    this.open_export_modal();
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &super::UndoEdit, _, cx| {
@@ -3880,6 +3910,7 @@ impl Editor {
             .on_action(cx.listener(|this, _: &super::ToggleSettingsModal, _, cx| {
                 this.settings_open = !this.settings_open;
                 this.open_modal = false;
+                this.export_mgr.close_dialog();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &super::SwitchSceneMode, _, cx| {
@@ -3989,6 +4020,9 @@ impl Editor {
             .when(self.workspace.layout.status, |s| s.child(status))
             .when(self.open_modal, |s| s.child(self.open_document_modal(cx)))
             .when(self.settings_open, |s| s.child(self.settings_modal(cx)))
+            .when(self.export_mgr.open, |s| {
+                s.child(self.export_modal_overlay(cx))
+            })
             .when_some(self.context_menu.as_ref(), |s, menu| {
                 s.child(self.context_menu_overlay(menu, cx))
             })

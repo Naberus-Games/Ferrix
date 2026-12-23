@@ -95,6 +95,54 @@ impl ExportTarget {
         }
     }
 
+    pub const ALL: [Self; 6] = [
+        Self::MacosApp,
+        Self::WindowsBundle,
+        Self::LinuxBundle,
+        Self::IosBundle,
+        Self::AndroidBundle,
+        Self::Custom,
+    ];
+
+    /// Whether this target can execute the current host machine's native runtime binary.
+    #[must_use]
+    pub const fn is_host_native(self) -> bool {
+        matches!(self, Self::Custom) || self as u8 == Self::host_default() as u8
+    }
+
+    #[must_use]
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::MacosApp | Self::LinuxBundle | Self::WindowsBundle => "Desktop",
+            Self::IosBundle | Self::AndroidBundle => "Mobile",
+            Self::Custom => "Custom",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::MacosApp => "macOS",
+            Self::LinuxBundle => "Linux",
+            Self::WindowsBundle => "Windows",
+            Self::IosBundle => "iOS",
+            Self::AndroidBundle => "Android",
+            Self::Custom => "Custom",
+        }
+    }
+
+    #[must_use]
+    pub const fn default_preset_name(self) -> &'static str {
+        match self {
+            Self::MacosApp => "macos-release",
+            Self::LinuxBundle => "linux-release",
+            Self::WindowsBundle => "windows-release",
+            Self::IosBundle => "ios-bundle",
+            Self::AndroidBundle => "android-bundle",
+            Self::Custom => "custom-package",
+        }
+    }
+
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -163,6 +211,21 @@ pub struct ExportManifest {
 pub struct ExportFileEntry {
     pub bytes: u64,
     pub sha256: String,
+}
+
+/// Dry-run pre-flight summary of what [`export_project`] would package without writing files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportPreview {
+    pub bundle_root: PathBuf,
+    pub data_root: PathBuf,
+    pub bundle_id: String,
+    pub target: ExportTarget,
+    pub files: Vec<String>,
+    pub total_bytes: u64,
+    pub excluded_count: usize,
+    pub will_include_binary: bool,
+    pub host_compatible: bool,
+    pub warnings: Vec<String>,
 }
 
 /// Summary returned after a successful export.
@@ -554,6 +617,96 @@ fn resolve_bundle_paths(
     })
 }
 
+/// Inspect what [`export_project`] will package without creating or modifying files on disk.
+///
+/// # Errors
+/// Returns [`ExportError`] if the project directory is missing or custom target paths are invalid.
+pub fn preview_export(options: &ExportOptions) -> Result<ExportPreview, ExportError> {
+    if !options.project_dir.exists() {
+        return Err(ExportError::MissingProject(options.project_dir.clone()));
+    }
+    let slug = sanitize_slug(&options.app_name);
+    let bundle_id = if options.bundle_id.trim().is_empty() {
+        format!("com.ferrix.{slug}")
+    } else {
+        options.bundle_id.clone()
+    };
+    let (bundle_root, data_root, bin_dest) = resolve_bundle_paths(options, &slug)?;
+
+    let mut rel_files = Vec::new();
+    let mut excluded_count = 0usize;
+    collect_files(
+        &options.project_dir,
+        &options.project_dir,
+        &options.custom,
+        &mut rel_files,
+        &mut excluded_count,
+    )?;
+
+    let mut files = Vec::with_capacity(rel_files.len());
+    let mut total_bytes = 0u64;
+    for rel in &rel_files {
+        let meta = fs::metadata(options.project_dir.join(rel))?;
+        total_bytes += meta.len();
+        files.push(rel.to_string_lossy().replace('\\', "/"));
+    }
+
+    let mut will_include_binary = false;
+    if bin_dest.is_some()
+        && let Some(src_bin) = &options.runtime_binary
+        && src_bin.is_file()
+    {
+        total_bytes += fs::metadata(src_bin)?.len();
+        will_include_binary = true;
+    }
+
+    let host_compatible = options.target.is_host_native();
+    let mut warnings = Vec::new();
+    let entry_rel = crate::project::resolve_main_scene_rel(&options.project_dir);
+    if !options.project_dir.join(&entry_rel).is_file() {
+        warnings.push(format!(
+            "No saved {entry_rel} found yet; save the scene first."
+        ));
+    }
+    if !host_compatible {
+        warnings.push(format!(
+            "Cross-target ({}) packages data & platform layout; target SDK/binary required to run.",
+            options.target.label()
+        ));
+    } else if bin_dest.is_some() && !will_include_binary {
+        warnings.push(
+            "Packaging data bundle without executable (build horror_kit or enable Runtime Binary)."
+                .into(),
+        );
+    }
+    if let Some(icon) = &options.icon_path {
+        let resolved = if icon.is_absolute() {
+            icon.clone()
+        } else {
+            options.project_dir.join(icon)
+        };
+        if !resolved.is_file() {
+            warnings.push(format!(
+                "Custom icon {} not found; default Ferrix icon will be used.",
+                icon.display()
+            ));
+        }
+    }
+
+    Ok(ExportPreview {
+        bundle_root,
+        data_root,
+        bundle_id,
+        target: options.target,
+        files,
+        total_bytes,
+        excluded_count,
+        will_include_binary,
+        host_compatible,
+        warnings,
+    })
+}
+
 /// Package a Ferrix project into a self-contained desktop or mobile bundle.
 ///
 /// # Errors
@@ -632,6 +785,7 @@ pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportErr
 
     write_platform_metadata(&bundle_root, options, &bundle_id, &slug)?;
 
+    let scene_entry = crate::project::resolve_main_scene_rel(&options.project_dir);
     let manifest = ExportManifest {
         app_name: options.app_name.clone(),
         bundle_id,
@@ -639,7 +793,7 @@ pub fn export_project(options: &ExportOptions) -> Result<ExportReport, ExportErr
         target: options.target,
         custom_target: (options.target == ExportTarget::Custom)
             .then(|| sanitize_slug(options.custom.target_name.as_deref().unwrap_or("custom"))),
-        scene_entry: ".ferrix/sandbox.ron".into(),
+        scene_entry,
         metadata: options.custom.metadata.clone(),
         files: manifest_files,
     };
@@ -1032,5 +1186,37 @@ mod tests {
         assert!(manifest_src.contains("itch-demo"));
         let hook_out = fs::read_to_string(report.bundle_root.join("hook_ran.txt")).unwrap();
         assert_eq!(hook_out.trim(), "custom:itch-demo");
+    }
+
+    #[test]
+    fn preview_export_matches_packaged_files_and_reports_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("demo");
+        create_project(&proj, "DemoGame", ProjectTemplate::Starter, "0.1.0").unwrap();
+        fs::write(proj.join("assets/hero.blend"), b"raw-blend").unwrap();
+
+        let opts = ExportOptions {
+            project_dir: proj.clone(),
+            output_dir: tmp.path().join("exports"),
+            target: ExportTarget::IosBundle,
+            app_name: "DemoGame".into(),
+            bundle_id: String::new(),
+            version: "0.1.0".into(),
+            runtime_binary: None,
+            icon_path: Some(PathBuf::from("assets/missing.png")),
+            custom: CustomExport::default(),
+        };
+        let preview = preview_export(&opts).unwrap();
+        assert!(!preview.bundle_root.exists());
+        assert_eq!(preview.bundle_id, "com.ferrix.demogame");
+        assert!(!preview.host_compatible);
+        assert!(!preview.will_include_binary);
+        assert!(preview.excluded_count >= 1);
+        assert!(preview.warnings.iter().any(|w| w.contains("Cross-target")));
+        assert!(preview.warnings.iter().any(|w| w.contains("Custom icon")));
+
+        let report = export_project(&opts).unwrap();
+        assert_eq!(preview.files.len(), report.file_count);
+        assert_eq!(preview.bundle_root, report.bundle_root);
     }
 }

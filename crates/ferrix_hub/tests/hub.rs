@@ -54,9 +54,20 @@ fn scaffold_discover_pin_and_sparse_pull_project() {
     let renamed = rename_project(&proj_dir, "Nightmare Corridor").unwrap();
     assert_eq!(renamed.name, "Nightmare Corridor");
 
-    // Verify HorrorSlice wrote its distinct template scene (not empty).
-    let scene_ron = fs::read_to_string(proj_dir.join(".ferrix/sandbox.ron")).unwrap();
+    // Verify HorrorSlice wrote its distinct template scene to scenes/main.ron.
+    let scene_path = ferrix_hub::resolve_main_scene(&proj_dir);
+    assert!(scene_path.ends_with("scenes/main.ron"));
+    let scene_ron = fs::read_to_string(&scene_path).unwrap();
     assert!(scene_ron.contains("Emergency Fuse Box"));
+
+    // Verify legacy projects that only have `.ferrix/sandbox.ron` still resolve cleanly.
+    let legacy_dir = root.join("legacy_proj");
+    fs::create_dir_all(legacy_dir.join(".ferrix")).unwrap();
+    fs::write(legacy_dir.join(".ferrix/sandbox.ron"), &scene_ron).unwrap();
+    assert_eq!(
+        ferrix_hub::resolve_main_scene_rel(&legacy_dir),
+        ferrix_hub::LEGACY_MAIN_SCENE
+    );
 
     let discovered = discover_projects(std::slice::from_ref(&root));
     assert_eq!(discovered.len(), 1);

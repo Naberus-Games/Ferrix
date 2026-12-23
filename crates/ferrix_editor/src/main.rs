@@ -7,6 +7,8 @@ mod code_editor;
 mod dcc_gizmo;
 mod dcc_gizmo_ui;
 mod editing;
+mod export_modal;
+mod export_ui;
 mod gizmo;
 mod material_graph;
 mod material_graph_ui;
@@ -407,6 +409,7 @@ struct Editor {
     timeline_playing: bool,
     timeline_last_tick: Option<Instant>,
     export_target: ferrix_hub::ExportTarget,
+    pub(crate) export_mgr: export_modal::ExportManager,
     scene_preview: bool,
     panels: bool,
     left: f32,
@@ -463,7 +466,7 @@ impl Editor {
         }
         self.auto_save_scene();
         self.auto_save_hud();
-        let scene_path = self.ferrix_dir().join("sandbox.ron");
+        let (scene_path, _) = self.active_tab_target();
         let horror = self.project_template == ProjectTemplateKind::HorrorSlice;
         let res = if let Some(bin) = find_workspace_bin("horror_kit") {
             let mut cmd = Command::new(bin);
@@ -641,6 +644,9 @@ impl Editor {
                     this.set_tool(final_tool);
                 });
                 let _ = editor.update(cx, |this, cx| {
+                    if std::env::args().any(|a| a == "export") {
+                        this.open_export_modal();
+                    }
                     if let Some(smoke) = &mut this.smoke {
                         smoke.phase = 2;
                     }
@@ -1108,7 +1114,7 @@ fn project_display_name(root: &Path) -> String {
         }
     }
     root.file_name()
-        .map_or_else(|| "Sandbox".into(), |s| s.to_string_lossy().into_owned())
+        .map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned())
 }
 
 fn parse_project(args: &[String]) -> (PathBuf, String) {
@@ -1116,8 +1122,8 @@ fn parse_project(args: &[String]) -> (PathBuf, String) {
         .windows(2)
         .find(|w| w[0] == "--project")
         .map_or_else(|| PathBuf::from("."), |w| PathBuf::from(&w[1]));
-    let name = if root == Path::new(".") {
-        "Sandbox".to_owned()
+    let name = if root == Path::new(".") && !root.join(".ferrix/project.ron").is_file() {
+        "Untitled".to_owned()
     } else {
         project_display_name(&root)
     };
@@ -1131,6 +1137,7 @@ struct EditorInit {
     project_name: String,
     project_template: ProjectTemplateKind,
     ferrix_dir: PathBuf,
+    scene_path: PathBuf,
     scene: Scene,
     viewport: Viewport,
     smoke: bool,
@@ -1159,7 +1166,7 @@ impl Editor {
         } else {
             scan_asset_tree(&init.project_root, &expanded_dirs)
         };
-        let last_scene_mtime = std::fs::metadata(init.ferrix_dir.join("sandbox.ron"))
+        let last_scene_mtime = std::fs::metadata(&init.scene_path)
             .ok()
             .and_then(|m| m.modified().ok());
         let in_editor_play = init.start_play && init.project_template == ProjectTemplateKind::Empty;
@@ -1183,9 +1190,12 @@ impl Editor {
             palette: settings.theme.palette(),
             ..workspace::Workspace::default()
         };
-        let initial_path = init.ferrix_dir.join("sandbox.ron");
+        let initial_path = init.scene_path;
+        let initial_title = initial_path
+            .file_name()
+            .map_or_else(|| "main.ron".into(), |n| n.to_string_lossy().into_owned());
         let scene_tabs = vec![SceneTab {
-            title: "sandbox.ron".into(),
+            title: initial_title,
             path: initial_path,
             kind: ferrix_core::prelude::DocumentKind::Scene,
             dirty: false,
@@ -1216,6 +1226,13 @@ impl Editor {
                 init.project_name, init.viewport.adapter
             ),
         }];
+        let export_mgr = export_modal::ExportManager::load(
+            &init.project_root,
+            &init.project_name,
+            settings.export_target,
+            settings.game_icon.as_deref(),
+        );
+        let export_target = export_mgr.active_target();
         Self {
             project_root: init.project_root,
             project_name: gpui::SharedString::from(init.project_name),
@@ -1280,7 +1297,8 @@ impl Editor {
             timeline_time: 0.0,
             timeline_playing: false,
             timeline_last_tick: None,
-            export_target: ferrix_hub::ExportTarget::host_default(),
+            export_target,
+            export_mgr,
             scene_preview: init.view == "scene",
             panels: init.view != "scene",
             left: 222.,
@@ -1335,21 +1353,28 @@ fn main() -> Result<(), String> {
             })
             .transpose()
     };
-    let scene = if let Some(raw_scene) = option("--scene")? {
+    let (scene_path, scene) = if let Some(raw_scene) = option("--scene")? {
         let p = PathBuf::from(raw_scene);
         let full = if p.is_absolute() {
             p
         } else {
             project_root.join(p)
         };
-        Scene::open(&full)?
+        let loaded = Scene::open(&full)?;
+        (full, loaded)
     } else {
-        Scene::startup_in(&ferrix_dir, (smoke || bench) && !has_project)?
+        let default_path = if (smoke || bench) && !has_project {
+            project_root.join(ferrix_hub::DEFAULT_MAIN_SCENE)
+        } else {
+            ferrix_hub::resolve_main_scene(&project_root)
+        };
+        let loaded = Scene::startup_at(&default_path, (smoke || bench) && !has_project)?;
+        (default_path, loaded)
     };
     let view = option("--view")?.unwrap_or("editor").to_owned();
     if !matches!(
         view.as_str(),
-        "scene" | "editor" | "ui" | "code" | "materials" | "assets" | "timeline"
+        "scene" | "editor" | "ui" | "code" | "materials" | "assets" | "timeline" | "export"
     ) {
         return Err(format!("unknown view {view}"));
     }
@@ -1380,6 +1405,7 @@ fn main() -> Result<(), String> {
         project_name,
         project_template,
         ferrix_dir,
+        scene_path,
         scene,
         viewport,
         smoke,
@@ -1418,7 +1444,7 @@ fn main() -> Result<(), String> {
                 MenuItem::action("Save", SaveDocument),
                 MenuItem::action("Save as Prefab…", SaveAsPrefab),
                 MenuItem::separator(),
-                MenuItem::action("Export Bundle", ExportBundle),
+                MenuItem::action("Export Project…", ExportBundle),
             ]),
             Menu::new("Edit").items([
                 MenuItem::action("Undo", UndoEdit),
@@ -1494,9 +1520,13 @@ fn main() -> Result<(), String> {
                         })
                         .detach();
                     }
+                    let open_export = init.view == "export" && !init.smoke;
                     let mut editor = Editor::from_init(init, focus);
                     if selected.is_some() {
                         editor.focus_selected();
+                    }
+                    if open_export {
+                        editor.open_export_modal();
                     }
                     editor
                 })

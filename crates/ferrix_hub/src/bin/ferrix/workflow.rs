@@ -1138,7 +1138,7 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
             let p = PathBuf::from(s);
             if p.is_absolute() { p } else { root.join(p) }
         }
-        None => root.join(".ferrix/sandbox.ron"),
+        None => ferrix_hub::resolve_main_scene(&root),
     };
     if !matches!(action.as_str(), "preset" | "plugin") && !scene_path.is_file() {
         return Err(format!("missing {}", scene_path.display()).into());

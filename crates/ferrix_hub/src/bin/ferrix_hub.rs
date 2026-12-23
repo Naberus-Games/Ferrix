@@ -56,7 +56,7 @@ macro_rules! svg_icon {
     };
 }
 
-const LOGO_SVG: &[u8] = svg_icon!("M3 5h18l-3 4H7l-4-4M7 12h10l-3 4H7v5l-4-4v-5z");
+const LOGO_SVG: &[u8] = svg_icon!("M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M17.5 14v7 M14 17.5h7");
 const FOLDER_SVG: &[u8] =
     svg_icon!("M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z");
 const CACHE_SVG: &[u8] = svg_icon!(
@@ -384,7 +384,7 @@ impl HubApp {
                     )
                 } else {
                     project_dir.map_or_else(
-                        || "Launched Ferrix Editor (Sandbox)".into(),
+                        || "Launched Ferrix Editor".into(),
                         |d| format!("Opened {} in Ferrix Editor", d.display()),
                     )
                 }
@@ -394,7 +394,7 @@ impl HubApp {
     }
 
     fn launch_game(&mut self, template: ProjectTemplate, project_dir: &Path) {
-        let scene_path = project_dir.join(".ferrix/sandbox.ron");
+        let scene_path = ferrix_hub::resolve_main_scene(project_dir);
         let horror = template == ProjectTemplate::HorrorSlice;
         let res = if let Some(bin) = find_workspace_bin(&self.workspace_root, "horror_kit") {
             let mut cmd = Command::new(bin);

@@ -60,7 +60,7 @@ fn validate(root: &Path, scene: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let scene_path = match scene {
         Some(p) if p.is_absolute() => p.to_path_buf(),
         Some(p) => root.join(p),
-        None => dir.join("sandbox.ron"),
+        None => ferrix_mcp::resolve_default_scene(root),
     };
     let world = ferrix_scene::registry()?.load(&scene_path)?;
     ferrix_core::hierarchy::validate_hierarchy(&world)?;
@@ -99,7 +99,7 @@ fn play_test(
     let scene_path = match scene {
         Some(p) if p.is_absolute() => p.to_path_buf(),
         Some(p) => root.join(p),
-        None => root.join(".ferrix/sandbox.ron"),
+        None => ferrix_mcp::resolve_default_scene(root),
     };
     let mut raw = String::new();
     std::io::stdin().read_to_string(&mut raw)?;
