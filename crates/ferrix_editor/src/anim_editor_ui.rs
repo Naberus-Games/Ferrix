@@ -5,10 +5,10 @@ use crate::{
     Editor,
     anim_editor::{
         AnimEditorState, AnimEditorTab, BezierHandleKind, DOPE_ROW_H, HitTarget, RULER_H,
-        TRACK_LIST_W, channel_label, default_bezier_easing,
+        TRACK_LIST_W, channel_label,
     },
 };
-use ferrix_anim::Easing;
+use ferrix_anim::{EasingPreset, track_channel_count};
 use glam::Vec2;
 use gpui::{
     Context, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path,
@@ -24,8 +24,6 @@ const OUT_HANDLE_COL: u32 = 0xf9_73_16_ff;
 const IN_HANDLE_COL: u32 = 0xd9_46_ef_ff;
 const TANGENT_LINE_COL: u32 = 0xfb_bf_24_b8;
 
-const CHANNEL_COLORS_BRIGHT: [u32; 3] = [0xef_44_44_ff, 0x22_c5_5e_ff, 0x3b_82_f6_ff];
-const CHANNEL_COLORS_DIM: [u32; 3] = [0xef_44_44_55, 0x22_c5_5e_55, 0x3b_82_f6_55];
 const CHANNEL_RGB: [u32; 3] = [0xef_44_44, 0x22_c5_5e, 0x3b_82_f6];
 
 fn to_pt(origin: Point<Pixels>, p: Vec2) -> Point<Pixels> {
@@ -204,6 +202,7 @@ fn paint_dope_sheet(
             break;
         }
         let is_sel_track = st.selected_track == Some(ti);
+        let is_shown = st.is_track_visible_in_overlay(ti);
         if is_sel_track || ti % 2 == 1 {
             fill_poly(
                 out,
@@ -221,6 +220,18 @@ fn paint_dope_sheet(
                 },
             );
         }
+        // Subtle left color stripe matching the track's curve overlay color
+        fill_poly(
+            out,
+            origin,
+            &[
+                Vec2::new(0.0, top + 2.0),
+                Vec2::new(3.0, top + 2.0),
+                Vec2::new(3.0, bottom - 2.0),
+                Vec2::new(0.0, bottom - 2.0),
+            ],
+            AnimEditorState::track_color_rgba(ti, if is_shown { 0xe0 } else { 0x40 }),
+        );
         stroke_line(
             out,
             origin,
@@ -236,7 +247,7 @@ fn paint_dope_sheet(
             if x < -12.0 || x > size.x + 12.0 {
                 continue;
             }
-            let selected = st.selected_track == Some(ti) && st.selected_key == Some(ki);
+            let selected = st.is_key_selected(ti, ki);
             let hovered = st.hover == Some(HitTarget::Keyframe { track: ti, key: ki });
             let r = if selected {
                 6.5
@@ -250,7 +261,7 @@ fn paint_dope_sheet(
             } else if hovered {
                 CYAN
             } else {
-                0x60_a5_fa_ee
+                AnimEditorState::track_color_rgba(ti, if is_shown { 0xee } else { 0x55 })
             };
             let c = Vec2::new(x, cy);
             fill_poly(out, origin, &diamond_pts(c, r + 1.4), HALO);
@@ -293,35 +304,27 @@ fn paint_curve_editor(
         );
     }
 
-    let Some(ti) = st
-        .selected_track
-        .filter(|&i| i < st.clip.tracks.len())
-        .or_else(|| (!st.clip.tracks.is_empty()).then_some(0))
-    else {
+    // Paint all visible overlaid curves in painter's order (active track highlighted last on top).
+    let plots = st.sample_overlay_curves(size.y, 24);
+    if plots.is_empty() {
         return;
-    };
-
-    let active_ch = st.active_channel.min(2);
-    // Draw inactive channels first, then active channel on top.
-    for (ch, &dim_col) in CHANNEL_COLORS_DIM.iter().enumerate() {
-        if ch == active_ch {
-            continue;
-        }
-        let pts = st.sample_curve_points(ti, ch, size.y, 18);
-        stroke_poly(out, origin, &pts, 1.4, dim_col);
     }
-    let active_pts = st.sample_curve_points(ti, active_ch, size.y, 24);
-    stroke_poly(out, origin, &active_pts, 3.6, HALO);
-    stroke_poly(
-        out,
-        origin,
-        &active_pts,
-        2.2,
-        CHANNEL_COLORS_BRIGHT[active_ch],
-    );
+    for plot in &plots {
+        if plot.draw_halo {
+            stroke_poly(out, origin, &plot.points, plot.stroke_width + 1.6, HALO);
+        }
+        stroke_poly(
+            out,
+            origin,
+            &plot.points,
+            plot.stroke_width,
+            plot.color_rgba,
+        );
+    }
 
-    // Draw Bézier tangent handles for the selected keyframe (if Bezier)
-    if let Some(ki) = st.selected_key
+    // Draw Bézier tangent handles for the primary selected keyframe (if its track is visible)
+    if let (Some(ti), Some(ki)) = (st.selected_track, st.selected_key)
+        && st.is_track_visible_in_overlay(ti)
         && let Some((p0, p1, p2, p3)) = st.bezier_handle_positions(ti, ki, size.y)
     {
         stroke_line(out, origin, p0, p1, 1.6, TANGENT_LINE_COL);
@@ -348,33 +351,84 @@ fn paint_curve_editor(
         fill_poly(out, origin, &circle_pts(p2, r_in, 12), IN_HANDLE_COL);
     }
 
-    // Keyframe dots on the active channel
-    for (ki, key) in st.clip.tracks[ti].keyframes.iter().enumerate() {
-        let pt = Vec2::new(
-            st.time_to_x(key.time),
-            st.value_to_y(key.value[active_ch], size.y),
-        );
-        if pt.x < -12.0 || pt.x > size.x + 12.0 {
+    paint_curve_keyframes(st, origin, size, out);
+}
+
+fn paint_curve_keyframes(
+    st: &AnimEditorState,
+    origin: Point<Pixels>,
+    size: Vec2,
+    out: &mut Vec<(Path, Rgba)>,
+) {
+    // Keyframe dots across all visible overlaid tracks (inactive tracks first, active track on top)
+    let active_ti = st.active_track_index();
+    let visible = st.visible_overlay_tracks();
+    let multi_track = visible.len() > 1;
+    let mut ordered = visible;
+    ordered.sort_by_key(|&ti| usize::from(active_ti == Some(ti)));
+
+    for ti in ordered {
+        let Some(track) = st.clip.tracks.get(ti) else {
             continue;
+        };
+        let is_active_track = active_ti == Some(ti);
+        let eff_ch = st.effective_channel_for_track(ti);
+        let chan_count = track_channel_count(track.property);
+
+        // Secondary enabled channels get subtle small keyframe ticks
+        if chan_count > 1 {
+            for (ch, &enabled) in st.channel_mask.iter().enumerate() {
+                if !enabled || ch == eff_ch {
+                    continue;
+                }
+                let col = if multi_track {
+                    AnimEditorState::track_color_rgba(ti, if is_active_track { 0x99 } else { 0x55 })
+                } else {
+                    (CHANNEL_RGB[ch] << 8) | 0x88
+                };
+                for (ki, _) in track.keyframes.iter().enumerate() {
+                    let Some(pt) = st.overlay_keyframe_pos(ti, ki, ch, size.y) else {
+                        continue;
+                    };
+                    if pt.x < -12.0 || pt.x > size.x + 12.0 {
+                        continue;
+                    }
+                    fill_poly(out, origin, &circle_pts(pt, 3.0, 8), col);
+                }
+            }
         }
-        let selected = st.selected_track == Some(ti) && st.selected_key == Some(ki);
-        let hovered = st.hover == Some(HitTarget::Keyframe { track: ti, key: ki });
-        let r = if selected {
-            6.0
-        } else if hovered {
-            5.5
-        } else {
-            4.5
-        };
-        let col = if selected {
-            GOLD
-        } else if hovered {
-            CYAN
-        } else {
-            0xf8_fa_fc_ff
-        };
-        fill_poly(out, origin, &circle_pts(pt, r + 1.5, 12), HALO);
-        fill_poly(out, origin, &circle_pts(pt, r, 12), col);
+
+        // Primary channel keyframe markers
+        for (ki, _) in track.keyframes.iter().enumerate() {
+            let Some(pt) = st.overlay_keyframe_pos(ti, ki, eff_ch, size.y) else {
+                continue;
+            };
+            if pt.x < -12.0 || pt.x > size.x + 12.0 {
+                continue;
+            }
+            let selected = st.is_key_selected(ti, ki);
+            let hovered = st.hover == Some(HitTarget::Keyframe { track: ti, key: ki });
+            let r = if selected {
+                6.0
+            } else if hovered {
+                5.5
+            } else if is_active_track {
+                4.8
+            } else {
+                3.8
+            };
+            let col = if selected {
+                GOLD
+            } else if hovered {
+                CYAN
+            } else if is_active_track {
+                0xf8_fa_fc_ff
+            } else {
+                AnimEditorState::track_color_rgba(ti, 0xe8)
+            };
+            fill_poly(out, origin, &circle_pts(pt, r + 1.5, 12), HALO);
+            fill_poly(out, origin, &circle_pts(pt, r, 12), col);
+        }
     }
 }
 
@@ -456,6 +510,9 @@ impl Editor {
             }
             return changed;
         }
+        if command && key == "a" {
+            return self.anim_editor.select_all_visible_keys() > 0;
+        }
         match key {
             " " | "space" => {
                 self.anim_editor.toggle_play();
@@ -468,6 +525,10 @@ impl Editor {
                     AnimEditorTab::DopeSheet => AnimEditorTab::CurveEditor,
                     AnimEditorTab::CurveEditor => AnimEditorTab::DopeSheet,
                 };
+                true
+            }
+            "o" => {
+                self.anim_editor.toggle_curve_overlay_mode();
                 true
             }
             "k" => {
@@ -498,16 +559,20 @@ impl Editor {
                 self.anim_editor.frame_all(size.x);
                 true
             }
-            "1" => self.apply_easing_shortcut(Easing::Step),
-            "2" => self.apply_easing_shortcut(Easing::Linear),
-            "3" => self.apply_easing_shortcut(Easing::EaseInOut),
-            "4" => self.apply_easing_shortcut(default_bezier_easing()),
+            "1" => self.apply_preset_shortcut(EasingPreset::Linear),
+            "2" => self.apply_preset_shortcut(EasingPreset::EaseIn),
+            "3" => self.apply_preset_shortcut(EasingPreset::EaseOut),
+            "4" => self.apply_preset_shortcut(EasingPreset::EaseInOut),
+            "5" => self.apply_preset_shortcut(EasingPreset::Overshoot),
+            "6" => self.apply_preset_shortcut(EasingPreset::BounceBack),
+            "7" => self.apply_preset_shortcut(EasingPreset::Snappy),
+            "8" => self.apply_preset_shortcut(EasingPreset::Step),
             _ => false,
         }
     }
 
-    fn apply_easing_shortcut(&mut self, easing: Easing) -> bool {
-        if self.anim_editor.set_selected_easing(easing) {
+    fn apply_preset_shortcut(&mut self, preset: EasingPreset) -> bool {
+        if self.anim_editor.apply_easing_preset(preset) {
             self.anim_commit_to_scene();
             return true;
         }
@@ -521,7 +586,7 @@ impl Editor {
         let st = &self.anim_editor;
         let tab = st.tab;
         let dur = st.duration();
-        let sel_easing = st.selected_keyframe().map(|k| k.easing);
+        let active_preset = st.active_easing_preset();
 
         // ---- Transport & Editing Bar ----
         let mut bar = div()
@@ -630,10 +695,18 @@ impl Editor {
                     })),
             );
 
-        // Channel selector in Curve Editor mode
+        // Overlay + Channel selector in Curve Editor mode
         if tab == AnimEditorTab::CurveEditor {
+            left_controls = left_controls.child(
+                self.anim_btn("anim-overlay", "Overlay", st.curve_overlay_mode)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.anim_editor.toggle_curve_overlay_mode();
+                        cx.notify();
+                    })),
+            );
             for (ch, &col) in CHANNEL_RGB.iter().enumerate() {
                 let active = st.active_channel == ch;
+                let shown = st.channel_mask[ch];
                 left_controls = left_controls.child(
                     div()
                         .id(("anim-ch", ch))
@@ -642,82 +715,72 @@ impl Editor {
                         .cursor_pointer()
                         .rounded(px(4.))
                         .border_1()
-                        .border_color(rgb(if active { col } else { theme.border }))
+                        .border_color(rgb(if active {
+                            col
+                        } else if shown {
+                            0x33_41_55
+                        } else {
+                            theme.border
+                        }))
                         .px(px(5.))
                         .py(px(2.))
                         .text_size(px(10.5))
                         .bg(rgb(if active { 0x1b_1f_2a } else { theme.bar }))
-                        .text_color(rgb(if active { col } else { theme.muted }))
+                        .text_color(rgb(if active || shown { col } else { theme.muted }))
                         .child(channel_label(ch))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.anim_editor.active_channel = ch;
+                        .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
+                            if e.modifiers().shift {
+                                this.anim_editor.toggle_channel_mask(ch);
+                            } else {
+                                this.anim_editor.set_active_channel(ch);
+                            }
                             cx.notify();
                         })),
                 );
             }
+            left_controls = left_controls.child(
+                self.anim_btn("anim-ch-all", "XYZ", st.channel_mask == [true, true, true])
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.anim_editor.toggle_all_channels_visible();
+                        cx.notify();
+                    })),
+            );
         }
 
-        // Easing + Retime + Undo/Redo controls
-        let right_controls = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(3.))
-            .child(
-                self.anim_btn(
-                    "anim-e-step",
-                    "Step",
-                    matches!(sel_easing, Some(Easing::Step)),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.anim_editor.set_selected_easing(Easing::Step) {
-                        this.anim_commit_to_scene();
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                self.anim_btn(
-                    "anim-e-lin",
-                    "Lin",
-                    matches!(sel_easing, Some(Easing::Linear)),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.anim_editor.set_selected_easing(Easing::Linear) {
-                        this.anim_commit_to_scene();
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                self.anim_btn(
-                    "anim-e-ease",
-                    "Ease",
-                    matches!(sel_easing, Some(Easing::EaseInOut)),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.anim_editor.set_selected_easing(Easing::EaseInOut) {
-                        this.anim_commit_to_scene();
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                self.anim_btn(
-                    "anim-e-bez",
-                    "Bez",
-                    matches!(sel_easing, Some(Easing::Bezier { .. })),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this
-                        .anim_editor
-                        .set_selected_easing(default_bezier_easing())
-                    {
-                        this.anim_commit_to_scene();
-                        cx.notify();
-                    }
-                })),
-            )
+        // Easing Presets + Retime + Undo/Redo controls
+        let mut right_controls = div().flex().flex_wrap().items_center().gap(px(3.));
+        for (idx, preset) in EasingPreset::ALL.iter().copied().enumerate() {
+            let is_active = active_preset == Some(preset);
+            right_controls = right_controls.child(
+                div()
+                    .id(("anim-preset", idx))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(if is_active {
+                        theme.accent
+                    } else {
+                        theme.border
+                    }))
+                    .px(px(5.))
+                    .py(px(2.))
+                    .text_size(px(10.5))
+                    .bg(rgb(if is_active { 0x16_2a_3a } else { theme.bar }))
+                    .text_color(rgb(if is_active { theme.accent } else { theme.text }))
+                    .hover(|s| s.bg(rgb(theme.border)))
+                    .child(preset.short_label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.anim_editor.apply_easing_preset(preset) {
+                            this.anim_commit_to_scene();
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+
+        let right_controls = right_controls
             .child(
                 self.anim_btn("anim-shift-back", "-0.25", false)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -822,49 +885,231 @@ impl Editor {
         } else {
             for (ti, track) in st.clip.tracks.iter().enumerate() {
                 let selected = st.selected_track == Some(ti);
-                track_rows =
-                    track_rows.child(
-                        div()
-                            .id(("anim-track-row", ti))
-                            .flex_none()
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(4.))
-                            .h(px(DOPE_ROW_H))
-                            .px(px(8.))
-                            .overflow_hidden()
-                            .bg(rgb(if selected { 0x1b_2b_42 } else { theme.panel }))
-                            .border_b_1()
-                            .border_color(rgb(0x20_24_2e))
-                            .text_size(px(11.))
-                            .text_color(rgb(if selected { theme.text } else { theme.muted }))
-                            .hover(|s| s.bg(rgb(theme.bar)))
-                            .child(
-                                div().min_w_0().overflow_hidden().whitespace_nowrap().child(
-                                    format!("#{} · {}", track.target.0, track.property.label()),
+                let flags = st.track_flags(ti);
+                let shown = st.is_track_visible_in_overlay(ti);
+                let swatch_rgb = AnimEditorState::track_color_rgb(ti);
+
+                let v_btn = div()
+                    .id(("anim-tr-v", ti))
+                    .flex_none()
+                    .cursor_pointer()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(rgb(if flags.visible {
+                        swatch_rgb
+                    } else {
+                        theme.border
+                    }))
+                    .px(px(3.))
+                    .text_size(px(9.))
+                    .bg(rgb(if flags.visible { 0x16_22_30 } else { theme.bar }))
+                    .text_color(rgb(if flags.visible {
+                        swatch_rgb
+                    } else {
+                        theme.muted
+                    }))
+                    .child("V")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.anim_editor.toggle_track_visible(ti) {
+                            cx.notify();
+                        }
+                    }));
+
+                let s_btn = div()
+                    .id(("anim-tr-s", ti))
+                    .flex_none()
+                    .cursor_pointer()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(rgb(if flags.solo { 0xea_b3_08 } else { theme.border }))
+                    .px(px(3.))
+                    .text_size(px(9.))
+                    .bg(rgb(if flags.solo { 0x33_28_0a } else { theme.bar }))
+                    .text_color(rgb(if flags.solo { 0xfb_bf_24 } else { theme.muted }))
+                    .child("S")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.anim_editor.toggle_track_solo(ti) {
+                            cx.notify();
+                        }
+                    }));
+
+                let m_btn = div()
+                    .id(("anim-tr-m", ti))
+                    .flex_none()
+                    .cursor_pointer()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(rgb(if flags.muted {
+                        0xef_44_44
+                    } else {
+                        theme.border
+                    }))
+                    .px(px(3.))
+                    .text_size(px(9.))
+                    .bg(rgb(if flags.muted { 0x3b_14_19 } else { theme.bar }))
+                    .text_color(rgb(if flags.muted { 0xf8_71_71 } else { theme.muted }))
+                    .child("M")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.anim_editor.toggle_track_mute(ti) {
+                            cx.notify();
+                        }
+                    }));
+
+                track_rows = track_rows.child(
+                    div()
+                        .id(("anim-track-row", ti))
+                        .flex_none()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .h(px(DOPE_ROW_H))
+                        .px(px(6.))
+                        .overflow_hidden()
+                        .bg(rgb(if selected { 0x1b_2b_42 } else { theme.panel }))
+                        .border_b_1()
+                        .border_color(rgb(0x20_24_2e))
+                        .text_size(px(10.5))
+                        .text_color(rgb(if selected {
+                            theme.text
+                        } else if shown {
+                            0xc8_d1_e0
+                        } else {
+                            theme.muted
+                        }))
+                        .hover(|s| s.bg(rgb(theme.bar)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(3.))
+                                        .h(px(13.))
+                                        .rounded(px(2.))
+                                        .bg(rgb(if shown { swatch_rgb } else { 0x33_41_55 })),
+                                )
+                                .child(
+                                    div().min_w_0().overflow_hidden().whitespace_nowrap().child(
+                                        format!("#{} · {}", track.target.0, track.property.label()),
+                                    ),
                                 ),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(theme.muted))
-                                    .child(format!("{}", track.keyframes.len())),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(v_btn)
+                                .child(s_btn)
+                                .child(m_btn)
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .pl(px(2.))
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(theme.muted))
+                                        .child(format!("{}", track.keyframes.len())),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
+                            if e.modifiers().shift {
+                                this.anim_editor.select_track_keys(ti);
+                            } else {
                                 this.anim_editor.selected_track = Some(ti);
-                                this.anim_editor.selected_key = this
+                                let first_key = this
                                     .anim_editor
                                     .clip
                                     .tracks
                                     .get(ti)
                                     .and_then(|t| (!t.keyframes.is_empty()).then_some(0));
-                                cx.notify();
-                            })),
-                    );
+                                if let Some(ki) = first_key {
+                                    this.anim_editor.select_key(ti, ki, false);
+                                } else {
+                                    this.anim_editor.selected_key = None;
+                                }
+                            }
+                            cx.notify();
+                        })),
+                );
             }
+        }
+
+        let mut track_header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .h(px(RULER_H))
+            .px(px(6.))
+            .bg(rgb(0x16_19_22))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .text_size(px(10.))
+            .text_color(rgb(theme.muted))
+            .child(format!("Tracks ({})", st.clip.tracks.len()));
+
+        if !st.clip.tracks.is_empty() {
+            let mut hdr_btns = div().flex().items_center().gap(px(3.));
+            if st.any_track_soloed() {
+                hdr_btns = hdr_btns.child(
+                    div()
+                        .id("anim-clear-solo")
+                        .cursor_pointer()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(rgb(0xea_b3_08))
+                        .px(px(4.))
+                        .text_size(px(9.))
+                        .text_color(rgb(0xfb_bf_24))
+                        .child("ClrS")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.anim_editor.clear_all_solo() {
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            hdr_btns = hdr_btns.child(
+                div()
+                    .id("anim-show-all-tracks")
+                    .cursor_pointer()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .px(px(4.))
+                    .text_size(px(9.))
+                    .text_color(rgb(theme.muted))
+                    .hover(|s| s.bg(rgb(theme.bar)))
+                    .child("All")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.anim_editor.clear_all_solo();
+                        this.anim_editor.set_all_tracks_visible(true);
+                        cx.notify();
+                    })),
+            );
+            track_header = track_header.child(hdr_btns);
         }
 
         let track_list = div()
@@ -878,20 +1123,7 @@ impl Editor {
             .border_r_1()
             .border_color(rgb(theme.border))
             .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h(px(RULER_H))
-                    .px(px(8.))
-                    .bg(rgb(0x16_19_22))
-                    .border_b_1()
-                    .border_color(rgb(theme.border))
-                    .text_size(px(10.))
-                    .text_color(rgb(theme.muted))
-                    .child(format!("Tracks ({})", st.clip.tracks.len())),
-            )
+            .child(track_header)
             .child(track_rows);
 
         // ---- Interactive Plot Canvas ----
@@ -943,7 +1175,12 @@ impl Editor {
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
                     let (local, h) = this.anim_plot_local(e.position);
-                    if this.anim_editor.pointer_down(local, h, false) {
+                    if this.anim_editor.pointer_down_with_modifiers(
+                        local,
+                        h,
+                        false,
+                        e.modifiers.shift,
+                    ) {
                         this.timeline_time = this.anim_editor.current_time;
                         this.timeline_playing = this.anim_editor.playing;
                         this.anim_commit_to_scene();
@@ -1045,7 +1282,7 @@ impl Editor {
                 div()
                     .flex_none()
                     .whitespace_nowrap()
-                    .child("Space Play · Tab Mode · K Key · 1-4 Ease · Scroll Zoom · RMB Pan"),
+                    .child("Space Play · Tab Mode · O Overlay · K Key · Shift+Click Multi · 1-8 Presets · F Fit"),
             );
 
         div()

@@ -4,8 +4,16 @@
 //! `ferrix_editor`, saved inside `.ferrix/sandbox.ron`, and played on the
 //! 120 Hz fixed clock in Play Mode.
 
+pub mod curves;
 pub mod ik;
 pub mod sequencer;
+
+pub use curves::{
+    CurveSamplePoint, CurveSampleSeries, EasingPreset, TrackKeyRef, TrackOverlayFlags,
+    apply_clip_filtered, apply_easing_preset, apply_easing_to_track, compute_overlay_value_bounds,
+    evaluate_overlay_curves, evaluate_tracks_at, is_track_shown, offset_keyframes,
+    resolve_visible_tracks, sample_track_channel, scale_keyframe_values, track_channel_count,
+};
 
 use ferrix_core::prelude::{Entity, Quat, SceneId, SceneRegistry, Transform, Vec3, World};
 use serde::{Deserialize, Serialize};
@@ -77,6 +85,18 @@ pub fn sample_cubic_bezier(out_tangent: [f32; 2], in_tangent: [f32; 2], t: f32) 
 }
 
 impl Easing {
+    /// Construct an [`Easing`] from a built-in [`EasingPreset`].
+    #[must_use]
+    pub const fn from_preset(preset: EasingPreset) -> Self {
+        preset.to_easing()
+    }
+
+    /// Return the matching built-in [`EasingPreset`], if any.
+    #[must_use]
+    pub fn matching_preset(self) -> Option<EasingPreset> {
+        EasingPreset::from_easing(self)
+    }
+
     /// Remap a normalized segment fraction `t` in `[0.0, 1.0]`.
     #[must_use]
     pub fn sample(self, t: f32) -> f32 {
