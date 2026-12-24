@@ -1,0 +1,358 @@
+# How to Use Ferrix
+
+This guide walks through installing the `ferrix` CLI, creating and editing projects, using the GPUI visual editor, automating scenes via MCP, authoring 3D assets in-engine, and building/packaging releases.
+
+---
+
+## Table of Contents
+
+1. [Prerequisites & Installation](#1-prerequisites--installation)
+2. [Creating & Running a Project](#2-creating--running-a-project)
+3. [Using the Visual Editor (`ferrix_editor`)](#3-using-the-visual-editor-ferrix_editor)
+4. [CLI & AI-Native MCP Authoring](#4-cli--ai-native-mcp-authoring)
+5. [In-Engine 3D DCC: Meshes, Sculpting, Rigging, IK & Terrain](#5-in-engine-3d-dcc-meshes-sculpting-rigging-ik--terrain)
+6. [Materials, Animation Curves & UI Canvas](#6-materials-animation-curves--ui-canvas)
+7. [Gameplay Runtime Systems](#7-gameplay-runtime-systems)
+8. [Incremental Cooking, Export Presets & Release Packaging](#8-incremental-cooking-export-presets--release-packaging)
+9. [Standalone Renderer, Upscalers & Benchmarks](#9-standalone-renderer-upscalers--benchmarks)
+
+---
+
+## 1. Prerequisites & Installation
+
+### Toolchains & System Dependencies
+
+- **Rust**:
+  - Runtime & CLI crates support **Rust 1.87+** (`edition = "2024"`).
+  - The opt-in GPUI editor (`ferrix_editor --features editor`) and Hub launcher (`ferrix_hub --features hub`) use current stable Rust (configured via `rust-toolchain.toml`).
+- **Linux**: ALSA and udev development headers are required for audio and gamepad crates:
+  ```sh
+  sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config
+  ```
+- **macOS**: Xcode Command Line Tools (Metal is built in; `--features metalfx` uses Apple's `MetalFX.framework` on Apple Silicon).
+- **Windows**: MSVC toolchain (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`). DirectX 12, Vulkan, and OpenGL (WGL/ANGLE) are supported.
+
+### Build & Install the Standalone CLI
+
+Build the CLI from the repository root:
+
+```sh
+cargo build --locked -p ferrix_hub --bin ferrix
+```
+
+Optionally install standalone binaries (`ferrix`, `ferrix_mcp`, `horror_kit`, and optionally `ferrix_editor`) so commands run directly without Cargo overhead:
+
+```sh
+target/debug/ferrix install --dir ~/.local/bin --with-editor
+ferrix doctor            # verify standalone binaries vs Cargo fallback
+ferrix doctor --targets  # inspect installed cross-compilation targets & linkers
+```
+
+> You can also point `FERRIX_BIN_DIR` at a custom directory containing the companion binaries.
+
+---
+
+## 2. Creating & Running a Project
+
+Scaffold a new project from one of the built-in templates (`starter`, `horror`, or `empty`):
+
+```sh
+ferrix new MyGame --template starter
+```
+
+Project layout:
+- `.ferrix/project.ron` — project metadata, pinned engine version, and default entry scene (`scenes/main.ron`)
+- `scenes/main.ron` — deterministic RON scene document (legacy `.ferrix/sandbox.ron` is also supported)
+- `.ferrix/hud.ron` (+ `.ferrix/hud.json`) — declarative flexbox runtime HUD
+- `.ferrix/export.ron` — reusable export presets
+- `assets/` — `.glb` meshes, textures, `assets/materials/*.mat.ron` + `.wgsl` shaders
+- `prefabs/` — reusable entity hierarchy `.ron` prefabs
+- `scripts/` — Godot-style `.fx` Rhai scripts
+
+### Validate, Play & Headlessly Play-Test
+
+```sh
+# Validate scene, hierarchy, HUD RON/JSON, and .fx script syntax
+ferrix check --project MyGame
+
+# Launch windowed 120 Hz Play Mode
+ferrix play --project MyGame --mute
+
+# Run headless 120 Hz gameplay assertions with first-person POV capture
+ferrix play-test --project MyGame --script play.json --pov pov.png
+```
+
+Pass `--scene path/to/level.ron` to any scene/play command to target a non-default scene.
+
+---
+
+## 3. Using the Visual Editor (`ferrix_editor`)
+
+Open either the full editor or a focused single-purpose window that live-reloads changes from disk:
+
+```sh
+ferrix open editor   --project MyGame             # full layout (Scene | UI | Materials | Code + bottom dock)
+ferrix open scene    --project MyGame --select 2  # compact 3D viewport with gizmos
+ferrix open ui       --project MyGame             # Figma-style visual UI Canvas
+ferrix open code     --project MyGame             # multi-tab .fx script editor
+ferrix open assets   --project MyGame             # res:// asset browser
+ferrix open timeline --project MyGame             # animation dope sheet & curve editor
+```
+
+Or run the editor directly on the bundled sandbox:
+
+```sh
+cargo run --release --locked -p ferrix_editor --features editor
+```
+
+### 3D Viewport Controls
+
+| Input | Action |
+| --- | --- |
+| **Middle-drag** | Orbit camera |
+| **Shift + Middle-drag** | Pan camera |
+| **Scroll** | Zoom |
+| **Left-click** | Select entity |
+| **F** | Frame selected entity |
+| **W / E / R** | Move / Rotate / Scale UE5-style 3D gizmos |
+| **Ctrl/Cmd + `~`** | Toggle World / Local transform space |
+| **Hold Ctrl/Cmd** (while dragging) | Grid snap (`0.25` units / `15°` / `0.25×`) |
+| **Escape** or **Right-click** | Cancel active gizmo drag (restores original transform) |
+| **Ctrl/Cmd + Z** / **Shift+Z** | Undo / Redo |
+| **Ctrl/Cmd + S** | Save scene |
+| **Tab** | Toggle side panels |
+| **Space** | Play / pause viewport preview |
+
+### Workspace & Shader Hot Reload
+
+- Edit `.ferrix/editor.toml` or `.ferrix/editor.ron` to customize docks, toolbar visibility, theme, or keymaps live.
+- Edit `.ferrix/viewport.wgsl` to live-recompile custom viewport shaders; invalid edits retain the last working pipeline and deleting overrides restores defaults.
+
+---
+
+## 4. CLI & AI-Native MCP Authoring
+
+Every scene, HUD, prefab, mesh, animation, material, terrain, sculpt, rig, IK, and plugin operation works headlessly with stable `SceneId`s, atomic validation, dry runs, and machine-readable JSON output.
+
+### Quick Scene & HUD Commands
+
+```sh
+# Query entities and current revision
+ferrix scene query --project MyGame
+
+# Dry-run a local translation, then persist with --save
+ferrix scene move 2 1 2 0 --project MyGame
+ferrix scene move 2 1 2 0 --project MyGame --save
+
+# Render full PBR + GLB + lighting + HUD offscreen to PNG
+ferrix scene render --project MyGame --out preview.png --focus 2
+
+# Manage prefabs
+ferrix prefab save  --project MyGame --id 2 --name Crate
+ferrix prefab spawn --project MyGame --name Crate --pos 3,1,0 --save
+ferrix prefab list  --project MyGame
+
+# Query or edit the runtime HUD
+ferrix hud query --project MyGame
+ferrix hud edit  --project MyGame --save <<'JSON'
+{"op":"update","id":"title","text":"Level 1"}
+JSON
+```
+
+### Batch Transactions
+
+Pipe a JSON array of tool calls into `ferrix scene batch` to execute an atomic multi-step session (put `scene_diff_sync` with `"action": "save"` last to persist; omit it for a dry run):
+
+```sh
+ferrix scene batch --project MyGame <<'JSON'
+[
+  {"name":"ecs_query","arguments":{"id":2}},
+  {"name":"ecs_apply_tx","arguments":{"revision":0,"operations":[
+    {"op":"rename","id":2,"name":"Crate"},
+    {"op":"move","id":2,"translation":[2,1,0]}
+  ]}},
+  {"name":"scene_diff_sync","arguments":{"action":"save"}}
+]
+JSON
+```
+
+### Persistent MCP Server (for AI Agents)
+
+Start the stdio MCP server for any MCP-compatible client (inspect all 18 JSON schemas with `ferrix tools`):
+
+```sh
+ferrix mcp --project MyGame
+```
+
+Exposed MCP tools include: `ecs_query`, `ecs_apply_tx`, `scene_diff_sync`, `viewport_inspect`, `playtest_step`, `ui_apply_tx`, `hud_apply_tx`, `prefab_tool`, `mesh_create`, `game_play`, `anim_edit`, `material_create`, `plugin_run`, `terrain_create`, `sculpt_mesh`, `rig_mesh`, and `ik_animate`.
+
+---
+
+## 5. In-Engine 3D DCC: Meshes, Sculpting, Rigging, IK & Terrain
+
+### Procedural B-Rep Meshes (`ferrix_bmesh`)
+
+```sh
+ferrix mesh create --project MyGame \
+  --shape sphere --subdivide 2 --color 0.8,0.3,0.2 \
+  --out assets/orb.glb --spawn 10 --name Orb --pos 0,1.5,0 --save
+```
+
+### Digital Sculpting, Dynamic Topology & Voxel Remeshing
+
+```sh
+ferrix sculpt create  --project MyGame --name bust --shape sphere --subdivide 3
+ferrix sculpt stroke  --project MyGame --name bust --brush clay --center 0,0.5,0.8 --radius 0.4 --strength 0.25
+ferrix sculpt dyntopo --project MyGame --name bust --center 0,0.5,0.8 --radius 0.35
+ferrix sculpt remesh  --project MyGame --name bust --voxel 0.08
+ferrix sculpt unwrap  --project MyGame --name bust
+ferrix sculpt export  --project MyGame --name bust --out assets/bust.glb --spawn 20 --pos 0,1,0 --save
+```
+
+### Skeletal Rigging, Heat-Diffusion Skinning & IK Animation Baking
+
+```sh
+ferrix rig init         --project MyGame --name hero
+ferrix rig add-bone     --project MyGame --name hero --bone root  --head 0,0,0 --tail 0,1,0
+ferrix rig add-bone     --project MyGame --name hero --bone upper --parent 0 --head 0,1,0 --tail 0,2,0
+ferrix rig auto-weight  --project MyGame --name hero
+ferrix rig paint-weight --project MyGame --name hero --bone upper --op add --center 0,1.5,0 --radius 0.5 --strength 0.6
+ferrix rig export-glb   --project MyGame --name hero --out assets/hero_rigged.glb --spawn 21 --save
+
+ferrix ik solve-two-bone --project MyGame --name hero --target 0.6,1.4,0.3 --pole 0,1,1
+ferrix ik key-bone       --project MyGame --name hero --clip wave --time 0.5 --easing bezier
+ferrix ik bake-glb       --project MyGame --name hero --clip wave --fps 30 --out assets/hero_wave.glb --save
+```
+
+### Heightfield Terrain & Streaming GPU Paging
+
+```sh
+ferrix terrain create --project MyGame --id 100 --preset hills --size 128 --height 12 --res 65 --out assets/terrain.glb --save
+ferrix terrain sculpt --project MyGame --id 100 --brush raise --pos 10,10 --radius 8 --strength 2.5 --save
+ferrix terrain sample --project MyGame --id 100 --pos 10,10
+```
+
+At runtime, `ferrix_terrain::TerrainPager` + `ferrix_render::terrain_paging::TerrainGpuPager` stream chunks on demand with hysteresis LOD transitions, crack-free 4-edge skirts, frustum culling, bounded per-frame upload budgets, and fixed-pool LRU GPU slot reuse.
+
+---
+
+## 6. Materials, Animation Curves & UI Canvas
+
+### Multi-Texture & Normal-Map PBR Materials
+
+Create and compile node-based PBR material graphs (`.mat.ron` + `.wgsl`) supporting albedo, tangent-space normal maps, roughness, and metallic channels (with automatic ORM texture deduplication):
+
+```sh
+ferrix material create --project MyGame --name brick --preset solid --color 0.72,0.34,0.24 --roughness 0.65 --apply 2 --save
+ferrix material compile --project MyGame --name brick
+ferrix material list --project MyGame
+```
+
+In the editor's **Materials** tab, wire `TextureSample` (albedo/normal/roughness/metallic) and `NormalMap` nodes into `PbrSurface` for live GPU shader hot-swapping in the 3D viewport, or assign `.mat.ron` files directly per entity via the `ferrix.material` component slot.
+
+### Multi-Track Animation Curves & Easing Presets
+
+```sh
+ferrix anim set-clip --project MyGame --id 2 --name Bounce --duration 2.0 --save
+ferrix anim key      --project MyGame --id 2 --target 2 --prop translation --time 0.0 --value 0,1,0 --easing ease_in_out --save
+ferrix anim key      --project MyGame --id 2 --target 2 --prop translation --time 1.0 --value 0,2.5,0 --easing bezier --save
+ferrix anim sample   --project MyGame --id 2 --time 0.5
+```
+
+In the editor's **Timeline** dock:
+- Toggle **Overlay** (`O`) to inspect and edit multiple tracks simultaneously with distinct colors and active-track highlight.
+- Use per-track **V / S / M** (visible / solo / mute) toggles and **Shift+Click** multi-selection.
+- Apply reusable Bézier easing presets (`Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `Overshoot`, `BounceBack`, `Snappy`, `Step`) via one-click pills or keys `1`–`8`, with full undo/redo.
+
+### UI Canvas, Localization & Accessibility (`ferrix_ui`)
+
+- **Visual Canvas**: Drag/resize flexbox widgets on an 8px snapping grid with margin anchors, `%`/`px` constraints, component variants, and atomic `.ferrix/hud.ron` + `.ferrix/hud.json` sync.
+- **Localization (`ferrix_ui::l10n`)**: Define `LocalizationCatalog` / `StringTable` assets in RON or JSON with BCP-47 fallback chains (`es-MX -> es -> en`), `{name}` placeholder interpolation, `one`/`other` pluralization, and `text_key` bindings on `UiNode`.
+- **Accessibility (`ferrix_ui::a11y`)**: Configure `A11ySettings` for `0.75..=2.5` UI scaling, WCAG 2.1 contrast checking and AAA high-contrast remapping, semantic `A11yRole` labels, and `FocusManager` Tab / Shift+Tab / directional keyboard traversal that repaints SDF focus rings without re-solving layout.
+
+---
+
+## 7. Gameplay Runtime Systems
+
+- **ECS & Deterministic RON Scenes (`ferrix_core`, `ferrix_scene`)**: Archetype ECS with 64-bit generational handles, `FixedClock` simulation independent of render FPS, double-buffered thread-local scratch arenas (`with_frame`), and byte-identical RON serialization keyed by stable `SceneId`.
+- **Scripting (`ferrix_script`)**: Godot-style `.fx` Rhai scripts with `_ready` / `_process` callbacks and editor LSP completions, diagnostics, hover, and symbols.
+- **Physics (`ferrix_physics`)**: 120 Hz Rapier 3D rigid bodies (`ferrix.body`), joints (`ferrix.joint`), raycasts, sensors, and upright capsule character control.
+- **Spatial Audio (`ferrix_audio`)**: Kira/CPAL spatial emitters (`ferrix.audio`), oriented reverb zones (`ferrix.reverb`), and grounded footsteps with silent headless fallback (`--mute`).
+- **Navigation & Input (`ferrix_nav`, `ferrix_input`)**: Headless NavMesh baking, A* pathfinding, funnel string-pulling (`ferrix.nav_agent`), and `gilrs` gamepad action mapping.
+- **Multiplayer Replication (`ferrix_net`)**: Headless, `SceneId`-keyed `Replicated` (`ferrix.net`) component with server/client/predicted authority, compact binary delta snapshots (quantized transforms + Smallest-Three quaternions), spatial `InterestGrid` culling, client interpolation + `PredictionHistory` rollback/reconciliation, and deterministic `LoopbackChannel` transport for testing.
+- **Sandboxed Plugins (`ferrix_plugin`)**: `wasmtime` WebAssembly plugin execution with SHA-256 verification, fuel metering, and memory caps:
+  ```sh
+  ferrix plugin list   --project MyGame
+  ferrix plugin verify --project MyGame --id my_plugin
+  ferrix plugin run    --project MyGame --id my_plugin --export compute --arg 2.5
+  ```
+
+---
+
+## 8. Incremental Cooking, Export Presets & Release Packaging
+
+### Incremental Dependency Cook Cache
+
+`ferrix cook` maintains a content-addressed `.ferrix_cache/cook_manifest.ron` tracking SHA-256 digests of source assets and transitive dependencies (scenes → meshes, materials, scripts):
+
+```sh
+ferrix cook --project MyGame --json         # cooks only changed assets; skips cache hits
+ferrix cook --project MyGame --clean --json # full rebuild of cook cache
+```
+
+### Reusable Export Presets & Host Builds
+
+```sh
+# Save a named export preset into .ferrix/export.ron
+ferrix preset save --project MyGame \
+  --name mac-release --target macos-app \
+  --app-name MyGame --bundle-id com.example.mygame \
+  --out dist/mac
+
+# Validate, cook incrementally, compile runtime binary, and package bundle
+ferrix build --project MyGame --preset mac-release
+```
+
+Custom distribution layouts are supported via `--target custom:<slug>` with `--data-dir`, `--include`, `--exclude`, `--meta K=V`, and `--hook CMD`. Raw `.blend` and editor-only files are automatically excluded and every bundle includes a deterministic SHA-256 manifest.
+
+### Release Installer & Cross-Target Packaging
+
+Generate deterministic platform distribution manifests and dry-run signing plans:
+
+```sh
+ferrix package --project MyGame --format homebrew|winget|deb|all --out dist/pkg --version 0.1.0 --sign-dry-run --json
+```
+
+Outputs include:
+- **Homebrew**: `ferrix.rb` formula with arm64/x86_64 SHA-256 placeholders
+- **Windows winget**: version, installer, and defaultLocale YAML manifests
+- **Debian**: `DEBIAN/control` and staging layout
+- **Signing plan**: Apple `codesign`/`notarytool`, Windows `signtool`, or GPG detached signature dry-run verification
+
+---
+
+## 9. Standalone Renderer, Upscalers & Benchmarks
+
+Run the standalone `wgpu` rendering host (`examples/cube`) to test forward MSAA, 64-bit meshlet visibility buffer, ReSTIR GI, character skinning/portraits, and spatial/temporal upscaling:
+
+```sh
+cargo run --release --locked -p cube
+cargo run --release --locked -p cube -- --visibility --gi --upscale
+cargo run --release --locked -p cube -- --character
+cargo run --release --locked -p cube -- --portrait
+
+# Inspect detected GPU upscalers (MetalFX / DLSS / FSR / Portable) as JSON
+cargo run --release --locked -p cube -- --probe-upscalers --json
+
+# macOS Apple Silicon opt-in MetalFX spatial & temporal upscaling
+cargo run --release --locked -p cube --features metalfx -- --metalfx --quality quality
+cargo run --release --locked -p cube --features metalfx -- --temporal --metalfx --quality quality
+```
+
+Reproduce the release GPU benchmark sweep (see [benchmarks.md](benchmarks.md) for measured Apple M5 Pro Metal results):
+
+```sh
+python3 -B tools/bench_evidence.py --include-vsync --include-presets --repeats 1
+```
+
+For full per-milestone GPU tests, Blender hot-reload workflows, Windows ANGLE builds, and local frame-pacing checks, see [verification.md](verification.md).
