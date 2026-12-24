@@ -1,6 +1,35 @@
 [workspace]
-members = ["crates/ferrix_scene", "crates/ferrix_anim", "crates/ferrix_audio", "crates/ferrix_bmesh", "crates/ferrix_input", "crates/ferrix_nav", "crates/ferrix_net", "crates/ferrix_physics", "crates/ferrix_plugin", "crates/ferrix_terrain", "crates/ferrix_mcp", "crates/ferrix_core", "crates/ferrix_ui", "crates/ferrix_storage", "crates/ferrix_script", "crates/ferrix_hub", "crates/horror_kit", "examples/sandbox", "crates/ferrix_render", "examples/cube", "examples/showcase", "crates/ferrix_editor"]
 resolver = "3"
+members = [
+    # Core & Scene
+    "crates/ferrix_core",
+    "crates/ferrix_scene",
+    "crates/ferrix_storage",
+    # Rendering, Terrain & UI
+    "crates/ferrix_render",
+    "crates/ferrix_terrain",
+    "crates/ferrix_ui",
+    # Gameplay Runtime
+    "crates/ferrix_anim",
+    "crates/ferrix_audio",
+    "crates/ferrix_input",
+    "crates/ferrix_nav",
+    "crates/ferrix_net",
+    "crates/ferrix_physics",
+    "crates/ferrix_plugin",
+    "crates/ferrix_script",
+    "crates/horror_kit",
+    # In-Engine DCC
+    "crates/ferrix_bmesh",
+    # Editor, Hub & MCP
+    "crates/ferrix_editor",
+    "crates/ferrix_hub",
+    "crates/ferrix_mcp",
+    # Examples
+    "examples/cube",
+    "examples/sandbox",
+    "examples/showcase",
+]
 
 [workspace.package]
 edition = "2024"
@@ -10,38 +39,41 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-ferrix_scene = { path = "crates/ferrix_scene" }
-gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "x11", "wayland"] }
-image = { version = "0.25", default-features = false }
-wgpu = { version = "31.0.1", default-features = false, features = ["std", "metal", "vulkan", "dx12", "gles", "wgsl"] }
-winit = "0.30.13"
-pollster = "0.4"
-bytemuck = "1"
-ferrix_render = { path = "crates/ferrix_render" }
-bumpalo = "3.20"
-glam = { version = "0.34", features = ["serde"] }
-serde = { version = "1", features = ["derive"] }
-ron = "0.12"
-thiserror = "2"
-tempfile = { version = "3", default-features = false }
-wide = "0.7.33"
-ferrix_core = { path = "crates/ferrix_core" }
+# Internal Ferrix crates
 ferrix_anim = { path = "crates/ferrix_anim" }
 ferrix_audio = { path = "crates/ferrix_audio" }
 ferrix_bmesh = { path = "crates/ferrix_bmesh" }
+ferrix_core = { path = "crates/ferrix_core" }
 ferrix_input = { path = "crates/ferrix_input" }
 ferrix_nav = { path = "crates/ferrix_nav" }
 ferrix_net = { path = "crates/ferrix_net" }
 ferrix_physics = { path = "crates/ferrix_physics" }
 ferrix_plugin = { path = "crates/ferrix_plugin" }
+ferrix_render = { path = "crates/ferrix_render" }
+ferrix_scene = { path = "crates/ferrix_scene" }
+ferrix_script = { path = "crates/ferrix_script" }
+ferrix_storage = { path = "crates/ferrix_storage" }
 ferrix_terrain = { path = "crates/ferrix_terrain" }
 ferrix_ui = { path = "crates/ferrix_ui" }
-ferrix_storage = { path = "crates/ferrix_storage" }
-ferrix_script = { path = "crates/ferrix_script" }
+
+# External dependencies
+bumpalo = "3.20"
+bytemuck = "1"
+glam = { version = "0.34", features = ["serde"] }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "x11", "wayland"] }
+image = { version = "0.25", default-features = false }
+pollster = "0.4"
 rhai = { version = "1.27", features = ["f32_float"] }
+ron = "0.12"
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 taffy = { version = "0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
+tempfile = { version = "3", default-features = false }
+thiserror = "2"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "metal", "vulkan", "dx12", "gles", "wgsl"] }
+wide = "0.7.33"
+winit = "0.30.13"
 zstd = { version = "0.14", default-features = false }
 
 [workspace.lints.rust]

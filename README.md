@@ -9,7 +9,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust MSRV: 1.87+](https://img.shields.io/badge/rust-1.87%2B-orange.svg)](Cargo.toml)
 
-![Ferrix GPUI visual editor showing the lit 3D viewport, hierarchy, and inspector](docs/editor.png)
+![Ferrix GPUI visual editor showing the lit 3D viewport, hierarchy, and inspector](docs/images/editor.png)
 
 </div>
 
@@ -92,7 +92,7 @@ cargo run --release --locked -p cube --features metalfx -- --metalfx  # macOS Me
 
 | Standalone PBR / Meshlets | Compute Skinned Character | Portrait SSS / Eye / Hair |
 | :---: | :---: | :---: |
-| ![Cube renderer](docs/cube.png) | ![Skinned character](docs/courier.png) | ![Portrait materials](docs/iris.png) |
+| ![Cube renderer](docs/images/cube.png) | ![Skinned character](docs/images/courier.png) | ![Portrait materials](docs/images/iris.png) |
 
 </div>
 

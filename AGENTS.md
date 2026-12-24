@@ -1,5 +1,25 @@
 # Working on Ferrix
 
+## Repository layout and conventions
+
+- **Layout**: `crates/` (19 engine, DCC, editor, hub, and MCP crates),
+  `examples/` (`sandbox`, `cube`, `showcase`, `physics`), `docs/` (`usage.md`,
+  `benchmarks.md`, `verification.md`, `architecture.pdf`,
+  `implementation-plan.pdf`, and `docs/images/`), `assets/icons/`, and `tools/`
+  (Blender MCP add-on, ANGLE staging, icon/font baking, and release benchmark
+  sweep scripts).
+- **Single agent guide**: `AGENTS.md` is the canonical contributor/agent guide
+  (do not recreate lowercase `agent.md` symlinks).
+- **Licensing & metadata**: Dual-licensed under `MIT OR Apache-2.0`
+  (`LICENSE-MIT` + `LICENSE-APACHE`). Every new crate must inherit
+  `version.workspace = true`, `edition.workspace = true`,
+  `rust-version.workspace = true`, `license.workspace = true`,
+  `publish.workspace = true`, and `[lints] workspace = true`.
+- **MSRV & portability**: Non-editor runtime/CLI crates must compile and pass
+  tests on **Rust 1.87.0** (do not use Rust 1.88+ `let` chains such as
+  `if let ... && ...`). `.gitattributes` enforces LF line endings on source,
+  WGSL, RON, and config files; keep string matching resilient to CRLF too.
+
 ## Performance comes first
 
 **Aim for the highest sustainable FPS possible on every target platform**
@@ -110,14 +130,14 @@ and update this table when the implementation and tests land.
 - `examples/sandbox` loads a scene, instantiates a cube prefab and runs a
   headless simulation.
 - M1.1 adds the window-independent wgpu renderer in `crates/ferrix_render`.
-  Keep winit and surface presentation in `examples/cube`. Run the GPU and window checks in README.md on supported
+  Keep winit and surface presentation in `examples/cube`. Run the GPU and window checks in `docs/verification.md` on supported
   hardware when changing rendering. Prefer hardware adapters over software.
   Windows uses WGL by default for OpenGL. Test the separate ANGLE/D3D11
-  variant when changing fallback selection or MSAA resolves (see README.md).
+  variant when changing fallback selection or MSAA resolves (see `docs/verification.md`).
 
 - M1.2 adds the opt-in `ferrix_editor` GPUI shell. Keep its UI and viewport
   worker out of runtime builds. Use current stable for the editor and run
-  the editor-feature tests, Clippy and smoke check from README.md.
+  the editor-feature tests, Clippy and smoke check from `docs/verification.md`.
 - M1.3 adds viewport object picking, UE5-style 3D-projected gizmos (`W` Move
   cones + plane quads, `E` Rotate quarter-arcs + swept angle wedge, `R` Scale
   cube caps + plane bands + uniform center handle), World/Local space and grid
@@ -202,7 +222,7 @@ and update this table when the implementation and tests land.
   Validate staged transactions before swapping state. Preserve undo, stale
   revision rejection and external change detection. Only explicit save writes
   the sandbox scene. Run the stdio tests and the ignored PNG capture test
-  in README.md on a supported adapter.
+  in `docs/verification.md` on a supported adapter.
 
 - M4.2 adds declarative TOML/RON workspace hot reload (`.ferrix/editor.toml`
   or `.ferrix/editor.ron`) and live WGSL viewport shader recompilation
@@ -365,8 +385,9 @@ and update this table when the implementation and tests land.
 
 Keep `ferrix_core` genre-independent and usable headlessly. Keep rendering,
 editor dependencies, platform UI and game logic outside the core. The PDFs in
-`docs/` describe the target architecture. Keep this guide and `README.md`
-aligned with the implemented subset as milestones land.
+`docs/` describe the target architecture. Keep `AGENTS.md`, `README.md`,
+`docs/usage.md`, and `docs/verification.md` aligned with the implemented subset
+as milestones land.
 
 ## Verification
 
@@ -376,6 +397,11 @@ Run these checks before handoff.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+RUSTFLAGS="-Dwarnings" cargo +1.87.0 test --workspace --locked
+cargo clippy -p ferrix_editor --all-targets --features editor --locked -- -D warnings
+cargo test -p ferrix_editor --features editor --locked
+cargo clippy -p ferrix_hub --all-targets --features hub --locked -- -D warnings
+cargo test -p ferrix_hub --features hub --locked
 ```
 
 Run `cargo run -p sandbox` for simulation or scene changes. Run

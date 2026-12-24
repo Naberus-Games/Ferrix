@@ -1,1 +1,32 @@
+# Enforce LF line endings across all platforms for deterministic RON/WGSL/source diffs
+*.rs text eol=lf
+*.wgsl text eol=lf
 *.ron text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+*.mjs text eol=lf
+*.ts text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+*.fx text eol=lf
+*.usda text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.icns binary
+*.glb binary
+*.pdf binary
+*.ttf binary
+*.otf binary
+*.ogg binary
+*.wav binary
+*.wasm binary

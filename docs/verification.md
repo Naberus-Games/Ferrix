@@ -284,7 +284,7 @@ cargo run --release --locked -p cube -- --character --uncapped --bench-frames
 cargo run --release --locked -p cube -- --character --uncapped --profile-frames
 ```
 
-![Courier rendered by the Metal GPU test](courier.png)
+![Courier rendered by the Metal GPU test](images/courier.png)
 
 **Space** pauses playback. **W** blends between walking and idle over a third
 of a second. **S** toggles the smile. **Left/Right** select a morph and
@@ -355,7 +355,7 @@ cargo run --release --locked -p cube -- --portrait --refit --uncapped --bench-fr
 cargo run --release --locked -p cube -- --portrait --refit --uncapped --profile-frames
 ```
 
-![Iris, the animated material study rendered on Metal](iris.png)
+![Iris, the animated material study rendered on Metal](images/iris.png)
 
 **Space** freezes the head turn and automatic pupil motion. **D** toggles
 screen-space skin diffusion and **H** toggles the hair highlights.
