@@ -5,12 +5,16 @@
 **A genre-agnostic Rust game engine with an archetype ECS, native `wgpu` PBR/meshlet renderer, GPUI visual editor, in-engine 3D DCC tools, and an AI-native MCP & CLI workflow.**
 
 [![CI](https://github.com/Jonathen-Colon/Ferrix/actions/workflows/ci.yml/badge.svg)](https://github.com/Jonathen-Colon/Ferrix/actions/workflows/ci.yml)
+[![Status: Early Pre-Alpha](https://img.shields.io/badge/status-very%20early%20%2F%20pre--alpha-yellow.svg)](#platform--verification-status)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust MSRV: 1.87+](https://img.shields.io/badge/rust-1.87%2B-orange.svg)](Cargo.toml)
 
 ![Ferrix GPUI visual editor showing the lit 3D viewport, hierarchy, and inspector](docs/editor.png)
 
 </div>
+
+> [!WARNING]
+> **Very Early / Pre-Alpha Software:** Ferrix is in active, early-stage development. APIs, scene/asset schemas, CLI flags, and editor workflows are experimental and will change frequently without notice. It is not yet ready for production games—expect rough edges, breaking changes, and incomplete platform coverage.
 
 ---
 
