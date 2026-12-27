@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Ferrix Hub core library: project scaffolding, discovery, toolchain pinning,
+//! Ferrix CLI core library: project scaffolding, discovery, toolchain pinning,
 //! sparse asset pulling via `ferrix_storage`, GitHub CLI auth detection, and
 //! Blender AI MCP Add-on installation.
 
@@ -33,7 +33,7 @@ pub use plugins::{
     remove_plugin, search_catalog,
 };
 pub use project::{
-    CacheSummary, DEFAULT_MAIN_SCENE, DiscoveredProject, HubError, LEGACY_MAIN_SCENE,
+    CacheSummary, CliError, DEFAULT_MAIN_SCENE, DiscoveredProject, LEGACY_MAIN_SCENE,
     ProjectManifest, ProjectTemplate, create_project, delete_project, discover_projects,
     pin_engine_version, pull_project_scene, rename_project, resolve_main_scene,
     resolve_main_scene_rel, reveal_in_file_manager, set_project_icon, summarize_cache,

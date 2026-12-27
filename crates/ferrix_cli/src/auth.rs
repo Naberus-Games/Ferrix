@@ -1,4 +1,4 @@
-//! Non-secret GitHub CLI (`gh`) authentication status probe for Ferrix Hub.
+//! Non-secret GitHub CLI (`gh`) authentication status probe for Ferrix CLI.
 use std::process::Command;
 
 /// Authentication status reported by the local `gh` CLI (never exposes raw tokens).

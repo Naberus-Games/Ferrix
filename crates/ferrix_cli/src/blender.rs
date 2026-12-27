@@ -1,5 +1,5 @@
-//! Blender AI MCP Add-on detection and one-click installation for Ferrix Hub.
-use crate::project::HubError;
+//! Blender AI MCP Add-on detection and one-click installation for Ferrix CLI.
+use crate::project::CliError;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -30,11 +30,11 @@ pub fn detect_blender_addon(repo_root: &Path, addons_dir: Option<&Path>) -> Blen
 
 /// Install the `tools/blender/ferrix_blender` package into `addons_dir/ferrix_blender`.
 /// # Errors
-/// Returns [`HubError`] if the add-on source is missing or file copy fails.
-pub fn install_blender_addon(repo_root: &Path, addons_dir: &Path) -> Result<PathBuf, HubError> {
+/// Returns [`CliError`] if the add-on source is missing or file copy fails.
+pub fn install_blender_addon(repo_root: &Path, addons_dir: &Path) -> Result<PathBuf, CliError> {
     let src = repo_root.join("tools/blender/ferrix_blender");
     if !src.join("__init__.py").exists() {
-        return Err(HubError::Io(std::io::Error::new(
+        return Err(CliError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("Blender add-on source not found at {}", src.display()),
         )));
@@ -45,7 +45,7 @@ pub fn install_blender_addon(repo_root: &Path, addons_dir: &Path) -> Result<Path
     Ok(dest)
 }
 
-fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), HubError> {
+fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), CliError> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();

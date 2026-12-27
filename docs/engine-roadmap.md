@@ -31,13 +31,13 @@ Auditing `Naberus-Games/Ferrix` confirms that the headless runtime, CLI, determi
 
 ## 2. Phase 1 Checklist — Strip GPUI Editor & Hub into Pure `ferrix_cli`
 
-- [ ] Archive or remove `crates/ferrix_editor/` and `assets/icons/ferrix_editor.*` / `ferrix_hub.*` from active workspace members in `Cargo.toml`.
-- [ ] Delete `crates/ferrix_hub/src/bin/ferrix_hub.rs` and remove the `hub` Cargo feature, `gpui`, `gpui_platform`, and `objc2*` target dependencies from `Cargo.toml` and `crates/ferrix_hub/Cargo.toml`.
-- [ ] Rename `crates/ferrix_hub` to `crates/ferrix_cli` (keeping `[[bin]] name = "ferrix"`), preserving `project.rs`, `export.rs`, `packaging.rs`, `blender.rs`, `plugins.rs`, `auth.rs`, `updater.rs`, and `workflow.rs`.
-- [ ] Enforce `#![forbid(unsafe_code)]` across `crates/ferrix_cli` (previously relaxed to `deny` solely for the GPUI macOS Dock icon call).
-- [ ] Remove GPUI window subcommands (`ferrix open editor`, `open ui`, `open code`, `open assets`, `open timeline`) and redirect `ferrix open scene` (or `ferrix dev`) to launch the lightweight runtime player with `--dev-overlay`.
-- [ ] Update `ferrix install` and `ferrix doctor` so standalone binary installation installs `ferrix`, `ferrix_mcp`, and `horror_kit` with zero `--with-editor` flag or stable-only GPUI toolchain split.
-- [ ] Update `.github/workflows/ci.yml` to remove `--features editor` and `--features hub` jobs and verify `RUSTFLAGS="-Dwarnings" cargo +1.87.0 test --workspace --locked` passes across macOS, Linux, and Windows.
+- [x] Archive or remove `crates/ferrix_editor/` and `assets/icons/ferrix_editor.*` / `ferrix_hub.*` from active workspace members in `Cargo.toml`.
+- [x] Delete `crates/ferrix_hub/src/bin/ferrix_hub.rs` and remove the `hub` Cargo feature, `gpui`, `gpui_platform`, and `objc2*` target dependencies from `Cargo.toml` and `crates/ferrix_hub/Cargo.toml`.
+- [x] Rename `crates/ferrix_hub` to `crates/ferrix_cli` (keeping `[[bin]] name = "ferrix"`), preserving `project.rs`, `export.rs`, `packaging.rs`, `blender.rs`, `plugins.rs`, `auth.rs`, `updater.rs`, and `workflow.rs`.
+- [x] Enforce `#![forbid(unsafe_code)]` across `crates/ferrix_cli` (previously relaxed to `deny` solely for the GPUI macOS Dock icon call).
+- [x] Remove GPUI window subcommands (`ferrix open editor`, `open ui`, `open code`, `open assets`, `open timeline`) and redirect `ferrix open scene` directly to `ferrix play` in Phase 1 (`--dev-overlay` hooks into this path in Phase 3).
+- [x] Update `ferrix install` and `ferrix doctor` so standalone binary installation installs `ferrix`, `ferrix_mcp`, and `horror_kit` with zero `--with-editor` flag or stable-only GPUI toolchain split.
+- [x] Update `.github/workflows/ci.yml` to remove `--features editor` and `--features hub` jobs and verify `RUSTFLAGS="-Dwarnings" cargo +1.87.0 test --workspace --locked` passes across macOS, Linux, and Windows.
 
 ## 3. Phase 2 Checklist — Cross-Platform Runtime Abstraction (`crates/ferrix_platform`)
 

@@ -1,8 +1,8 @@
 //! Keyframe animation timeline and cutscene sequencer for Ferrix.
 //!
-//! Headless, deterministic, and RON-serializable so clips can be authored in
-//! `ferrix_editor`, saved inside `.ferrix/sandbox.ron`, and played on the
-//! 120 Hz fixed clock in Play Mode.
+//! Headless, deterministic, and RON-serializable so clips can be authored via
+//! `ferrix` CLI, `ferrix_mcp`, or Blender, saved inside scene files, and played
+//! on the 120 Hz fixed clock in Play Mode.
 
 pub mod curves;
 pub mod ik;

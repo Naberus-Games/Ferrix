@@ -1,5 +1,5 @@
-use ferrix_hub::{
-    HubError, ProjectTemplate, create_project, delete_project, detect_blender_addon,
+use ferrix_cli::{
+    CliError, ProjectTemplate, create_project, delete_project, detect_blender_addon,
     discover_projects, install_blender_addon, pin_engine_version, pull_project_scene,
     rename_project, summarize_cache, verify_project_assets,
 };
@@ -7,7 +7,7 @@ use ferrix_storage::{AssetCache, AssetEntry, AssetFormat, AssetLock};
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ferrix_hub_{tag}_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ferrix_cli_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -30,7 +30,7 @@ fn scaffold_discover_pin_and_sparse_pull_project() {
     // Refuses to overwrite existing project.
     assert!(matches!(
         create_project(&proj_dir, "Horror Demo", ProjectTemplate::Starter, "0.1.0"),
-        Err(HubError::AlreadyExists(_))
+        Err(CliError::AlreadyExists(_))
     ));
 
     // Rejects invalid project names and versions.
@@ -41,11 +41,11 @@ fn scaffold_discover_pin_and_sparse_pull_project() {
             ProjectTemplate::Empty,
             "0.1.0"
         ),
-        Err(HubError::InvalidProjectName)
+        Err(CliError::InvalidProjectName)
     ));
     assert!(matches!(
         pin_engine_version(&proj_dir, "bad version!"),
-        Err(HubError::InvalidVersion(_))
+        Err(CliError::InvalidVersion(_))
     ));
 
     // Pin engine version and rename project; verify discovery picks up both.
@@ -55,7 +55,7 @@ fn scaffold_discover_pin_and_sparse_pull_project() {
     assert_eq!(renamed.name, "Nightmare Corridor");
 
     // Verify HorrorSlice wrote its distinct template scene to scenes/main.ron.
-    let scene_path = ferrix_hub::resolve_main_scene(&proj_dir);
+    let scene_path = ferrix_cli::resolve_main_scene(&proj_dir);
     assert!(scene_path.ends_with("scenes/main.ron"));
     let scene_ron = fs::read_to_string(&scene_path).unwrap();
     assert!(scene_ron.contains("Emergency Fuse Box"));
@@ -65,8 +65,8 @@ fn scaffold_discover_pin_and_sparse_pull_project() {
     fs::create_dir_all(legacy_dir.join(".ferrix")).unwrap();
     fs::write(legacy_dir.join(".ferrix/sandbox.ron"), &scene_ron).unwrap();
     assert_eq!(
-        ferrix_hub::resolve_main_scene_rel(&legacy_dir),
-        ferrix_hub::LEGACY_MAIN_SCENE
+        ferrix_cli::resolve_main_scene_rel(&legacy_dir),
+        ferrix_cli::LEGACY_MAIN_SCENE
     );
 
     let discovered = discover_projects(std::slice::from_ref(&root));
@@ -104,7 +104,7 @@ fn scaffold_discover_pin_and_sparse_pull_project() {
     // Deleting a non-project directory is rejected; deleting the valid project removes it.
     assert!(matches!(
         delete_project(&root.join("not_a_project")),
-        Err(HubError::NotAProject(_))
+        Err(CliError::NotAProject(_))
     ));
     delete_project(&proj_dir).unwrap();
     assert!(!proj_dir.exists());

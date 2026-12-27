@@ -16,9 +16,9 @@ pub const DEFAULT_MAIN_SCENE: &str = "scenes/main.ron";
 /// Legacy entry scene path supported for backward compatibility with older projects.
 pub const LEGACY_MAIN_SCENE: &str = ".ferrix/sandbox.ron";
 
-/// Errors returned by Ferrix Hub project and toolchain operations.
+/// Errors returned by Ferrix CLI project and toolchain operations.
 #[derive(Debug, Error)]
-pub enum HubError {
+pub enum CliError {
     #[error(
         "project name must be non-blank and contain only ASCII letters, digits, '-', '_' or spaces"
     )]
@@ -95,8 +95,8 @@ impl ProjectManifest {
 
     /// Validate manifest invariants.
     /// # Errors
-    /// Returns [`HubError`] if name or engine version is invalid.
-    pub fn validate(&self) -> Result<(), HubError> {
+    /// Returns [`CliError`] if name or engine version is invalid.
+    pub fn validate(&self) -> Result<(), CliError> {
         validate_name(&self.name)?;
         validate_version(&self.engine_version)?;
         Ok(())
@@ -104,8 +104,8 @@ impl ProjectManifest {
 
     /// Parse and validate a manifest from RON text.
     /// # Errors
-    /// Returns [`HubError`] on parse or validation failure.
-    pub fn from_ron(source: &str) -> Result<Self, HubError> {
+    /// Returns [`CliError`] on parse or validation failure.
+    pub fn from_ron(source: &str) -> Result<Self, CliError> {
         let m: Self = ron::from_str(source)?;
         m.validate()?;
         Ok(m)
@@ -113,8 +113,8 @@ impl ProjectManifest {
 
     /// Serialize to deterministic pretty-printed RON.
     /// # Errors
-    /// Returns [`HubError`] on validation or serialization failure.
-    pub fn to_ron(&self) -> Result<String, HubError> {
+    /// Returns [`CliError`] on validation or serialization failure.
+    pub fn to_ron(&self) -> Result<String, CliError> {
         self.validate()?;
         let config = ron::ser::PrettyConfig::new()
             .depth_limit(usize::MAX)
@@ -183,14 +183,14 @@ pub fn resolve_main_scene(project_dir: &Path) -> PathBuf {
 
 /// Scaffold a new Ferrix project at `dir`.
 /// # Errors
-/// Returns [`HubError`] if the name/version is invalid, a project already exists at `dir`,
+/// Returns [`CliError`] if the name/version is invalid, a project already exists at `dir`,
 /// or writing files fails.
 pub fn create_project(
     dir: &Path,
     name: &str,
     template: ProjectTemplate,
     engine_version: &str,
-) -> Result<ProjectManifest, HubError> {
+) -> Result<ProjectManifest, CliError> {
     let manifest = ProjectManifest {
         version: ProjectManifest::VERSION,
         name: name.trim().to_owned(),
@@ -204,7 +204,7 @@ pub fn create_project(
 
     let manifest_path = dir.join(".ferrix/project.ron");
     if manifest_path.exists() {
-        return Err(HubError::AlreadyExists(dir.to_path_buf()));
+        return Err(CliError::AlreadyExists(dir.to_path_buf()));
     }
     fs::create_dir_all(dir.join(".ferrix"))?;
     fs::create_dir_all(dir.join("scenes"))?;
@@ -225,7 +225,7 @@ pub fn create_project(
 }
 
 #[allow(clippy::too_many_lines)]
-fn populate_horror_assets(dir: &Path) -> Result<(), HubError> {
+fn populate_horror_assets(dir: &Path) -> Result<(), CliError> {
     use ferrix_bmesh::{
         BMesh,
         glb::{GlbMaterial, write_glb},
@@ -261,7 +261,7 @@ fn populate_horror_assets(dir: &Path) -> Result<(), HubError> {
         },
         &dir.join("assets/containment_pod.glb"),
     )
-    .map_err(|e| HubError::Io(std::io::Error::other(e)))?;
+    .map_err(|e| CliError::Io(std::io::Error::other(e)))?;
 
     // 2. Procedural heightfield crater terrain baked to GLB for GPU meshlet culling & collision.
     let terrain = Terrain {
@@ -279,7 +279,7 @@ fn populate_horror_assets(dir: &Path) -> Result<(), HubError> {
         0.88,
         &dir.join("assets/courtyard_terrain.glb"),
     )
-    .map_err(|e| HubError::Io(std::io::Error::other(e)))?;
+    .map_err(|e| CliError::Io(std::io::Error::other(e)))?;
 
     // 3. Authorable PBR material graph (.mat.ron + compiled .wgsl).
     fs::create_dir_all(dir.join("assets/materials"))?;
@@ -396,12 +396,12 @@ fn template_starter_prefab(template: ProjectTemplate) -> Option<(&'static str, &
 
 /// Rename an existing Ferrix project in `.ferrix/project.ron`.
 /// # Errors
-/// Returns [`HubError`] if the project manifest is missing or `new_name` is invalid.
-pub fn rename_project(project_dir: &Path, new_name: &str) -> Result<ProjectManifest, HubError> {
+/// Returns [`CliError`] if the project manifest is missing or `new_name` is invalid.
+pub fn rename_project(project_dir: &Path, new_name: &str) -> Result<ProjectManifest, CliError> {
     validate_name(new_name)?;
     let path = project_dir.join(".ferrix/project.ron");
     if !path.exists() {
-        return Err(HubError::NotAProject(project_dir.to_path_buf()));
+        return Err(CliError::NotAProject(project_dir.to_path_buf()));
     }
     let mut manifest = ProjectManifest::from_ron(&fs::read_to_string(&path)?)?;
     new_name.trim().clone_into(&mut manifest.name);
@@ -513,11 +513,11 @@ fn template_scene_ron(template: ProjectTemplate) -> &'static str {
 
 /// Safely delete a Ferrix project directory after verifying `.ferrix/project.ron` exists.
 /// # Errors
-/// Returns [`HubError`] if `project_dir` is not a Ferrix project or removal fails.
-pub fn delete_project(project_dir: &Path) -> Result<(), HubError> {
+/// Returns [`CliError`] if `project_dir` is not a Ferrix project or removal fails.
+pub fn delete_project(project_dir: &Path) -> Result<(), CliError> {
     let manifest_path = project_dir.join(".ferrix/project.ron");
     if !manifest_path.exists() {
-        return Err(HubError::NotAProject(project_dir.to_path_buf()));
+        return Err(CliError::NotAProject(project_dir.to_path_buf()));
     }
     fs::remove_dir_all(project_dir)?;
     Ok(())
@@ -525,8 +525,8 @@ pub fn delete_project(project_dir: &Path) -> Result<(), HubError> {
 
 /// Reveal `path` in the OS native file manager (Finder on macOS, Explorer on Windows, xdg-open on Linux).
 /// # Errors
-/// Returns [`HubError`] if spawning the native file manager fails.
-pub fn reveal_in_file_manager(path: &Path) -> Result<(), HubError> {
+/// Returns [`CliError`] if spawning the native file manager fails.
+pub fn reveal_in_file_manager(path: &Path) -> Result<(), CliError> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
@@ -547,14 +547,14 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), HubError> {
 
 /// Persist or clear the custom game icon path in `.ferrix/project.ron`.
 /// # Errors
-/// Returns [`HubError`] if the project manifest does not exist or cannot be written.
+/// Returns [`CliError`] if the project manifest does not exist or cannot be written.
 pub fn set_project_icon(
     project_dir: &Path,
     icon: Option<&str>,
-) -> Result<ProjectManifest, HubError> {
+) -> Result<ProjectManifest, CliError> {
     let manifest_path = project_dir.join(".ferrix/project.ron");
     if !manifest_path.is_file() {
-        return Err(HubError::NotAProject(project_dir.to_path_buf()));
+        return Err(CliError::NotAProject(project_dir.to_path_buf()));
     }
     let mut manifest = ProjectManifest::from_ron(&fs::read_to_string(&manifest_path)?)?;
     manifest.icon = icon
@@ -567,12 +567,12 @@ pub fn set_project_icon(
 
 /// Update the pinned `engine_version` in `<project_dir>/.ferrix/project.ron` atomically.
 /// # Errors
-/// Returns [`HubError`] if the project manifest is missing or `version` is invalid.
-pub fn pin_engine_version(project_dir: &Path, version: &str) -> Result<ProjectManifest, HubError> {
+/// Returns [`CliError`] if the project manifest is missing or `version` is invalid.
+pub fn pin_engine_version(project_dir: &Path, version: &str) -> Result<ProjectManifest, CliError> {
     validate_version(version)?;
     let path = project_dir.join(".ferrix/project.ron");
     if !path.exists() {
-        return Err(HubError::NotAProject(project_dir.to_path_buf()));
+        return Err(CliError::NotAProject(project_dir.to_path_buf()));
     }
     let mut manifest = ProjectManifest::from_ron(&fs::read_to_string(&path)?)?;
     version.trim().clone_into(&mut manifest.engine_version);
@@ -634,12 +634,12 @@ pub fn discover_projects(roots: &[PathBuf]) -> Vec<DiscoveredProject> {
 
 /// Pull a sparse scene's locked assets into `project_dir` from `cache`.
 /// # Errors
-/// Returns [`HubError`] if `assets.lock` is missing/invalid or cache materialization fails.
+/// Returns [`CliError`] if `assets.lock` is missing/invalid or cache materialization fails.
 pub fn pull_project_scene(
     project_dir: &Path,
     scene_id: &str,
     cache: &AssetCache,
-) -> Result<PullReport, HubError> {
+) -> Result<PullReport, CliError> {
     let lock_path = project_dir.join("assets.lock");
     let lock = AssetLock::from_ron(&fs::read_to_string(&lock_path)?)?;
     Ok(cache.pull_scene(&lock, scene_id, project_dir)?)
@@ -647,11 +647,11 @@ pub fn pull_project_scene(
 
 /// Verify all locked assets in `project_dir` against `assets.lock`.
 /// # Errors
-/// Returns [`HubError`] if any asset is missing or fails SHA-256 verification.
+/// Returns [`CliError`] if any asset is missing or fails SHA-256 verification.
 pub fn verify_project_assets(
     project_dir: &Path,
     scene_id: Option<&str>,
-) -> Result<usize, HubError> {
+) -> Result<usize, CliError> {
     let lock_path = project_dir.join("assets.lock");
     let lock = AssetLock::from_ron(&fs::read_to_string(&lock_path)?)?;
     Ok(AssetCache::verify_workdir(&lock, project_dir, scene_id)?)
@@ -682,7 +682,7 @@ pub fn summarize_cache(cache: &AssetCache) -> CacheSummary {
     summary
 }
 
-fn validate_name(name: &str) -> Result<(), HubError> {
+fn validate_name(name: &str) -> Result<(), CliError> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed.len() > 80
@@ -690,12 +690,12 @@ fn validate_name(name: &str) -> Result<(), HubError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b' '))
     {
-        return Err(HubError::InvalidProjectName);
+        return Err(CliError::InvalidProjectName);
     }
     Ok(())
 }
 
-fn validate_version(version: &str) -> Result<(), HubError> {
+fn validate_version(version: &str) -> Result<(), CliError> {
     let trimmed = version.trim();
     if trimmed.is_empty()
         || trimmed.len() > 32
@@ -703,12 +703,12 @@ fn validate_version(version: &str) -> Result<(), HubError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
-        return Err(HubError::InvalidVersion(version.to_owned()));
+        return Err(CliError::InvalidVersion(version.to_owned()));
     }
     Ok(())
 }
 
-fn atomic_write(path: &Path, contents: &str) -> Result<(), HubError> {
+fn atomic_write(path: &Path, contents: &str) -> Result<(), CliError> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, contents)?;
     fs::rename(&tmp, path)?;

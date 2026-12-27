@@ -3,7 +3,6 @@ trigger: glob
 globs:
   - "**/manifests/**"
   - "crates/ferrix_storage/**"
-  - "crates/ferrix_hub/**"
   - "crates/ferrix_cli/**"
   - "data/saves/**"
 description: Prevents episodic spoiler leaks into core or demo depots and enforces shared Demo/Full-Game save forward compatibility.

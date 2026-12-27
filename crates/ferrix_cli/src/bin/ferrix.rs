@@ -1,7 +1,8 @@
+#![forbid(unsafe_code)]
 //! `ferrix` CLI for project creation, discovery, engine version pinning, and sparse asset sync.
 #[path = "ferrix/workflow.rs"]
 mod workflow;
-use ferrix_hub::{
+use ferrix_cli::{
     CustomExport, ExportOptions, ExportTarget, ProjectTemplate, ReleaseChannel, create_project,
     detect_blender_addon, detect_gh_auth, discover_projects, export_project, install_plugin,
     list_installed_plugins, load_updater_state, pin_engine_version,
@@ -27,7 +28,7 @@ fn usage() -> &'static str {
      ferrix sculpt create|stroke|dyntopo|remesh|unwrap|export|info --project DIR --name NAME [--shape cube|sphere|cylinder|plane] [--subdivide N] [--brush clay|flatten|pinch|grab|smooth|crease] [--center X,Y,Z] [--delta X,Y,Z] [--radius R] [--strength S] [--voxel V] [--out assets/NAME.glb] [--spawn ID] [--pos X,Y,Z] [--save]\n  \
      ferrix rig init|add-bone|auto-weight|paint-weight|export-glb|info --project DIR --name NAME [--bone NAME] [--parent IDX] [--head X,Y,Z] [--tail X,Y,Z] [--op add|subtract|replace|smooth] [--center X,Y,Z] [--radius R] [--strength S] [--value V] [--out assets/NAME_rigged.glb] [--spawn ID] [--save]\n  \
      ferrix ik solve-two-bone|solve-fabrik|key-bone|bake-glb|dope-sheet --project DIR [--name NAME] [--clip NAME] [--time T] [--target X,Y,Z] [--root X,Y,Z] [--pole X,Y,Z] [--easing step|linear|ease_in_out|bezier] [--fps N] [--out assets/NAME_anim.glb] [--spawn ID] [--save]\n  \
-     ferrix open scene|ui|code|assets|timeline|editor --project DIR [--select ID]\n  \
+     ferrix open scene --project DIR [--scene PATH] [--mute] [--upscale] [--smoke-test]\n  \
      ferrix play --project DIR [--scene PATH] [--mute] [--upscale] [--smoke-test]\n  \
      ferrix play-test --project DIR [--scene PATH] [--script FILE.json] [--pov FILE.png]\n  \
      ferrix hud query|apply|edit [--save] --project DIR\n  \
@@ -36,7 +37,7 @@ fn usage() -> &'static str {
      ferrix build --project DIR [--preset NAME] [--out NEW_DIR] [--target TARGET|custom:NAME] [--name APP] [--bundle-id ID] [--icon PATH] [--data-dir SUBDIR] [--include PATH]... [--exclude PAT]... [--meta K=V]... [--hook CMD] [--no-binary] [--debug] [--rebuild]\n  \
      ferrix cook --project DIR [--clean] [--recipe-version N] [--json]\n  \
      ferrix package|release --project DIR [--format homebrew|winget|deb|all] [--out DIR] [--version V] [--sign-dry-run] [--json]\n  \
-     ferrix install [--dir DIR] [--debug] [--with-editor]\n  \
+     ferrix install [--dir DIR] [--debug]\n  \
      ferrix doctor [--targets]\n  \
      ferrix list [root_dir]\n  \
      ferrix pin <project_dir> <engine_version>\n  \
