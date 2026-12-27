@@ -1,7 +1,7 @@
 //! Binary glTF 2.0 (`.glb`) exporter for [`BMesh`] procedural geometry.
 //!
 //! Produces standard glTF 2.0 binary files readable by `ferrix_render::scene::MeshAsset`,
-//! `ferrix_editor`, `horror_kit`, and external 3D tools.
+//! `horror_kit`, and external 3D tools.
 
 use crate::{
     BMesh,

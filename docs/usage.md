@@ -1,6 +1,6 @@
 # How to Use Ferrix
 
-This guide walks through installing the `ferrix` CLI, creating and editing projects, using the GPUI visual editor, automating scenes via MCP, authoring 3D assets in-engine, and building/packaging releases.
+This guide walks through installing the `ferrix` CLI, creating and editing projects, previewing scenes in Play Mode and Blender 5.0, automating scenes via MCP, authoring 3D assets in-engine, and building/packaging releases.
 
 ---
 
@@ -8,10 +8,10 @@ This guide walks through installing the `ferrix` CLI, creating and editing proje
 
 1. [Prerequisites & Installation](#1-prerequisites--installation)
 2. [Creating & Running a Project](#2-creating--running-a-project)
-3. [Using the Visual Editor (`ferrix_editor`)](#3-using-the-visual-editor-ferrix_editor)
+3. [Play Mode, Offscreen Render, Play-Testing & Blender 5.0](#3-play-mode-offscreen-render-play-testing--blender-50)
 4. [CLI & AI-Native MCP Authoring](#4-cli--ai-native-mcp-authoring)
 5. [In-Engine 3D DCC: Meshes, Sculpting, Rigging, IK & Terrain](#5-in-engine-3d-dcc-meshes-sculpting-rigging-ik--terrain)
-6. [Materials, Animation Curves & UI Canvas](#6-materials-animation-curves--ui-canvas)
+6. [Materials, Animation Curves & Runtime HUD](#6-materials-animation-curves--runtime-hud)
 7. [Gameplay Runtime Systems](#7-gameplay-runtime-systems)
 8. [Incremental Cooking, Export Presets & Release Packaging](#8-incremental-cooking-export-presets--release-packaging)
 9. [Standalone Renderer, Upscalers & Benchmarks](#9-standalone-renderer-upscalers--benchmarks)
@@ -22,9 +22,7 @@ This guide walks through installing the `ferrix` CLI, creating and editing proje
 
 ### Toolchains & System Dependencies
 
-- **Rust**:
-  - Runtime & CLI crates support **Rust 1.87+** (`edition = "2024"`).
-  - The opt-in GPUI editor (`ferrix_editor --features editor`) and Hub launcher (`ferrix_hub --features hub`) use current stable Rust (configured via `rust-toolchain.toml`).
+- **Rust**: The entire workspace builds and passes tests on **Rust 1.87+** (`edition = "2024"`) with `#![forbid(unsafe_code)]` (configured via `rust-toolchain.toml`).
 - **Linux**: ALSA and udev development headers are required for audio and gamepad crates:
   ```sh
   sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config
@@ -37,13 +35,13 @@ This guide walks through installing the `ferrix` CLI, creating and editing proje
 Build the CLI from the repository root:
 
 ```sh
-cargo build --locked -p ferrix_hub --bin ferrix
+cargo build --locked -p ferrix_cli --bin ferrix
 ```
 
-Optionally install standalone binaries (`ferrix`, `ferrix_mcp`, `horror_kit`, and optionally `ferrix_editor`) so commands run directly without Cargo overhead:
+Optionally install standalone binaries (`ferrix`, `ferrix_mcp`, and `horror_kit`) so commands run directly without Cargo overhead:
 
 ```sh
-target/debug/ferrix install --dir ~/.local/bin --with-editor
+target/debug/ferrix install --dir ~/.local/bin
 ferrix doctor            # verify standalone binaries vs Cargo fallback
 ferrix doctor --targets  # inspect installed cross-compilation targets & linkers
 ```
@@ -86,47 +84,46 @@ Pass `--scene path/to/level.ron` to any scene/play command to target a non-defau
 
 ---
 
-## 3. Using the Visual Editor (`ferrix_editor`)
+## 3. Play Mode, Offscreen Render, Play-Testing & Blender 5.0
 
-Open either the full editor or a focused single-purpose window that live-reloads changes from disk:
+Ferrix pairs direct 120 Hz runtime preview and headless verification with **Blender 5.0** spatial authoring:
 
-```sh
-ferrix open editor   --project MyGame             # full layout (Scene | UI | Materials | Code + bottom dock)
-ferrix open scene    --project MyGame --select 2  # compact 3D viewport with gizmos
-ferrix open ui       --project MyGame             # Figma-style visual UI Canvas
-ferrix open code     --project MyGame             # multi-tab .fx script editor
-ferrix open assets   --project MyGame             # res:// asset browser
-ferrix open timeline --project MyGame             # animation dope sheet & curve editor
-```
-
-Or run the editor directly on the bundled sandbox:
+### Windowed Play Mode (`ferrix play` / `ferrix open scene`)
 
 ```sh
-cargo run --release --locked -p ferrix_editor --features editor
+# Launch windowed 120 Hz Play Mode with live disk hot-reload for scenes, HUD, and .fx scripts
+ferrix play       --project MyGame --mute
+ferrix open scene --project MyGame --scene scenes/main.ron --upscale --mute
 ```
 
-### 3D Viewport Controls
+`ferrix open scene` launches the same lightweight `horror_kit` Play Mode runtime (the legacy GPUI desktop editor views were retired in Phase 1).
 
-| Input | Action |
-| --- | --- |
-| **Middle-drag** | Orbit camera |
-| **Shift + Middle-drag** | Pan camera |
-| **Scroll** | Zoom |
-| **Left-click** | Select entity |
-| **F** | Frame selected entity |
-| **W / E / R** | Move / Rotate / Scale UE5-style 3D gizmos |
-| **Ctrl/Cmd + `~`** | Toggle World / Local transform space |
-| **Hold Ctrl/Cmd** (while dragging) | Grid snap (`0.25` units / `15°` / `0.25×`) |
-| **Escape** or **Right-click** | Cancel active gizmo drag (restores original transform) |
-| **Ctrl/Cmd + Z** / **Shift+Z** | Undo / Redo |
-| **Ctrl/Cmd + S** | Save scene |
-| **Tab** | Toggle side panels |
-| **Space** | Play / pause viewport preview |
+### Offscreen PBR Render & Headless 120 Hz Play-Testing
 
-### Workspace & Shader Hot Reload
+```sh
+# Capture full PBR + GLB + lighting + HUD offscreen to PNG
+ferrix scene render --project MyGame --out preview.png --focus 2
 
-- Edit `.ferrix/editor.toml` or `.ferrix/editor.ron` to customize docks, toolbar visibility, theme, or keymaps live.
-- Edit `.ferrix/viewport.wgsl` to live-recompile custom viewport shaders; invalid edits retain the last working pipeline and deleting overrides restores defaults.
+# Run scripted headless 120 Hz gameplay assertions with first-person POV capture
+ferrix play-test --project MyGame --script play.json --pov pov.png
+```
+
+### Blender 5.0 Spatial Authoring (`tools/blender`)
+
+Use Blender 5.0 as the primary 3D modeling, rigging, and level-layout tool:
+
+```sh
+# Check Blender add-on installation status
+ferrix blender status
+
+# Package the Blender 5.0 MCP add-on into target/ferrix_blender.zip
+python3 -B tools/blender/package.py
+
+# Live-cook and preview a .blend asset in the standalone renderer
+cargo run --release --locked -p cube --features blend -- --watch-blend assets/hero.blend
+```
+
+See [blender-addon-spec.md](blender-addon-spec.md) and [verification.md](verification.md#m35-blender-mcp-add-on) for full Blender 5.0 MCP setup and live-reload workflows.
 
 ---
 
@@ -236,7 +233,7 @@ At runtime, `ferrix_terrain::TerrainPager` + `ferrix_render::terrain_paging::Ter
 
 ---
 
-## 6. Materials, Animation Curves & UI Canvas
+## 6. Materials, Animation Curves & Runtime HUD
 
 ### Multi-Texture & Normal-Map PBR Materials
 
@@ -248,7 +245,7 @@ ferrix material compile --project MyGame --name brick
 ferrix material list --project MyGame
 ```
 
-In the editor's **Materials** tab, wire `TextureSample` (albedo/normal/roughness/metallic) and `NormalMap` nodes into `PbrSurface` for live GPU shader hot-swapping in the 3D viewport, or assign `.mat.ron` files directly per entity via the `ferrix.material` component slot.
+Wire `TextureSample` (albedo/normal/roughness/metallic) and `NormalMap` nodes into `PbrSurface` in `.mat.ron` files (or via MCP `material_create`), and bind `.mat.ron` slots per entity with the `ferrix.material` component for TBN normal perturbation in `SceneRenderer`.
 
 ### Multi-Track Animation Curves & Easing Presets
 
@@ -259,14 +256,11 @@ ferrix anim key      --project MyGame --id 2 --target 2 --prop translation --tim
 ferrix anim sample   --project MyGame --id 2 --time 0.5
 ```
 
-In the editor's **Timeline** dock:
-- Toggle **Overlay** (`O`) to inspect and edit multiple tracks simultaneously with distinct colors and active-track highlight.
-- Use per-track **V / S / M** (visible / solo / mute) toggles and **Shift+Click** multi-selection.
-- Apply reusable Bézier easing presets (`Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `Overshoot`, `BounceBack`, `Snappy`, `Step`) via one-click pills or keys `1`–`8`, with full undo/redo.
+`ferrix_anim::curves` provides 8 reusable Bézier easing presets (`Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `Overshoot`, `BounceBack`, `Snappy`, `Step`) and multi-track curve batch helpers usable from CLI (`ferrix anim`), MCP (`anim_edit`), and Rust.
 
-### UI Canvas, Localization & Accessibility (`ferrix_ui`)
+### Runtime HUD, Localization & Accessibility (`ferrix_ui`)
 
-- **Visual Canvas**: Drag/resize flexbox widgets on an 8px snapping grid with margin anchors, `%`/`px` constraints, component variants, and atomic `.ferrix/hud.ron` + `.ferrix/hud.json` sync.
+- **Declarative HUD (`ferrix hud` & MCP `hud_apply_tx`)**: Inspect and update flexbox `UiTree` widgets (`Label`, `Button`, `Slider`, `Menu`, panels) via `ferrix hud query`, `ferrix hud edit`, or `ferrix hud apply`, atomically synchronizing `.ferrix/hud.ron` and `.ferrix/hud.json` for live Play Mode reload.
 - **Localization (`ferrix_ui::l10n`)**: Define `LocalizationCatalog` / `StringTable` assets in RON or JSON with BCP-47 fallback chains (`es-MX -> es -> en`), `{name}` placeholder interpolation, `one`/`other` pluralization, and `text_key` bindings on `UiNode`.
 - **Accessibility (`ferrix_ui::a11y`)**: Configure `A11ySettings` for `0.75..=2.5` UI scaling, WCAG 2.1 contrast checking and AAA high-contrast remapping, semantic `A11yRole` labels, and `FocusManager` Tab / Shift+Tab / directional keyboard traversal that repaints SDF focus rings without re-solving layout.
 
@@ -275,7 +269,7 @@ In the editor's **Timeline** dock:
 ## 7. Gameplay Runtime Systems
 
 - **ECS & Deterministic RON Scenes (`ferrix_core`, `ferrix_scene`)**: Archetype ECS with 64-bit generational handles, `FixedClock` simulation independent of render FPS, double-buffered thread-local scratch arenas (`with_frame`), and byte-identical RON serialization keyed by stable `SceneId`.
-- **Scripting (`ferrix_script`)**: Godot-style `.fx` Rhai scripts with `_ready` / `_process` callbacks and editor LSP completions, diagnostics, hover, and symbols.
+- **Scripting (`ferrix_script`)**: Godot-style `.fx` Rhai scripts with `_ready` / `_process` callbacks and built-in LSP completions, diagnostics, hover, and symbols (`ferrix_script::lsp`).
 - **Physics (`ferrix_physics`)**: 120 Hz Rapier 3D rigid bodies (`ferrix.body`), joints (`ferrix.joint`), raycasts, sensors, and upright capsule character control.
 - **Spatial Audio (`ferrix_audio`)**: Kira/CPAL spatial emitters (`ferrix.audio`), oriented reverb zones (`ferrix.reverb`), and grounded footsteps with silent headless fallback (`--mute`).
 - **Navigation & Input (`ferrix_nav`, `ferrix_input`)**: Headless NavMesh baking, A* pathfinding, funnel string-pulling (`ferrix.nav_agent`), and `gilrs` gamepad action mapping.

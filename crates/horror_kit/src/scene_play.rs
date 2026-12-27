@@ -1,6 +1,6 @@
-//! Live 1:1 scene player that loads a Ferrix project's `.ferrix/sandbox.ron`,
+//! Live 1:1 scene player that loads a Ferrix project scene,
 //! runs 120 Hz fixed-timestep player movement & entity scripts, and renders with
-//! `ferrix_render::scene::SceneRenderer` so Play Mode matches the Editor 1:1.
+//! `ferrix_render::scene::SceneRenderer`.
 
 use ferrix_anim::{AnimationPlayer, TrackOverrides};
 use ferrix_core::prelude::{
@@ -25,7 +25,7 @@ use std::{
 #[derive(Serialize, Deserialize)]
 struct Velocity(Vec3);
 
-/// Procedural mesh shape matching `ferrix_editor::MeshShape`.
+/// Procedural mesh shape matching `ferrix_scene::MeshShape` / `SceneRenderer` primitives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MeshShape {
     #[default]
@@ -855,7 +855,7 @@ impl LiveScene {
         }
     }
 
-    /// Encode the live scene into `renderer` with identical visuals to `ferrix_editor`.
+    /// Encode the live scene into `renderer` via `ferrix_render::scene::SceneRenderer`.
     #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     pub fn encode(
         &mut self,

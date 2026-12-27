@@ -2,19 +2,17 @@
 
 # Ferrix
 
-**A genre-agnostic Rust game engine with an archetype ECS, native `wgpu` PBR/meshlet renderer, GPUI visual editor, in-engine 3D DCC tools, and an AI-native MCP & CLI workflow.**
+**A genre-agnostic Rust game engine with an archetype ECS, native `wgpu` PBR/meshlet renderer, headless 3D DCC & Blender 5.0 pipeline, and an AI-native MCP & CLI workflow.**
 
 [![CI](https://github.com/Jonathen-Colon/Ferrix/actions/workflows/ci.yml/badge.svg)](https://github.com/Jonathen-Colon/Ferrix/actions/workflows/ci.yml)
 [![Status: Early Pre-Alpha](https://img.shields.io/badge/status-very%20early%20%2F%20pre--alpha-yellow.svg)](#platform--verification-status)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust MSRV: 1.87+](https://img.shields.io/badge/rust-1.87%2B-orange.svg)](Cargo.toml)
 
-![Ferrix GPUI visual editor showing the lit 3D viewport, hierarchy, and inspector](docs/images/editor.png)
-
 </div>
 
 > [!WARNING]
-> **Very Early / Pre-Alpha Software:** Ferrix is in active, early-stage development. APIs, scene/asset schemas, CLI flags, and editor workflows are experimental and will change frequently without notice. It is not yet ready for production games—expect rough edges, breaking changes, and incomplete platform coverage.
+> **Very Early / Pre-Alpha Software:** Ferrix is in active, early-stage development. APIs, scene/asset schemas, CLI flags, and authoring workflows are experimental and will change frequently without notice. It is not yet ready for production games—expect rough edges, breaking changes, and incomplete platform coverage.
 
 ---
 
@@ -22,9 +20,9 @@
 
 Ferrix is built around three core design principles:
 
-1. **Performance & strict runtime isolation**: All runtime crates enforce `#![forbid(unsafe_code)]`, target Rust 1.87+, decouple rendering from fixed-step simulation (no 60 FPS render cap), and keep `gpui`, editor UI, hub tooling, and MCP servers completely out of shipped game binaries.
+1. **Performance, safety & strict runtime isolation**: The entire core, runtime, and CLI workspace enforces `#![forbid(unsafe_code)]` on **Rust 1.87+**, carries zero GPUI editor or desktop hub dependencies, decouples rendering from fixed-step simulation (no 60 FPS render cap), and keeps CLI tooling and MCP servers completely out of shipped game binaries.
 2. **Agent-native & scriptable first**: Every authoring action — scene/prefab edits, HUD layout, PBR material graphs, keyframe curves, procedural meshes, sculpting, rigging, IK baking, terrain, cooking, and headless 120 Hz play-testing — is available via both the `ferrix` CLI and an embedded stdio MCP server (`ferrix mcp`) with deterministic RON serialization and stable `SceneId`s.
-3. **Full visual studio in Rust**: When you want interactive tools, `ferrix_editor` provides a native GPUI desktop shell (with zero-copy macOS `IOSurface` Metal viewport sharing at `<0.2 ms` exchange latency), UE5-style 3D gizmos, a Figma-style UI Canvas, a node-based PBR Material Graph with live WGSL preview, a multi-track Bézier Timeline, and a built-in `.fx` Code Editor.
+3. **Blender 5.0 spatial authoring + lightweight runtime preview**: Rather than maintaining a redundant desktop GUI editor, Ferrix pairs Blender 5.0 (`tools/blender/ferrix_blender`) with direct 120 Hz Play Mode (`ferrix play` / `ferrix open scene`), offscreen PBR rendering (`ferrix scene render`), and headless 120 Hz play-testing (`ferrix play-test`).
 
 ---
 
@@ -46,11 +44,11 @@ Ferrix is built around three core design principles:
 ### 1. Build the CLI & Create a Project
 
 ```sh
-cargo build --locked -p ferrix_hub --bin ferrix
+cargo build --locked -p ferrix_cli --bin ferrix
 fx=target/debug/ferrix
 
-# Optional: install standalone companion binaries for zero Cargo overhead
-"$fx" install --dir ~/.local/bin --with-editor
+# Optional: install standalone companion binaries (ferrix, ferrix_mcp, horror_kit)
+"$fx" install --dir ~/.local/bin
 "$fx" doctor
 
 # Scaffold, inspect, edit, validate, and build a new project
@@ -62,19 +60,21 @@ fx=target/debug/ferrix
 "$fx" build --project MyGame --preset dev
 ```
 
-### 2. Open the Editor or Focused Windows
+### 2. Play Mode, Offscreen Render, Play-Testing & MCP
 
 ```sh
-# Full visual editor on your project (or run directly on the bundled sandbox)
-"$fx" open editor --project MyGame
-cargo run --release --locked -p ferrix_editor --features editor
+# Launch windowed 120 Hz Play Mode with live disk reload
+"$fx" play       --project MyGame --mute
+"$fx" open scene --project MyGame --mute
 
-# Compact focused views with live disk reload
-"$fx" open scene    --project MyGame --select 2
-"$fx" open ui       --project MyGame
-"$fx" open timeline --project MyGame
-"$fx" open code     --project MyGame
-"$fx" play          --project MyGame --mute
+# Render full PBR + GLB + lighting + HUD offscreen to PNG
+"$fx" scene render --project MyGame --out preview.png --focus 2
+
+# Run headless 120 Hz gameplay assertions with POV capture
+"$fx" play-test --project MyGame --pov pov.png
+
+# Start the persistent stdio MCP server for AI agents
+"$fx" mcp --project MyGame
 ```
 
 ### 3. Run the Standalone Renderer & Showcase
@@ -151,7 +151,7 @@ fn main() -> Result<(), SceneError> {
 | **Rendering & UI** | [`ferrix_render`](crates/ferrix_render), [`ferrix_ui`](crates/ferrix_ui), [`ferrix_terrain`](crates/ferrix_terrain) |
 | **Gameplay Runtime** | [`ferrix_physics`](crates/ferrix_physics), [`ferrix_audio`](crates/ferrix_audio), [`ferrix_anim`](crates/ferrix_anim), [`ferrix_nav`](crates/ferrix_nav), [`ferrix_input`](crates/ferrix_input), [`ferrix_script`](crates/ferrix_script), [`ferrix_net`](crates/ferrix_net), [`ferrix_plugin`](crates/ferrix_plugin), [`horror_kit`](crates/horror_kit) |
 | **In-Engine DCC** | [`ferrix_bmesh`](crates/ferrix_bmesh) |
-| **Editor, Hub & MCP** | [`ferrix_editor`](crates/ferrix_editor) *(opt-in GPUI)*, [`ferrix_hub`](crates/ferrix_hub) *(CLI + opt-in GPUI launcher)*, [`ferrix_mcp`](crates/ferrix_mcp) |
+| **CLI & MCP** | [`ferrix_cli`](crates/ferrix_cli), [`ferrix_mcp`](crates/ferrix_mcp) |
 | **Examples** | [`sandbox`](examples/sandbox), [`cube`](examples/cube), [`showcase`](examples/showcase) |
 
 ---
@@ -160,9 +160,9 @@ fn main() -> Result<(), SceneError> {
 
 | Platform / Path | Status |
 | --- | --- |
-| **macOS Apple Silicon (Metal)** | Fully verified: headless workspace (Rust 1.87 + stable), `ferrix_editor` zero-copy `IOSurface`, GPU tests, Play Mode, `MetalFX` spatial/temporal upscaling, and recorded release benchmarks ([docs/benchmarks.md](docs/benchmarks.md)) |
-| **Linux (`x86_64` & `aarch64`)** | CI-verified workspace tests (Rust 1.87 + stable), Clippy, AddressSanitizer, and runtime dependency isolation; Vulkan/DMA-BUF native editor bridge falls back to portable transfer |
-| **Windows (`x86_64` & `aarch64`)** | CI-verified workspace tests (Rust 1.87 + stable); `cube` WGL and ANGLE/D3D11 fallbacks verified; native DX12 editor bridge and live DLSS/FSR hardware runs remain untested |
+| **macOS Apple Silicon (Metal)** | Fully verified: full workspace (Rust 1.87 + stable), GPU tests, Play Mode, `MetalFX` spatial/temporal upscaling, and recorded release benchmarks ([docs/benchmarks.md](docs/benchmarks.md)) |
+| **Linux (`x86_64` & `aarch64`)** | CI-verified full workspace tests (Rust 1.87 + stable), Clippy, AddressSanitizer, and zero-GPUI / runtime dependency isolation |
+| **Windows (`x86_64` & `aarch64`)** | CI-verified full workspace tests (Rust 1.87 + stable); `cube` WGL and ANGLE/D3D11 fallbacks verified; live DLSS/FSR hardware runs remain untested |
 | **Mobile (iOS / Android)** | Deterministic bundle layouts & manifests implemented; on-device SDK builds and thermal profiling remain to be verified |
 
 ---
@@ -175,12 +175,6 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 RUSTFLAGS="-Dwarnings" cargo +1.87.0 test --workspace --locked
 cargo run -p sandbox
-
-# Editor & Hub (requires stable toolchain)
-cargo clippy -p ferrix_editor --all-targets --features editor --locked -- -D warnings
-cargo test   -p ferrix_editor --features editor --locked
-cargo clippy -p ferrix_hub    --all-targets --features hub    --locked -- -D warnings
-cargo test   -p ferrix_hub    --features hub    --locked
 ```
 
 ---

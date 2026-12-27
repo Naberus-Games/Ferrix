@@ -460,7 +460,7 @@ impl Heightfield {
         mesh
     }
 
-    /// Bake this heightfield into a standard `.glb` file readable by `ferrix_editor` and `horror_kit`.
+    /// Bake this heightfield into a standard `.glb` file readable by `ferrix_render::scene::MeshAsset` and `horror_kit`.
     ///
     /// # Errors
     /// Returns GLB encoding or filesystem errors.

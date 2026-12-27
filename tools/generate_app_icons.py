@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Generate crisp multi-platform app icons (.png, .icns, .ico) for Ferrix apps.
+"""Generate crisp multi-platform app icons (.png, .icns, .ico) for Ferrix games.
 
-Each app has a distinct silhouette so icons remain unmistakable even under macOS
-monochrome / tinted icon themes:
-  - ferrix_editor: Faceted 3D isometric cube with a forged 'F' front emblem (Studio / 3D Editor)
-  - ferrix_hub:    2x2 modular workspace grid with active forge tile & launch '+' (Project Hub)
-  - ferrix_game:   Chamfered hexagonal shield crest with a forged Play prism (Default Game)
+The default game icon uses a distinct silhouette so it remains unmistakable even under
+macOS monochrome / tinted icon themes:
+  - ferrix_game: Chamfered hexagonal shield crest with a forged Play prism (Default Game)
 
 Uses only Python stdlib (math, struct, zlib) plus macOS `sips`/`iconutil` when available.
 """
@@ -111,103 +109,7 @@ def mix_rgb(
 # between dark facet (0.0), mid tone (0.55), and bright highlight (1.0).
 # ---------------------------------------------------------------------------
 
-# 1. FERRIX EDITOR: Isometric 3D Forge Cube with clean architectural 'F' right face
-EDITOR_TOP_FACE = [
-    (0.0, -0.66),
-    (0.58, -0.34),
-    (0.0, -0.02),
-    (-0.58, -0.34),
-]
-EDITOR_LEFT_FACE = [
-    (-0.58, -0.25),
-    (-0.05, 0.04),
-    (-0.05, 0.66),
-    (-0.58, 0.36),
-]
-# Crisp viewport diamond inset on the top face
-EDITOR_TOP_INSET = [
-    (0.0, -0.49),
-    (0.30, -0.34),
-    (0.0, -0.19),
-    (-0.30, -0.34),
-]
-
-
-def _iso_right(s: float, t: float) -> tuple[float, float]:
-    # Map local right-face coordinates (s: 0..1 left->right, t: 0..1 top->bottom)
-    # onto the isometric plane matching EDITOR_TOP_FACE and EDITOR_LEFT_FACE.
-    ox, oy = 0.05, 0.04
-    rx, ry = 0.53, -0.29
-    dx, dy = 0.0, 0.62
-    return (ox + s * rx + t * dx, oy + s * ry + t * dy)
-
-
-def _iso_right_rect(s0: float, t0: float, s1: float, t1: float) -> list[tuple[float, float]]:
-    return [
-        _iso_right(s0, t0),
-        _iso_right(s1, t0),
-        _iso_right(s1, t1),
-        _iso_right(s0, t1),
-    ]
-
-
-# Clean, well-proportioned uppercase 'F' projected cleanly onto the isometric right face
-EDITOR_F_STEM = _iso_right_rect(0.0, 0.0, 0.32, 1.0)
-EDITOR_F_TOP = _iso_right_rect(0.0, 0.0, 1.0, 0.24)
-EDITOR_F_MID = _iso_right_rect(0.0, 0.40, 0.80, 0.62)
-
-
-def sample_editor(u: float, v: float) -> tuple[float, float]:
-    # Bright top diamond facet with subtle recessed inner viewport diamond
-    if point_in_poly(u, v, EDITOR_TOP_FACE):
-        if point_in_poly(u, v, EDITOR_TOP_INSET):
-            return (0.35, 0.35)
-        return (1.0, 0.98)
-    # Left solid structural face with subtle vertical forge rib
-    if point_in_poly(u, v, EDITOR_LEFT_FACE):
-        rib = 0.08 if -0.36 < u < -0.24 else 0.0
-        return (1.0, 0.42 + rib)
-    # Right face formed directly by a crisp, open architectural 'F'
-    if (
-        point_in_poly(u, v, EDITOR_F_STEM)
-        or point_in_poly(u, v, EDITOR_F_TOP)
-        or point_in_poly(u, v, EDITOR_F_MID)
-    ):
-        return (1.0, 0.80)
-    return (0.0, 0.0)
-
-
-# 2. FERRIX HUB: 2x2 Modular Project Grid (3 distinct tiles + launch '+' tile)
-def sample_hub(u: float, v: float) -> tuple[float, float]:
-    # Four rounded project tiles at (+/- 0.31, +/- 0.31), half-size 0.24, radius 0.085
-    # Top-left: Hero highlighted solid tile with inner diamond notch
-    d_tl = sd_rounded_box(u + 0.31, v + 0.31, 0.24, 0.24, 0.085)
-    if d_tl <= 0.0:
-        inner = abs(u + 0.31) + abs(v + 0.31)
-        if inner < 0.095:
-            return (0.0, 0.0)
-        return (1.0, 0.96)
-
-    # Top-right: Solid secondary project tile
-    d_tr = sd_rounded_box(u - 0.31, v + 0.31, 0.24, 0.24, 0.085)
-    if d_tr <= 0.0:
-        return (1.0, 0.62)
-
-    # Bottom-left: Outlined project card frame (distinct hollow tile)
-    d_bl = sd_rounded_box(u + 0.31, v - 0.31, 0.24, 0.24, 0.085)
-    if -0.075 <= d_bl <= 0.0:
-        return (1.0, 0.72)
-
-    # Bottom-right: Crisp '+' launcher/new-project emblem (no box border, pure silhouette contrast)
-    bar_h = sd_rounded_box(u - 0.31, v - 0.31, 0.21, 0.062, 0.03)
-    bar_v = sd_rounded_box(u - 0.31, v - 0.31, 0.062, 0.21, 0.03)
-    if min(bar_h, bar_v) <= 0.0:
-        return (1.0, 0.92)
-
-    return (0.0, 0.0)
-
-
-# 3. FERRIX GAME: Faceted Hexagonal Shield Ring + Forged Split Play Prism
+# FERRIX GAME: Faceted Hexagonal Shield Ring + Forged Split Play Prism
 GAME_PLAY_TOP = [
     (-0.18, -0.34),
     (0.37, 0.0),
@@ -237,22 +139,6 @@ def sample_game(u: float, v: float) -> tuple[float, float]:
 
 
 VARIANTS = [
-    (
-        "ferrix_editor",
-        sample_editor,
-        (125, 211, 252),  # highlight sky
-        (37, 99, 235),  # deep cobalt
-        (20, 26, 40),  # bg top
-        (10, 13, 20),  # bg bot
-    ),
-    (
-        "ferrix_hub",
-        sample_hub,
-        (196, 181, 253),  # highlight lavender
-        (109, 40, 217),  # deep violet
-        (26, 20, 42),  # bg top
-        (12, 10, 22),  # bg bot
-    ),
     (
         "ferrix_game",
         sample_game,

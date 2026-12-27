@@ -66,7 +66,7 @@ A [full-screen pass](../crates/ferrix_render/src/visibility.wgsl) reconstructs
 perspective-correct positions from the visible triangle and applies the
 shared cube and grid materials. Only the GPU test reads back pixels.
 This preview requires three storage buffers per shader stage. Use the default
-4× MSAA path on downlevel OpenGL. The editor also retains that path.
+4× MSAA path on downlevel OpenGL.
 GPU LOD selection, culling and general scene submission remain future work.
 
 ## Ground lighting preview (M2.3)
@@ -110,7 +110,7 @@ Both flags render at two thirds of each output dimension, rounded up.
 uses one bilinear sample. Omit both for native rendering. All three cube
 modes support either filter. The camera uses the display aspect ratio.
 Scene rendering and reconstruction share one submission. Draw overlays
-after reconstruction at display resolution. The editor remains native.
+after reconstruction at display resolution.
 
 The [backend interface](../crates/ferrix_render/src/upscale.rs) accepts
 host-provided implementations. Selection requests MetalFX on Metal,
@@ -136,8 +136,8 @@ reprojects history, rejects inconsistent depth and attenuates history reuse on
 lighting changes. Two RGBA16Float history textures use 16 bytes
 per display pixel combined, and the motion plus packed bounds attachments use
 another 24 bytes per render pixel. Per-frame uniform buffers rotate across
-three slots to avoid write-after-read stalls between frames in flight. The
-editor and other preview modes skip these targets.
+three slots to avoid write-after-read stalls between frames in flight. Other
+preview modes skip these targets.
 
 For a custom host, construct `VisibilityRenderer::new_temporal` and
 `upscale::Temporal::new` with matching input sizes. Supply an unjittered
@@ -527,8 +527,8 @@ requests and scene invariants before committing changes.
 
 Each process owns an independent sandbox world loaded from
 `.ferrix/sandbox.ron` or the bundled starter and cube prefab. Embedders can
-use `ferrix_mcp::Server::open` and `execute` directly. The GPUI editor reads
-saved changes on startup. Avoid simultaneous writers. Save checks for
+use `ferrix_mcp::Server::open` and `execute` directly. Play Mode reads
+saved changes on startup and hot-reloads on disk edits. Avoid simultaneous writers. Save checks for
 external changes before atomic replacement, without locking other processes.
 
 Start with `ecs_query` and pass the returned revision to each mutation.
@@ -556,29 +556,14 @@ normalized XYZW rotation and scale. The session supports 4096 entities and
 nonblank names up to 256 UTF-8 bytes. Reload resets the tick counter.
 Undo changes memory only, so save explicitly to persist a reversal.
 
-## M4.2 Declarative editor UI and live WGSL hot reload
+## M4.2 Live WGSL shader replacement (GPUI editor UI retired in Phase 1)
 
-The GPUI editor watches `.ferrix/` on a background thread for declarative
-workspace configuration and viewport shader overrides without blocking the
-frame loop.
-
-- **Workspace layout, palette and shortcuts**: place either
-  `.ferrix/editor.toml` or `.ferrix/editor.ron` (see
-  `crates/ferrix_editor/editor.toml` for the default schema). Partial files
-  merge over defaults. Invalid dimensions, out-of-range 24-bit RGB colors,
-  unknown fields, or invalid/duplicate shortcuts are rejected as a unit while
-  preserving the last valid workspace. Deleting the file restores defaults.
-- **Live WGSL viewport shader**: place `.ferrix/viewport.wgsl` containing
-  `vertex` and `fragment` entry points against the fixed `@group(0) @binding(0)`
-  uniform matrix binding. Compilation and wgpu validation run off the UI and
-  render threads. Invalid WGSL or incompatible bindings are rejected and keep
-  the current pipeline active; deleting `.ferrix/viewport.wgsl` restores the
-  built-in shader.
-
-Verify the editor workspace tests and GPU shader replacement/recovery test:
+The GPUI workspace hot-reload shell in `ferrix_editor` (`.ferrix/editor.toml`)
+was retired in Phase 1. Runtime WGSL shader compilation and recovery
+(`CubeProgram::compile` in `ferrix_render`) remain intact and verified via the
+`cube` GPU test:
 
 ```sh
-cargo test --locked -p ferrix_editor --features editor
 cargo test --release --locked -p cube --test gpu -- --ignored viewport_shader_replacement_and_recovery
 ```
 
@@ -607,25 +592,12 @@ cargo test --locked -p ferrix_ui
 cargo test --release --locked -p cube --test gpu -- --ignored ui_renders_crisp_post_upscale_at_native_resolution
 ```
 
-## M4.4 Figma-style visual UI canvas (`ferrix_editor`)
+## M4.4 Visual UI canvas (GPUI canvas retired in Phase 1)
 
-Switch the editor viewport header from **3D** to **UI Canvas** to visually edit
-`ferrix_ui::UiTree` layouts on an interactive 640×360 artboard:
-
-- **Direct manipulation & grid snapping**: drag any node body to reposition or
-  drag any of the 8 corner/edge handles to resize, snapping to an 8px grid
-  (hold Ctrl/Cmd while dragging to invert snapping, right-click or Escape to
-  cancel).
-- **Margin anchors & constraint-based sizing**: toggle horizontal (`Left`,
-  `Right`, `Stretch`) and vertical (`Top`, `Bottom`, `Stretch`) margin anchors
-  with live parent-edge guide lines, switch Width/Height between fixed `px` and
-  parent `%` constraints without jumping visual bounds, adjust corner radius,
-  toggle child clipping, and add/delete panels with full undo/redo.
-- **Direct RON / JSON synchronization**: **Sync RON/JSON** (or `Ctrl/Cmd+S` in
-  UI Canvas mode) atomically writes `.ferrix/hud.ron` and `.ferrix/hud.json`.
-  The background workspace watcher hot-reloads external edits to either file
-  without blocking the frame loop, rejecting malformed trees while preserving
-  the active canvas.
+The GPUI visual UI canvas in `ferrix_editor` was retired in Phase 1. Declarative
+HUD layouts (`.ferrix/hud.ron` and `.ferrix/hud.json`) remain authored and
+validated through `ferrix hud query|edit|apply` and MCP `hud_apply_tx`, backed
+by `ferrix_ui::UiTree` and `LayoutEngine`.
 
 ## M5.1 Sub-10 GB storage pipeline & `assets.lock` (`ferrix_storage`)
 
@@ -651,11 +623,11 @@ cargo test --locked -p ferrix_storage
 cargo run --release --locked -p ferrix_storage -- bench-pack
 ```
 
-## M5.2 Ferrix Hub launcher & CLI (`ferrix_hub`)
+## M5.2 Ferrix CLI (`ferrix_cli`)
 
-`crates/ferrix_hub` provides both a headless `ferrix` CLI (Rust 1.87+,
-`unsafe_code = "forbid"`, zero `gpui` deps) and an opt-in GPUI 0.3.0 desktop
-launcher (`--features hub`):
+`crates/ferrix_cli` (renamed from `ferrix_hub` in Phase 1 after retiring the
+opt-in GPUI desktop launcher) provides the headless `ferrix` CLI (Rust 1.87+,
+`#![forbid(unsafe_code)]`, zero `gpui` deps):
 
 - Project scaffolding (`ferrix new`), local workspace discovery (`ferrix list`),
   and atomic `.ferrix/project.ron` engine version pinning (`ferrix pin`).
@@ -663,20 +635,20 @@ launcher (`--features hub`):
   (`ferrix assets pull --project <dir> --scene <id>`, `ferrix assets verify`,
   `ferrix cache status`).
 - Non-secret GitHub CLI (`gh`) auth detection and Blender AI MCP Add-on
-  detection/installation.
-- Desktop launcher with Projects, Asset Cache, and Toolchains & MCP tabs,
-  editor launch, and `--smoke-test`:
+  detection/installation (`ferrix blender status`).
+- Standalone companion binary installation and health checks (`ferrix install`,
+  `ferrix doctor`).
 
 ```sh
-cargo test --locked -p ferrix_hub
-cargo run --release --locked -p ferrix_hub --features hub --bin ferrix_hub
+cargo test --locked -p ferrix_cli
+cargo run --locked -p ferrix_cli --bin ferrix -- doctor
 ```
 
 ## M5.3 Horror vertical slice (`horror_kit`)
 
 `crates/horror_kit` is a standalone vertical-slice game crate built strictly on
 `ferrix_core`, `ferrix_render`, and `ferrix_ui` with zero `gpui`,
-`ferrix_editor`, `ferrix_mcp`, or `ferrix_hub` dependencies:
+`ferrix_cli`, `ferrix_mcp`, or `rmcp` dependencies:
 
 - **120 Hz ECS gameplay simulation**: first-person corridor movement with
   head-bob, sprint stamina drain/recovery, flashlight battery drain and
@@ -697,10 +669,10 @@ cargo run --release --locked --no-default-features -p horror_kit -- --upscale
 cargo test --locked -p horror_kit
 ```
 
-## M6.1 Lit PBR Scene Editor, 1:1 Live Play Mode, `.fx` Scripting & Built-In Code Editor
+## M6.1 Lit PBR `SceneRenderer`, 1:1 Live Play Mode & `.fx` Scripting
 
-Ferrix now unifies the editor viewport, playable runtime, UI Canvas, and
-Godot-style scripting into a single live authoring workflow:
+Ferrix unifies offscreen scene rendering, playable 120 Hz runtime execution,
+declarative HUDs, and Godot-style scripting into a single live authoring workflow:
 
 - **Lit PBR `SceneRenderer` (`crates/ferrix_render/src/scene.rs`)**:
   - Multi-primitive rendering (**Box**, **Plane**, **Cylinder**, **Sphere**)
@@ -712,15 +684,14 @@ Godot-style scripting into a single live authoring workflow:
   - Preserves custom `.ferrix/viewport.wgsl` hot reload automatically when an
     override shader is present.
 - **1:1 Live Play Mode & Grounded 120 Hz FPS Controller (`horror_kit --scene`)**:
-  - Clicking **Play** in **Ferrix Editor** or **Ferrix Hub** launches your
-    project's exact `.ferrix/sandbox.ron` scene and `.ferrix/hud.ron` UI Canvas
-    using the same `SceneRenderer` and post-upscale `ferrix_ui` compositor.
+  - Running `ferrix play --project DIR` (or `ferrix open scene --project DIR`)
+    launches your project's exact scene and `.ferrix/hud.ron` UI tree using the
+    same `SceneRenderer` and post-upscale `ferrix_ui` compositor.
   - Grounded 120 Hz player controller with gravity, Spacebar jump, sprint
     stamina, walk/sprint head-bob, an upright Rapier capsule, immediate mouse
-    look, and `F` focused
-    flashlight cone.
-  - Live 1-second hot reload for `.ferrix/sandbox.ron`, `.ferrix/hud.ron`, and
-    attached `.fx` scripts while Play Mode is running.
+    look, and `F` focused flashlight cone.
+  - Live 1-second hot reload for `.ferrix/sandbox.ron` / `scenes/main.ron`,
+    `.ferrix/hud.ron`, and attached `.fx` scripts while Play Mode is running.
 - **Godot-Style `.fx` Scripting Engine & LSP (`crates/ferrix_script`)**:
   - Full Turing-complete scripting language powered by Rhai (`f32_float`,
     `unsafe_code = "forbid"`, Rust 1.87+ compatible) with pre-compiled AST
@@ -731,43 +702,25 @@ Godot-style scripting into a single live authoring workflow:
   - Built-in LSP module (`ferrix_script::lsp`) providing structured line/column
     diagnostics, context-aware completions (`node.`, hooks, math, user symbols),
     hover signatures, and document symbol outlines.
-- **Modern Editor Shell & Built-In VS Code/Godot-Style Code Editor (`crates/ferrix_editor`)**:
-  - Top bar organized as **`Scene | UI | Code`** workspace tabs with a
-    dedicated **`Play / Stop`** transport button.
-  - Collapsible `res://` **Assets** folder tree (`assets/`, `scripts/`,
-    `scenes/`) with `+ Dir`, `+ Prefab`, `+ Script`, drag-and-drop placement
-    into the 3D viewport, live external refresh, and right-click context menus.
-  - Editable **Transform**, **Material** (shape, color swatches, emissive),
-    **Point Light** (intensity, range), and **Script** (presets + `.fx` files)
-    components in the Inspector, plus `F2` rename, full entity deletion (no
-    forced cube), trackpad orbit/pan/zoom, and Fly Camera mode.
-  - Multi-tab **Code** editor with inline ghost-text autocomplete +
-    cursor-anchored dropdown (`Tab`), per-tab Undo/Redo (`Cmd+Z`/`Cmd+Shift+Z`),
-    **Revert**, Find (`Cmd+F`), toggle comment (`Cmd+/`), duplicate/delete/move
-    lines, auto-closing brackets, inline error highlighting, clickable `fn`
-    outline chips, and an **API Docs** drawer.
-- **Modern Ferrix Hub (`crates/ferrix_hub`)**:
-  - Distinct templates (**Empty Workspace**, **Starter 3D**, and **Horror
-    Vertical Slice** with a 15-entity lit 3D corridor and editable
-    `scripts/battery_pickup.fx` + `scripts/beacon_flicker.fx`).
-  - Automatic 1-second external filesystem refresh and compact **`Open` + `···`**
-    project menus (Play, Rename, Show in Finder/Explorer, Pin Engine Version,
-    two-step Delete).
+- **Project Templates (`crates/ferrix_cli`)**:
+  - Distinct CLI templates (`ferrix new DIR --template empty|starter|horror`,
+    including a 15-entity lit 3D horror corridor with `scripts/battery_pickup.fx`
+    and `scripts/beacon_flicker.fx`). The legacy GPUI editor and hub desktop
+    shells added in M6.1 were retired in Phase 1.
 
 ```sh
 cargo test --locked -p ferrix_script
-cargo run --release --locked -p ferrix_hub --features hub --bin ferrix_hub
+cargo run --locked -p ferrix_cli --bin ferrix -- play --project examples/physics --smoke-test --mute
 ```
 
 ## M6.2 · GLB scenes, PBR materials and shadows
 
-Put a self-contained `.glb` in your project's `assets/` directory. In **Assets**,
-drag it into the 3D viewport or select **Place**. The inspector shows the file
-and lets you tint the material. Choosing a built-in shape replaces the mesh.
-Duplicate preserves the reference. **Play** reads the same project-relative
-component from `.ferrix/sandbox.ron`. For example, an entity can include
-`(key: "ferrix.mesh", value: (file: "assets/room.glb"))` in its components.
-The optional `ferrix.visual` color and roughness multiply the imported values.
+Put a self-contained `.glb` in your project's `assets/` directory and reference
+it from a scene entity component—for example,
+`(key: "ferrix.mesh", value: (file: "assets/room.glb"))`—via RON, `ferrix scene`,
+or MCP `ecs_apply_tx`. The optional `ferrix.visual` color and roughness multiply
+the imported values, and both `ferrix scene render` and Play Mode load the same
+project-relative reference.
 
 The loader traverses the default scene, bakes node transforms, and uploads
 indexed or non-indexed triangles, strips and fans on a background thread.
@@ -790,7 +743,6 @@ and checks occlusion and recovery for each light type after resize.
 
 ```sh
 cargo test --release --locked -p cube --test gpu scene_glb_and_shadow_receivers -- --ignored
-cargo run --release --locked -p ferrix_editor --features editor -- --smoke-test
 cargo run --release --locked -p horror_kit -- --scene .ferrix/sandbox.ron --smoke-test
 ```
 
@@ -813,24 +765,21 @@ joint suspends the pendulum from its pivot.
 
 ```sh
 cargo run --release --locked -p horror_kit -- --scene examples/physics/.ferrix/sandbox.ron
-cargo run --release --locked -p ferrix_editor --features editor -- --project examples/physics
 ```
 
 ### Authoring
 
-In the entity inspector, click **Physics → Auto** to cycle through Fixed,
-Dynamic, Kinematic, Disabled and back to Auto. Pick the collider shape and
-switch **Solid** to **Trigger** to detect overlaps without blocking motion.
-Scale sets the full dimensions in metres. Boxes follow entity rotation.
-Spheres use the smallest dimension. Cylinders and capsules run along local Y.
-Planes are 1 cm thick. GLBs use these same primitive proxies.
+Author bodies and joints via RON scene components (`ferrix.body` and
+`ferrix.joint`), `ferrix scene`, or MCP `ecs_apply_tx`. Motion modes include
+`Fixed`, `Dynamic`, `Kinematic`, `Disabled`, and `Auto`, with solid or trigger
+colliders. Scale sets the full dimensions in metres. Boxes follow entity
+rotation. Spheres use the smallest dimension. Cylinders and capsules run along
+local Y. Planes are 1 cm thick. GLBs use these same primitive proxies.
 
 Give two entities explicit bodies, including at least one dynamic body for
-visible motion. **+ Joint** starts a ball joint at their midpoint. Click the
-target to cycle through eligible scene IDs and then detach. Click the joint
-type to cycle Ball, HingeY and Fixed. Each source has one outgoing joint.
-For precise anchors, density, friction, restitution or initial velocity,
-edit the entity's RON components. Anchors use local metres, independent of scale.
+visible motion, and attach a `Ball`, `HingeY`, or `Fixed` joint targeting a
+stable `SceneId`. Each source has one outgoing joint. Anchors use local metres,
+independent of scale.
 
 ```ron
 (key: "ferrix.body", value: (motion: Dynamic, shape: Capsule, density: 2.0,
@@ -888,21 +837,14 @@ reverb zone. Walking and sprinting have different footstep rhythms.
 
 ```sh
 cargo run --release --locked -p horror_kit -- --scene examples/physics/.ferrix/sandbox.ron
-cargo run --release --locked -p ferrix_editor --features editor -- --project examples/physics
 ```
 
-In **Assets**, place a WAV, Ogg Vorbis, MP3 or FLAC file in the viewport.
-A green marker represents an audio-only entity in the editor. These markers
-have no automatic collider and are hidden in Play Mode. To use an existing
-entity, expand the audio folder in Assets, select the entity, and click
-**Spatial audio → + Clip**. **Next clip** cycles through visible audio files.
-Use the inspector to select autoplay or script control, once or loop,
-volume in dB and range in metres. Press **Play** to listen.
-
-**+ Reverb zone** uses the entity's position, rotation and full scale as a
-box. The strongest overlapping zone controls the listener's wet mix, fading
-inside the boundary. For precise values, use these scene components on
-the relevant entities.
+Attach WAV, Ogg Vorbis, MP3 or FLAC clips to scene entities via `ferrix.audio`
+(setting autoplay or script control, once or loop, volume in dB, and range in
+metres). Audio-only entities have no automatic collider and are hidden in Play
+Mode. Attach `ferrix.reverb` to define a box reverb zone using the entity's
+position, rotation, and full scale; the strongest overlapping zone controls the
+listener's wet mix, fading inside the boundary.
 
 ```ron
 (key: "ferrix.audio", value: (file: "assets/strike.wav", volume_db: -8.0,
@@ -942,11 +884,9 @@ before exiting.
 cargo run --release --locked -p horror_kit -- --scene examples/physics/.ferrix/sandbox.ron --upscale
 ```
 
-In the editor's **UI** tab, add a label, button, slider or menu from the
-inspector. Click a field to edit it. Cmd/Ctrl+A clears the draft, Enter applies
-it and Escape cancels. Separate menu choices with `|`. Changes support undo,
-redo and project-local RON/JSON sync. The Canvas previews using GPUI text.
-Play Mode uses the baked Inter atlas, so glyph metrics may differ slightly.
+Author `Label`, `Button`, `Slider`, and `Menu` widgets in `.ferrix/hud.ron`
+(or via `ferrix hud edit|apply` and MCP `hud_apply_tx`, syncing RON and JSON
+atomically). Play Mode renders text using the baked Inter MSDF atlas.
 
 | RON widget | Play Mode binding |
 | --- | --- |
@@ -994,32 +934,31 @@ sustained thermal performance.
 
 ## M6.6 · Scene hierarchy, animation timeline, gamepads, NavMesh AI and export packaging
 
-M6.6 completes the desktop/mobile gameplay authoring loop across core, runtime, CLI and editor:
+M6.6 completes the desktop/mobile gameplay authoring loop across core, runtime, CLI and MCP:
 
-- **Scene Hierarchy (`ferrix_core::hierarchy`)**: persistent `Parent(SceneId)` (`"ferrix.parent"`) links with cycle prevention, world-preserving reparenting, depth-indented editor hierarchy trees and propagated world transforms in both the 3D viewport and Play Mode.
-- **Animation Timeline (`crates/ferrix_anim`)**: RON-serialized `AnimationPlayer` (`"ferrix.anim"`) with multi-track `Step`, `Linear` and `EaseInOut` keyframes for translation, Euler rotation, scale, emissive and light intensity. Toggle **Timeline** in the editor toolbar to scrub, loop, preview and capture keyframes (`+ Key`), or drive playback on the 120 Hz clock and from `.fx` scripts (`node.play_anim()`, `node.stop_anim()`).
+- **Scene Hierarchy (`ferrix_core::hierarchy`)**: persistent `Parent(SceneId)` (`"ferrix.parent"`) links with cycle prevention, world-preserving reparenting, and propagated world transforms in scene rendering and Play Mode.
+- **Animation Timeline (`crates/ferrix_anim`)**: RON-serialized `AnimationPlayer` (`"ferrix.anim"`) with multi-track `Step`, `Linear` and `EaseInOut` keyframes for translation, Euler rotation, scale, emissive and light intensity, authored via `ferrix anim` / MCP `anim_edit` and driven on the 120 Hz clock or from `.fx` scripts (`node.play_anim()`, `node.stop_anim()`).
 - **Gamepads (`crates/ferrix_input`)**: `gilrs`-backed controller polling (gated behind the `gamepad` feature) with smooth radial deadzones, customizable button mappings and Play Mode integration (left stick move, right stick look with HUD sensitivity/invert-Y, South jump, Left Thumb/Trigger sprint, North/Right Bumper flashlight, West interact, Start pause).
-- **NavMesh AI (`crates/ferrix_nav`)**: headless 2.5D navigation grid baking from scene floors and obstacles, deterministic A* pathfinding with diagonal corner-cut prevention and line-of-sight string-pulling, `NavAgent` (`"ferrix.nav_agent"`) steering on the 120 Hz clock, editor inspector controls and `.fx` script hooks (`node.nav_set_target(x, y, z)`, `node.nav_stop()`).
-- **Desktop & Mobile Export Packaging (`ferrix_hub::export`)**: one-click **Export** button + target selector in the editor toolbar and `ferrix export` CLI subcommand producing deterministic `macos-app`, `linux-bundle`, `windows-bundle`, `ios-bundle` and `android-bundle` packages with sorted SHA-256 `export_manifest.ron` files while strictly excluding raw `.blend` and editor/MCP files.
+- **NavMesh AI (`crates/ferrix_nav`)**: headless 2.5D navigation grid baking from scene floors and obstacles, deterministic A* pathfinding with diagonal corner-cut prevention and line-of-sight string-pulling, `NavAgent` (`"ferrix.nav_agent"`) steering on the 120 Hz clock, and `.fx` script hooks (`node.nav_set_target(x, y, z)`, `node.nav_stop()`).
+- **Desktop & Mobile Export Packaging (`ferrix_cli::export`)**: `ferrix export` and `ferrix build` CLI subcommands producing deterministic `macos-app`, `linux-bundle`, `windows-bundle`, `ios-bundle` and `android-bundle` packages with sorted SHA-256 `export_manifest.ron` files while strictly excluding raw `.blend` and tool/MCP files.
 
 ```sh
-cargo test --locked -p ferrix_core -p ferrix_anim -p ferrix_input -p ferrix_nav -p ferrix_hub -p horror_kit
+cargo test --locked -p ferrix_core -p ferrix_anim -p ferrix_input -p ferrix_nav -p ferrix_cli -p horror_kit
 cargo test --locked -p ferrix_input --features gamepad
-cargo run --locked -p ferrix_hub --bin ferrix -- export --project examples/physics --target macos-app --out /tmp/ferrix-export
+cargo run --locked -p ferrix_cli --bin ferrix -- export --project examples/physics --target macos-app --out /tmp/ferrix-export
 ```
 
-## M7 · `wasmtime` plugins, Hub updater, UI Canvas variants & `ferrix_bmesh` modeling
+## M7 · `wasmtime` plugins, CLI updater & `ferrix_bmesh` modeling
 
-M7 expands Ferrix into a studio-grade authoring platform:
+M7 expands Ferrix's headless authoring and extension pipeline:
 
 - **Sandboxed WebAssembly Plugins (`crates/ferrix_plugin`)**: zero-trust `wasmtime` runtime (behind the `runtime` feature) with strict fuel metering, memory caps (`StoreLimits`), SHA-256 `plugin.ron` verification, and explicit permission-checked host bindings (`emit_field`, `emit_gizmo_line`, `log_code`).
-- **Hub Package Manager & Multi-Channel Updater (`ferrix_hub`)**: search/install/list/remove verified WASM plugins (`ferrix plugin search|list|install|remove`) and switch between `stable`, `beta`, and `nightly` toolchains with atomic rollback (`ferrix update status|switch|rollback`).
+- **CLI Package Manager & Multi-Channel Updater (`ferrix_cli`)**: search/install/list/remove verified WASM plugins (`ferrix plugin search|list|install|remove`) and switch between `stable`, `beta`, and `nightly` toolchains with atomic rollback (`ferrix update status|switch|rollback`).
 - **In-Engine B-Rep Modeling & `.usda` Interchange (`crates/ferrix_bmesh`)**: headless half-edge `BMesh` topology, non-destructive modifiers (`Mirror`, `LinearArray`, `RadialArray`, Catmull-Clark `Subdivide`, `CsgBox`), automatic dihedral seam detection & conformal UV unwrapping, node-based PBR `MaterialGraph` compiling to native WGSL, and round-trip ASCII `.usda` import/export.
-- **UI Canvas Variants & Transitions (`ferrix_editor`)**: `Default | Hover | Active | Disabled` component variant pills with per-variant overrides and `Linear | EaseOut | Spring` transition curves, alongside B-Rep modeling and `.usda` export actions in the Entity Inspector.
 
 ```sh
-cargo test --locked -p ferrix_bmesh -p ferrix_plugin -p ferrix_hub
+cargo test --locked -p ferrix_bmesh -p ferrix_plugin -p ferrix_cli
 cargo test --locked -p ferrix_plugin --features runtime
-cargo run --locked -p ferrix_hub --bin ferrix -- plugin search shader
+cargo run --locked -p ferrix_cli --bin ferrix -- plugin search shader
 ```
 

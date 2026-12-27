@@ -1,4 +1,4 @@
-use ferrix_hub::{
+use ferrix_cli::{
     CustomExport, ExportPreset, ExportTarget, PackageFormat, PackageOptions, SigningConfig,
     cook_project, load_export_presets, package_release, probe_cross_targets, remove_export_preset,
     upsert_export_preset,
@@ -65,7 +65,7 @@ fn cargo_in_checkout(action: &str, package: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-/// Build a command targeting a companion tool (`ferrix_mcp`, `ferrix_editor`, `horror_kit`).
+/// Build a command targeting a companion tool (`ferrix_mcp`, `horror_kit`).
 /// Prefers a standalone sibling/installed binary and falls back to `cargo run` in a source checkout.
 fn tool_cmd(bin_name: &str, package: &str, features: &[&str]) -> Result<Command> {
     if let Some(bin) = find_standalone_binary(bin_name) {
@@ -796,9 +796,7 @@ fn preset(root: &Path, mut args: Vec<String>) -> Result<()> {
     }
 }
 
-fn doctor(mut args: Vec<String>) -> Result<()> {
-    let include_targets = take(&mut args, "--targets");
-    empty(&args)?;
+fn doctor_payload(include_targets: bool) -> Result<Value> {
     let checkout = checkout_root();
     let probe = |bin: &str| {
         if let Some(path) = find_standalone_binary(bin) {
@@ -816,12 +814,18 @@ fn doctor(mut args: Vec<String>) -> Result<()> {
         "binaries": {
             "ferrix_mcp": probe("ferrix_mcp"),
             "horror_kit": probe("horror_kit"),
-            "ferrix_editor": probe("ferrix_editor"),
         }
     });
     if include_targets {
         payload["cross_targets"] = serde_json::to_value(probe_cross_targets())?;
     }
+    Ok(payload)
+}
+
+fn doctor(mut args: Vec<String>) -> Result<()> {
+    let include_targets = take(&mut args, "--targets");
+    empty(&args)?;
+    let payload = doctor_payload(include_targets)?;
     println!("{payload}");
     Ok(())
 }
@@ -962,22 +966,18 @@ fn install(mut args: Vec<String>) -> Result<()> {
         None => default_install_dir()?,
     };
     let debug = take(&mut args, "--debug");
-    let with_editor = take(&mut args, "--with-editor");
     empty(&args)?;
     fs::create_dir_all(&dir)?;
 
-    let mut targets: Vec<(&str, &str, Vec<&str>, bool)> = vec![
-        ("ferrix_hub", "ferrix", vec![], false),
-        ("ferrix_mcp", "ferrix_mcp", vec![], false),
-        ("horror_kit", "horror_kit", vec![], true),
+    let targets: [(&str, &str, &[&str], bool); 3] = [
+        ("ferrix_cli", "ferrix", &[], false),
+        ("ferrix_mcp", "ferrix_mcp", &[], false),
+        ("horror_kit", "horror_kit", &[], true),
     ];
-    if with_editor {
-        targets.push(("ferrix_editor", "ferrix_editor", vec!["editor"], false));
-    }
 
     let mut installed = Vec::new();
     for (pkg, bin, feats, no_default) in targets {
-        let src = cargo_build_binary(pkg, bin, &feats, no_default, debug)?;
+        let src = cargo_build_binary(pkg, bin, feats, no_default, debug)?;
         let dst = dir.join(exe_name(bin));
         let tmp = dir.join(format!(".{}.tmp", exe_name(bin)));
         fs::copy(&src, &tmp)?;
@@ -1225,7 +1225,7 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
             let p = PathBuf::from(s);
             if p.is_absolute() { p } else { root.join(p) }
         }
-        None => ferrix_hub::resolve_main_scene(&root),
+        None => ferrix_cli::resolve_main_scene(&root),
     };
     if !matches!(
         action.as_str(),
@@ -1300,50 +1300,38 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
             }
         }
         "open" => {
-            let selected = option(&mut args, "--select")?
-                .map(|s| s.parse::<u64>())
-                .transpose()?;
-            let [view] = args.as_slice() else {
-                return Err("expected one view".into());
-            };
-            if !matches!(
-                view.as_str(),
-                "scene" | "ui" | "code" | "assets" | "timeline" | "editor"
-            ) {
-                return Err("unknown view".into());
-            }
-            let mut cmd = tool_cmd("ferrix_editor", "ferrix_editor", &["editor"])?;
-            cmd.arg("--project").arg(root).args(["--view", view]);
-            if let Some(s) = &scene_arg {
-                cmd.args(["--scene", s]);
-            }
-            if let Some(id) = selected {
-                cmd.arg("--select").arg(id.to_string());
-            }
-            run(&mut cmd)
-        }
-        "play" => {
-            if !args.iter().all(|a| {
-                matches!(
-                    a.as_str(),
-                    "--mute"
-                        | "--smoke-test"
-                        | "--upscale"
-                        | "--horror"
-                        | "--uncapped"
-                        | "--bench-frames"
+            let view = args.first().cloned().ok_or(
+                "expected `open scene` (GPUI editor views were removed; use `ferrix play` / `ferrix open scene`, `ferrix scene render`, `ferrix mcp`, or Blender 5.0)",
+            )?;
+            args.remove(0);
+            match view.as_str() {
+                "scene" => play_scene(&scene_path, &args),
+                "editor" | "ui" | "code" | "assets" | "timeline" => Err(format!(
+                    "`ferrix open {view}` was removed with the GPUI editor; use `ferrix play` / `ferrix open scene`, `ferrix scene render`, `ferrix mcp`, or Blender 5.0 instead"
                 )
-            }) {
-                return Err("unknown play option".into());
+                .into()),
+                _ => Err(format!("unknown view {view:?}; expected `scene`").into()),
             }
-            run(tool_cmd("horror_kit", "horror_kit", &[])?
-                .arg("--scene")
-                .arg(scene_path)
-                .args(args))
         }
+        "play" => play_scene(&scene_path, &args),
         "build" => build_project(&root, args),
         _ => Err("unknown workflow".into()),
     }
+}
+
+fn play_scene(scene_path: &Path, args: &[String]) -> Result<()> {
+    if !args.iter().all(|a| {
+        matches!(
+            a.as_str(),
+            "--mute" | "--smoke-test" | "--upscale" | "--horror" | "--uncapped" | "--bench-frames"
+        )
+    }) {
+        return Err("unknown play option".into());
+    }
+    run(tool_cmd("horror_kit", "horror_kit", &[])?
+        .arg("--scene")
+        .arg(scene_path)
+        .args(args))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1519,7 +1507,7 @@ fn build_project(root: &Path, mut args: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrix_hub::{ProjectTemplate, create_project};
+    use ferrix_cli::{ProjectTemplate, create_project};
 
     #[test]
     fn cli_cook_and_package_and_doctor_targets_work_end_to_end() {
@@ -1595,5 +1583,73 @@ mod tests {
         // `doctor --targets` succeeds cleanly and rejects unknown flags.
         execute(vec!["doctor".into(), "--targets".into()]).unwrap();
         assert!(execute(vec!["doctor".into(), "--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn open_rejects_removed_gpui_views_and_routes_scene_to_play() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("open_demo");
+        create_project(&proj, "OpenDemo", ProjectTemplate::Starter, "0.2.0").unwrap();
+        let proj_str = proj.display().to_string();
+
+        for removed_view in ["editor", "ui", "code", "assets", "timeline"] {
+            let err = execute(vec![
+                "open".into(),
+                removed_view.into(),
+                "--project".into(),
+                proj_str.clone(),
+            ])
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("ferrix play")
+                    && err.contains("ferrix scene render")
+                    && err.contains("ferrix mcp")
+                    && err.contains("Blender 5.0"),
+                "expected migration guidance for `{removed_view}`, got: {err}"
+            );
+        }
+
+        // `open scene` routes into `play_scene`, validating play options without invoking a removed editor.
+        let err = execute(vec![
+            "open".into(),
+            "scene".into(),
+            "--project".into(),
+            proj_str.clone(),
+            "--invalid-flag".into(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unknown play option"),
+            "unexpected error: {err}"
+        );
+
+        assert!(
+            execute(vec![
+                "open".into(),
+                "unknown".into(),
+                "--project".into(),
+                proj_str,
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn install_rejects_with_editor_and_doctor_omits_removed_editor() {
+        let err = execute(vec!["install".into(), "--with-editor".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--with-editor"),
+            "expected rejected `--with-editor`, got: {err}"
+        );
+
+        let payload = doctor_payload(false).unwrap();
+        let binaries = payload["binaries"].as_object().unwrap();
+        assert!(binaries.contains_key("ferrix_mcp"));
+        assert!(binaries.contains_key("horror_kit"));
+        assert!(!binaries.contains_key("ferrix_editor"));
     }
 }

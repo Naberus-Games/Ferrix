@@ -32,13 +32,14 @@ jobs:
       - run: cargo clippy -p cube --features blend --all-targets --locked -- -D warnings
       - run: cargo test -p cube --features blend --locked
       - run: python3 -B tools/test_bundle_assets.py
-      - name: Verify runtime targets omit editor and MCP dependencies
+      - name: Verify zero GPUI in workspace and strict runtime isolation
         run: |
-          ! cargo tree -p sandbox --locked | grep -iE 'gpui|ferrix_editor|ferrix_mcp|rmcp'
-          ! cargo tree -p cube --locked | grep -iE 'gpui|ferrix_editor|ferrix_mcp|rmcp'
-          ! cargo tree -p ferrix_ui --locked | grep -iE 'gpui|ferrix_editor|ferrix_mcp|rmcp'
-          ! cargo tree -p ferrix_storage --locked | grep -iE 'gpui|wgpu|ferrix_editor|ferrix_mcp|rmcp'
-          ! cargo tree -p horror_kit --locked | grep -iE 'gpui|ferrix_editor|ferrix_mcp|ferrix_hub|rmcp'
+          ! cargo tree --workspace --locked | grep -iE 'gpui|ferrix_editor'
+          ! cargo tree -p sandbox --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
+          ! cargo tree -p cube --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
+          ! cargo tree -p ferrix_ui --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
+          ! cargo tree -p ferrix_storage --locked | grep -iE 'gpui|wgpu|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
+          ! cargo tree -p horror_kit --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
   blender-tools:
     runs-on: ubuntu-24.04
     defaults:
@@ -54,15 +55,6 @@ jobs:
       - run: python3 package.py && python3 -m compileall -q ferrix_blender
       - run: node server.mjs </dev/null
       - run: node prop.three.ts ring > /dev/null
-  editor:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup component add clippy --toolchain stable
-      - run: cargo clippy -p ferrix_editor --all-targets --features editor --locked -- -D warnings
-      - run: cargo test -p ferrix_editor --features editor --locked
-      - run: cargo clippy -p ferrix_hub --all-targets --features hub --locked -- -D warnings
-      - run: cargo test -p ferrix_hub --features hub --locked
   address-sanitizer:
     runs-on: ubuntu-24.04
     steps:
