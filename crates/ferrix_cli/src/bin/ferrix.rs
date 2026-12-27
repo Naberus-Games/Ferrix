@@ -4,10 +4,10 @@
 mod workflow;
 use ferrix_cli::{
     CustomExport, ExportOptions, ExportTarget, ProjectTemplate, ReleaseChannel, create_project,
-    detect_blender_addon, detect_gh_auth, discover_projects, export_project, install_plugin,
-    list_installed_plugins, load_updater_state, pin_engine_version,
-    project::DEFAULT_ENGINE_VERSION, pull_project_scene, remove_plugin, rollback_toolchain,
-    search_catalog, summarize_cache, switch_channel, verify_project_assets,
+    detect_gh_auth, discover_projects, export_project, install_plugin, list_installed_plugins,
+    load_updater_state, pin_engine_version, project::DEFAULT_ENGINE_VERSION, pull_project_scene,
+    remove_plugin, rollback_toolchain, search_catalog, summarize_cache, switch_channel,
+    verify_project_assets,
 };
 use ferrix_storage::AssetCache;
 use std::{collections::BTreeMap, env, path::PathBuf};
@@ -15,8 +15,8 @@ use std::{collections::BTreeMap, env, path::PathBuf};
 fn usage() -> &'static str {
     "Usage:\n  \
      ferrix new <dir> [--name <name>] [--template starter|horror|empty] [--engine <ver>]\n  \
-     ferrix tools\n  \
-     ferrix mcp --project DIR [--scene PATH]\n  \
+     ferrix tools [--with-blender]\n  \
+     ferrix mcp --project DIR [--scene PATH] [--with-blender] [--blender-blend PATH] [--blender-headless] [--blender-save]\n  \
      ferrix scene query|batch --project DIR [--scene PATH]\n  \
      ferrix scene move ID X Y Z --project DIR [--scene PATH] [--save]\n  \
      ferrix scene render --project DIR [--scene PATH] --out FILE.png [--eye X,Y,Z] [--target X,Y,Z] [--focus ID] [--width W] [--height H] [--no-hud] [--no-grid]\n  \
@@ -48,7 +48,11 @@ fn usage() -> &'static str {
      ferrix plugin search [query] | list --project <dir> | install --project <dir> --from <dir> | remove --project <dir> --id <id> | verify --project <dir> (--id <id> | --dir <rel>) | run --project <dir> (--id <id> | --dir <rel>) --export <fn> [--arg <f32>]\n  \
      ferrix update status|switch <stable|beta|nightly> <version>|rollback [--dir <state_dir>]\n  \
      ferrix auth status\n  \
-     ferrix blender status"
+     ferrix blender status\n  \
+     ferrix blender doctor [--json] [--dir DIR]\n  \
+     ferrix blender install [--dir DIR]\n  \
+     ferrix blender exec [--blend PATH] --tool NAME [--args JSON] [--headless] [--save-blend]\n  \
+     ferrix blender export --project DIR [--blend PATH] [--scene NAME] [--changed] [--save-ids] [--json]"
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
@@ -295,7 +299,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(
             "hud" | "check" | "scene" | "prefab" | "mesh" | "anim" | "material" | "terrain"
             | "sculpt" | "rig" | "ik" | "preset" | "tools" | "mcp" | "open" | "play" | "play-test"
-            | "build" | "cook" | "package" | "release" | "install" | "doctor",
+            | "build" | "cook" | "package" | "release" | "install" | "doctor" | "blender",
         ) => workflow::execute(args),
         Some("plugin") if matches!(args.get(1).map(String::as_str), Some("verify" | "run")) => {
             workflow::execute(args)
@@ -351,16 +355,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("auth") => {
             println!("{}", detect_gh_auth().label());
-            Ok(())
-        }
-        Some("blender") => {
-            let root = env::current_dir()?;
-            let status = detect_blender_addon(&root, None);
-            println!(
-                "Blender MCP source: {} | ZIP: {}",
-                status.source_dir.is_some(),
-                status.zip_path.is_some()
-            );
             Ok(())
         }
         _ => {

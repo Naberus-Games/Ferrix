@@ -414,11 +414,22 @@ macOS app or `blender` on PATH. The worker disables automatic script execution
 and runs the bundled [exporter](../tools/export_glb.py) in a separate process.
 Use trusted assets only. The exporter never saves the source project.
 
-- Use one visible mesh per project. Rigged meshes follow M3.1 limits.
-  Rigid meshes receive one temporary bone. Author at the preview scale,
-  roughly two units tall with the base at the origin. The exporter skips
-  Blender material graphs and exports active vertex colors. Shape keys are
-  controlled by the preview. Baked morph animation is disabled.
+- `tools/export_glb.py` supports two modes without the legacy single-mesh
+  restriction or dummy armature injection:
+  - **Multi-collection scene export (`ferrix blender export --project DIR`)**:
+    splits meshes by Ferrix collection (`CORE_Base`, `STATE_Past`,
+    `STATE_Present`, `STATE_Ash`, `STATE_DoubleExposure`, `TIER_RT_Only`,
+    `TIER_Fallback_Baked`) into lowercase `snake_case` `.glb` files under
+    `assets/levels/<scene>/` with full PBR materials, tangents, skins, 52+ FACS
+    morphs, and shared-mesh instancing; assigns deterministic monotonic
+    `SceneId`s; writes axis-converted transforms, lights (`ferrix.light_class`),
+    and non-rendered gameplay markers (`MARK_Collision`, `MARK_Triggers`,
+    `MARK_Audio`, `MARK_Spawns`, `MARK_Nav`) into `scenes/<scene>.ron`;
+    registers exported `.glb` SHA-256 digests in `assets.lock`; and never
+    overwrites `scenes/<scene>.overrides.ron` (warning on orphaned `SceneId`s).
+  - **Single-file positional export (`tools/export_glb.py -- <out.glb>`)**:
+    used by `cube --features blend` to export visible meshes/armatures directly
+    with full PBR, tangents, skins, and morphs.
 - The worker polls modification time and size every 180 ms, waits for two
   matching scans and ignores backup files and nested symlinks. It validates
   the staged GLB, packs full-detail meshlets and prepares GPU buffers and
@@ -450,21 +461,28 @@ The default build omits the watcher and Blender launcher.
 
 ## M3.5 Blender MCP add-on
 
-Open a trusted project in Blender 5 in Object Mode. In the 3D View, press
-**N**, open **Ferrix** and click **Start MCP**. In a T3 Code session with
-the Ferrix Blender server enabled, try “List the visible Blender meshes”
-or “Create a two-unit crate at (0, 0, 1), bevel it by 0.04 and unwrap it
-at 60 degrees.” Review your edits before saving. **Stop MCP** ends access.
-Opening another file stops the connection. Only one local Blender session
-should listen at a time.
+Open a trusted project in Blender 5.0+ in Object Mode. In the 3D View, press
+**N**, open **Ferrix** and click **Start MCP**. In an Antigravity or MCP
+client session running `ferrix mcp --project <dir> --with-blender`, try “List
+the visible Blender meshes” or “Create a two-unit crate at (0, 0, 1), bevel it
+by 0.04 and unwrap it at 60 degrees.” Review your edits before saving.
+**Stop MCP** ends access. Opening another file stops the connection. Only one
+local Blender session should listen at a time.
 
-The [stdio server](../tools/blender/server.mjs) uses the MCP SDK. The Python
-add-on accepts bounded tool requests on a random IPv4 loopback port and
-validates a per-session token stored in the user's home directory. Any
-process running as that user can potentially read the token. Start only
-for trusted clients. There is no arbitrary Python or shell tool. Blender
-runs commands on its main thread. Baking and exporting can pause the UI.
-A client timeout does not roll back a command. Inspect the scene before retrying.
+The pure-Rust bridge in [blender_bridge.rs](../crates/ferrix_mcp/src/blender_bridge.rs)
+(exposed via `ferrix mcp --project <dir> --with-blender` and
+`ferrix blender exec`) replaces the retired Node.js sidecar completely — zero
+Node.js or npm packages are required. The Python add-on accepts bounded tool
+requests on a random IPv4 loopback port (`127.0.0.1:<port>`) and validates a
+per-session 64-hex token stored in `~/.ferrix-blender/session.json` (with
+512 KiB request and 1 MiB response limits). When no live Blender GUI session
+is active (or when `--blender-headless` / `--headless` or `--blender-blend` /
+`--blend` is passed), the Rust bridge automatically falls back to executing
+`ferrix_blender.actions.call(tool, args)` via `blender --background --factory-startup --disable-autoexec`.
+Any process running as that user can potentially read the session token. Start
+only for trusted clients. There is no arbitrary Python or shell tool. Blender
+runs commands on its main thread. Baking and exporting can pause the UI. A
+client timeout does not roll back a command. Inspect the scene before retrying.
 
 | Tool suffix after `blender_` | Operation |
 |---|---|
@@ -478,33 +496,43 @@ A client timeout does not roll back a command. Inspect the scene before retrying
 
 The initial facial controls cover 15 named actions and require authored
 weights. The [schemas](../tools/blender/ferrix_blender/tools.json) list all
-arguments. Direct GLB export uses Blender's exporter. For the M3.4 rigid
-skin conversion and live reload, save the single-mesh project with the
-watcher running. The add-on does not save the project for you.
+arguments, and [blender_manifest.toml](../tools/blender/ferrix_blender/blender_manifest.toml)
+declares Blender 5.0 Extensions metadata and permissions. For deterministic
+multi-collection scene export into `assets/levels/<scene>/` and
+`scenes/<scene>.ron`, run `ferrix blender export --project <dir> [--changed] [--save-ids]`.
 
-### Install or rebuild
+### Install, diagnose, or verify
 
-From the repository root, use Python 3 and Node 22.18+ with npm.
+From the repository root, use Rust and Python 3 (zero Node.js dependencies):
 
 ```sh
-npm ci --prefix tools/blender --ignore-scripts
+# Check Blender 5.0+ executable, version, add-on manifest, and live MCP session
+ferrix blender doctor --json
+
+# Auto-detect Blender 5.0+ add-ons directory and install ferrix_blender
+ferrix blender install
+
+# Package target/ferrix_blender.zip (including blender_manifest.toml)
+python3 -B tools/blender/schema.py
 python3 -B tools/blender/package.py
-node tools/blender/prop.three.ts ring
+
+# Pure-Python exporter unit tests + Rust bridge/CLI tests (no Blender required)
+python3 -B tools/test_export_glb.py
+cargo test --locked -p ferrix_cli -p ferrix_mcp
+
+# End-to-end Blender 5.0+ MCP + multi-collection export smoke test
+FERRIX_BLENDER=/Applications/Blender.app/Contents/MacOS/Blender python3 -B tools/blender/smoke.py
 ```
 
-Install `target/ferrix_blender.zip` through Blender Preferences → Add-ons →
-Install from Disk and enable **Ferrix MCP**. Configure a project-scoped
-stdio MCP server named `ferrix_blender` with the absolute Node executable as
-its command and the absolute path to `tools/blender/server.mjs` as its single
-argument. Restart the client session to refresh tool discovery if needed.
-The [Three.js generator](../tools/blender/prop.three.ts) prints `blender_mesh`
-arguments for `crate`, `drum`, `ring` or `ball`.
-
-Run `python3 -B tools/blender/smoke.py` with Blender on PATH or
-`FERRIX_BLENDER` set to the executable. Add `--window` for the interactive
-timer test. Both install the ZIP in a temporary profile, test an invalid
-token, exercise all tools through the SDK and check shutdown. Tested with
-Blender 5.2.3 and Node 26.13 on macOS.
+Configure a project-scoped stdio MCP server named `ferrix` with `ferrix` as the
+command and `["mcp", "--project", ".", "--with-blender"]` as its arguments (or
+invoke `ferrix_mcp <project_dir> --with-blender` directly). `smoke.py`
+installs `target/ferrix_blender.zip` into a temporary Blender profile, verifies
+invalid token rejection on the TCP socket, exercises all 13 `blender_*` tools
+over real stdio JSON-RPC through `ferrix_mcp --with-blender`, and runs a
+multi-collection `tools/export_glb.py` export verifying `.glb` outputs,
+`scenes/<scene>.ron`, untouched `.overrides.ron`, and orphaned-`SceneId`
+warnings.
 
 ## M4.1 Native Ferrix MCP server
 
@@ -634,8 +662,9 @@ opt-in GPUI desktop launcher) provides the headless `ferrix` CLI (Rust 1.87+,
 - Sparse scene asset pulling and SHA-256 verification backed by `ferrix_storage`
   (`ferrix assets pull --project <dir> --scene <id>`, `ferrix assets verify`,
   `ferrix cache status`).
-- Non-secret GitHub CLI (`gh`) auth detection and Blender AI MCP Add-on
-  detection/installation (`ferrix blender status`).
+- Non-secret GitHub CLI (`gh`) auth detection and Blender 5.0+ toolchain
+  diagnostics, add-on installation, live/headless MCP execution, and
+  incremental multi-collection scene export (`ferrix blender status|doctor|install|exec|export`).
 - Standalone companion binary installation and health checks (`ferrix install`,
   `ferrix doctor`).
 

@@ -1089,6 +1089,7 @@ fn load_world(path: &Path) -> Result<World, String> {
     ferrix_physics::register(&mut registry)?;
     ferrix_audio::register(&mut registry)?;
     ferrix_terrain::register(&mut registry)?;
+    ferrix_scene::markers::register(&mut registry)?;
     registry
         .register::<Velocity>("sandbox.velocity")
         .map_err(|e| e.to_string())?;
@@ -1120,6 +1121,17 @@ fn audio_only(world: &World, id: Entity) -> bool {
         && world.get::<PointLight>(id).is_none()
 }
 
+fn marker_only(world: &World, id: Entity) -> bool {
+    (world.get::<ferrix_scene::CollisionProxy>(id).is_some()
+        || world.get::<ferrix_scene::TriggerVolume>(id).is_some()
+        || world.get::<ferrix_scene::AudioMarker>(id).is_some()
+        || world.get::<ferrix_scene::SpawnPoint>(id).is_some()
+        || world.get::<ferrix_scene::NavMarker>(id).is_some())
+        && world.get::<Visual>(id).is_none()
+        && world.get::<ferrix_render::scene::MeshAsset>(id).is_none()
+        && world.get::<PointLight>(id).is_none()
+}
+
 // Membership changes only when the scene is replaced. Poses change every tick.
 fn render_order(world: &World) -> Vec<(Entity, u64)> {
     let mut items: Vec<_> = world
@@ -1131,7 +1143,7 @@ fn render_order(world: &World) -> Vec<(Entity, u64)> {
             {
                 return None;
             }
-            if audio_only(world, id) {
+            if audio_only(world, id) || marker_only(world, id) {
                 return None;
             }
             Some((id, sid.0))
@@ -1179,7 +1191,7 @@ fn collect_base_transforms(world: &World) -> HashMap<u64, Transform> {
 fn build_physics(world: &World, feet: Vec3) -> Result<Simulation, String> {
     Simulation::build(world, feet, |id| {
         world.get::<Transform>(id)?;
-        if audio_only(world, id) {
+        if audio_only(world, id) || marker_only(world, id) {
             return None;
         }
         let script = world.get::<Script>(id);
@@ -1212,6 +1224,26 @@ fn build_physics(world: &World, feet: Vec3) -> Result<Simulation, String> {
 }
 
 fn find_spawn(world: &World, horror_mood: bool) -> (Vec3, f32) {
+    let mut spawns: Vec<(u64, Vec3, f32)> = world
+        .query::<ferrix_scene::SpawnPoint>()
+        .filter_map(|(id, spawn)| {
+            let sid = world.get::<SceneId>(id)?.0;
+            let tf = world.get::<Transform>(id)?;
+            Some((
+                sid,
+                Vec3::new(
+                    tf.translation.x,
+                    tf.translation.y.max(0.02),
+                    tf.translation.z,
+                ),
+                spawn.yaw,
+            ))
+        })
+        .collect();
+    spawns.sort_unstable_by_key(|(sid, _, _)| *sid);
+    if let Some((_, pos, yaw)) = spawns.first().copied() {
+        return (pos, yaw);
+    }
     for (id, name) in world.query::<Name>() {
         if name.0.eq_ignore_ascii_case("Player Spawn") {
             if let Some(tf) = world.get::<Transform>(id) {
@@ -1404,5 +1436,117 @@ mod tests {
         let scout_pos = live.world.get::<Transform>(scout_e).unwrap().translation;
         assert!(scout_pos.x > -1.0, "scout_pos={scout_pos:?}");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn loads_blender_exported_markers_without_rendering_markers() {
+        let dir = std::env::temp_dir().join(format!("ferrix-markers-play-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.ron");
+        let ron = r#"(
+    version: 1,
+    kind: Scene,
+    entities: [
+        (
+            id: 1,
+            name: Some("RoomWall"),
+            transform: Some((
+                translation: (0.0, 1.0, -4.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (4.0, 2.0, 0.5),
+            )),
+            components: [
+                (key: "ferrix.timeline", value: Past),
+                (key: "ferrix.pack", value: Ep01),
+                (key: "ferrix.quality_tier", value: All),
+                (key: "ferrix.visual", value: (shape: Box, color: (0.5, 0.5, 0.5), roughness: 0.8, emissive: 0.0)),
+            ],
+        ),
+        (
+            id: 2,
+            name: Some("WallCollider"),
+            transform: Some((
+                translation: (0.0, 1.0, -4.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (4.0, 2.0, 0.5),
+            )),
+            components: [
+                (key: "ferrix.collider", value: (shape: Box)),
+                (key: "ferrix.body", value: (motion: Fixed, shape: Box)),
+            ],
+        ),
+        (
+            id: 3,
+            name: Some("AmbushTrigger"),
+            transform: Some((
+                translation: (0.0, 1.0, -2.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (2.0, 2.0, 2.0),
+            )),
+            components: [
+                (key: "ferrix.trigger", value: (id: "ambush", bounds: (2.0, 2.0, 2.0), timeline: Ash, once: true, script_hook: "")),
+            ],
+        ),
+        (
+            id: 4,
+            name: Some("WhisperAudio"),
+            transform: Some((
+                translation: (2.0, 1.5, -1.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+            components: [
+                (key: "ferrix.audio_marker", value: (id: "whisp", cue_id: "ent_mimic_mary_01", mimic_slot: Some("mary"), inner_radius: 2.0, outer_radius: 12.0, occlusion_weight: 0.5, timeline: All)),
+            ],
+        ),
+        (
+            id: 5,
+            name: Some("EntrySpawn"),
+            transform: Some((
+                translation: (1.5, 0.0, 3.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+            components: [
+                (key: "ferrix.spawn", value: (id: "entry", timeline: All, yaw: 0.5)),
+            ],
+        ),
+        (
+            id: 6,
+            name: Some("WalkNav"),
+            transform: Some((
+                translation: (0.0, 0.0, 0.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (10.0, 0.1, 10.0),
+            )),
+            components: [
+                (key: "ferrix.nav_marker", value: (kind: Walkable)),
+            ],
+        ),
+        (
+            id: 7,
+            name: Some("ColdLamp"),
+            transform: Some((
+                translation: (0.0, 2.5, 0.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+            components: [
+                (key: "ferrix.light", value: (color: (0.8, 0.9, 1.0), intensity: 3.0, range: 10.0)),
+                (key: "ferrix.light_class", value: ColdLight),
+            ],
+        ),
+    ],
+)"#;
+        std::fs::write(&path, ron).unwrap();
+        let live = LiveScene::load(&path, false).unwrap();
+        assert!((live.player_pos.x - 1.5).abs() < 1e-4);
+        assert!((live.player_pos.z - 3.0).abs() < 1e-4);
+        assert!((live.yaw - 0.5).abs() < 1e-4);
+        let rendered_ids: Vec<u64> = live.render_order.iter().map(|&(_, sid)| sid).collect();
+        assert_eq!(rendered_ids, vec![1, 7]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

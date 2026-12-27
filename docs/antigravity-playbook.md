@@ -28,7 +28,7 @@
   - [x] `.agents/skills/ferrix-pack/SKILL.md`
 - [ ] Build and install standalone Ferrix CLI & MCP binaries (`cargo build --release --locked -p ferrix_hub --bin ferrix` -> after Phase 1: `-p ferrix_cli -p ferrix_mcp -p horror_kit`, then `ferrix install --dir ~/.local/bin`).
 - [ ] Register `ferrix` in Antigravity's MCP configuration (`Customizations > MCP` or CLI config) and verify tool discovery with `ferrix doctor`.
-- [ ] Run Kickoff 1 (`/plan` Phase 1 GPUI Editor/Hub removal) in an isolated Git branch and review the checklist in `/artifact`.
+- [x] Run Kickoff 1 (`/plan` Phase 1 GPUI Editor/Hub removal) in an isolated Git branch and review the checklist in `/artifact`.
 
 ## 3. Antigravity MCP Configuration (`mcp_config.json`)
 
@@ -37,23 +37,23 @@
   "mcpServers": {
     "ferrix": {
       "command": "ferrix",
-      "args": ["mcp", "--project", "."]
+      "args": ["mcp", "--project", ".", "--with-blender"]
     }
   }
 }
 ```
 
-*(Append `"--with-blender"` once Blender Phase 1 lands in `ferrix_mcp`.)*
+*(`--with-blender` is now supported natively in pure-Rust `ferrix_mcp` with live Blender 5.0 TCP session support and automatic headless `blender --background` fallback; omit `"--with-blender"` if you only need native Ferrix ECS/scene/HUD tools.)*
 
 ## 4. Sequential `/plan` Kickoff Prompts for Antigravity
 
 Run these phases sequentially in Antigravity so each PR stays small, reviewable in `/artifact`, and green on CI:
 
-- [ ] **Kickoff 1 (Engine Phase 1 — Strip GPUI Editor & Hub):**
+- [x] **Kickoff 1 (Engine Phase 1 — Strip GPUI Editor & Hub):**
   ```text
   /plan Read @docs/engine-roadmap.md (Section 2: Phase 1) and @AGENTS.md. Create a plan to remove crates/ferrix_editor, strip the GPUI ferrix_hub binary and gpui/objc2 dependencies, rename crates/ferrix_hub to crates/ferrix_cli with #![forbid(unsafe_code)], update CI, and verify cargo +1.87.0 test --workspace --locked passes.
   ```
-- [ ] **Kickoff 2 (Blender Phase 1 & 2 — Pure-Rust Bridge + Multi-Collection Exporter):**
+- [x] **Kickoff 2 (Blender Phase 1 & 2 — Pure-Rust Bridge + Multi-Collection Exporter):**
   ```text
   /plan Read @docs/blender-addon-spec.md (Sections 2, 3, and 4). Replace the Node.js tools/blender/server.mjs sidecar with a native Rust TCP + headless bridge in ferrix_mcp and ferrix_cli, replace single-mesh tools/export_glb.py with the multi-collection PBR + .ron scene exporter preserving stable SceneIds and .overrides.ron, and pass headless Blender smoke tests.
   ```

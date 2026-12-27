@@ -1660,6 +1660,7 @@ dependencies = [
  "ferrix_nav",
  "ferrix_physics",
  "ferrix_render",
+ "ferrix_scene",
  "ferrix_script",
  "ferrix_terrain",
  "ferrix_ui",

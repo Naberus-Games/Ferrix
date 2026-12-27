@@ -12,7 +12,16 @@ pub mod project;
 pub mod updater;
 
 pub use auth::{AuthStatus, detect_gh_auth};
-pub use blender::{BlenderAddonStatus, detect_blender_addon, install_blender_addon};
+pub use blender::{
+    BlenderAddonStatus, BlenderDoctorReport, BlenderExecOptions, BlenderExportOptions,
+    BlenderExportReport, BlenderExportSceneResult, BlenderExportState, BlenderExportStateEntry,
+    BlenderExportedGlb, BlenderLiveSessionStatus, EXPORT_STATE_REL, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES, MIN_BLENDER_MAJOR, blender_doctor, default_session_file,
+    detect_blender_addon, detect_blender_addons_dir, detect_blender_executable, exec_blender_tool,
+    export_blender_project, install_blender_addon, install_blender_addon_auto,
+    parse_blender_manifest_version, parse_blender_version, probe_blender_live_session,
+    probe_blender_version, register_exported_glbs,
+};
 pub use export::{
     CustomExport, ExportError, ExportFileEntry, ExportManifest, ExportOptions, ExportPreset,
     ExportPresetStore, ExportPreview, ExportReport, ExportTarget, cook_project, export_project,

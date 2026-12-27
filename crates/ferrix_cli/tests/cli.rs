@@ -1,9 +1,10 @@
 use ferrix_cli::{
-    CliError, ProjectTemplate, create_project, delete_project, detect_blender_addon,
-    discover_projects, install_blender_addon, pin_engine_version, pull_project_scene,
-    rename_project, summarize_cache, verify_project_assets,
+    BlenderExportedGlb, CliError, ProjectTemplate, blender_doctor, create_project, delete_project,
+    detect_blender_addon, discover_projects, install_blender_addon, install_blender_addon_auto,
+    pin_engine_version, pull_project_scene, register_exported_glbs, rename_project,
+    summarize_cache, verify_project_assets,
 };
-use ferrix_storage::{AssetCache, AssetEntry, AssetFormat, AssetLock};
+use ferrix_storage::{AssetCache, AssetEntry, AssetFormat, AssetLock, sha256_hex};
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -132,6 +133,42 @@ fn blender_addon_install_copies_python_package() {
 
     let after = detect_blender_addon(&repo_root, Some(&addons));
     assert_eq!(after.installed_dir, Some(installed));
+
+    // Auto-install with explicit override and doctor report serialization.
+    let addons_auto = root.join("addons_auto");
+    let installed_auto = install_blender_addon_auto(&repo_root, Some(&addons_auto)).unwrap();
+    let report = blender_doctor(&repo_root, Some(&addons_auto));
+    assert_eq!(report.addons_dir, Some(addons_auto));
+    assert_eq!(report.addon_status.installed_dir, Some(installed_auto));
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(json.contains("\"addon_status\""));
+    assert!(json.contains("\"live_session\""));
+
+    // Registering exported GLBs updates assets.lock and passes `verify_project_assets`.
+    let proj_dir = root.join("export_lock_proj");
+    create_project(&proj_dir, "ExportLock", ProjectTemplate::Empty, "0.2.0").unwrap();
+    let glb_rel = "assets/levels/barn/barn_core.glb";
+    let glb_abs = proj_dir.join(glb_rel);
+    fs::create_dir_all(glb_abs.parent().unwrap()).unwrap();
+    let glb_bytes = b"glTF-mock-payload";
+    fs::write(&glb_abs, glb_bytes).unwrap();
+    let count = register_exported_glbs(
+        &proj_dir,
+        "barn",
+        &[BlenderExportedGlb {
+            path: glb_rel.into(),
+            sha256: sha256_hex(glb_bytes),
+            bytes: glb_bytes.len() as u64,
+            triangles: 12,
+            timeline: "All".into(),
+            pack: "Core".into(),
+            quality_tier: "All".into(),
+            instanced: false,
+        }],
+    )
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(verify_project_assets(&proj_dir, Some("barn")).unwrap(), 1);
 
     let _ = fs::remove_dir_all(&root);
 }
