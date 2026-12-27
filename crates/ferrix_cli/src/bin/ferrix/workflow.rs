@@ -1381,6 +1381,21 @@ fn ik_cmd(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result
     run_batch(root, scene_arg, &batch)
 }
 
+fn validate_open_view(view: Option<&str>) -> Result<()> {
+    match view {
+        Some("scene") => Ok(()),
+        None => Err(
+            "expected `open scene` (GPUI editor views were removed; use `ferrix play` / `ferrix open scene`, `ferrix scene render`, `ferrix mcp`, or Blender 5.0)"
+                .into(),
+        ),
+        Some(v @ ("editor" | "ui" | "code" | "assets" | "timeline")) => Err(format!(
+            "`ferrix open {v}` was removed with the GPUI editor; use `ferrix play` / `ferrix open scene`, `ferrix scene render`, `ferrix mcp`, or Blender 5.0 instead"
+        )
+        .into()),
+        Some(v) => Err(format!("unknown view {v:?}; expected `scene`").into()),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn execute(mut args: Vec<String>) -> Result<()> {
     let action = args.remove(0);
@@ -1402,6 +1417,12 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
     }
     if action == "blender" {
         return blender_cmd(args);
+    }
+    if action == "open" {
+        let mut preview = args.clone();
+        let _ = option(&mut preview, "--project");
+        let _ = option(&mut preview, "--scene");
+        validate_open_view(preview.first().map(String::as_str))?;
     }
     let root = PathBuf::from(option(&mut args, "--project")?.ok_or("missing --project")?)
         .canonicalize()?;
@@ -1479,22 +1500,15 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
                 }
                 Ok(())
             } else {
+                cmd.stdin(Stdio::null());
                 run(&mut cmd)
             }
         }
         "open" => {
-            let view = args.first().cloned().ok_or(
-                "expected `open scene` (GPUI editor views were removed; use `ferrix play` / `ferrix open scene`, `ferrix scene render`, `ferrix mcp`, or Blender 5.0)",
-            )?;
+            let view = args.first().cloned();
+            validate_open_view(view.as_deref())?;
             args.remove(0);
-            match view.as_str() {
-                "scene" => play_scene(&scene_path, &args),
-                "editor" | "ui" | "code" | "assets" | "timeline" => Err(format!(
-                    "`ferrix open {view}` was removed with the GPUI editor; use `ferrix play` / `ferrix open scene`, `ferrix scene render`, `ferrix mcp`, or Blender 5.0 instead"
-                )
-                .into()),
-                _ => Err(format!("unknown view {view:?}; expected `scene`").into()),
-            }
+            play_scene(&scene_path, &args)
         }
         "play" => play_scene(&scene_path, &args),
         "build" => build_project(&root, args),
@@ -1776,21 +1790,26 @@ mod tests {
         let proj_str = proj.display().to_string();
 
         for removed_view in ["editor", "ui", "code", "assets", "timeline"] {
-            let err = execute(vec![
-                "open".into(),
-                removed_view.into(),
-                "--project".into(),
+            for target_proj in [
                 proj_str.clone(),
-            ])
-            .unwrap_err()
-            .to_string();
-            assert!(
-                err.contains("ferrix play")
-                    && err.contains("ferrix scene render")
-                    && err.contains("ferrix mcp")
-                    && err.contains("Blender 5.0"),
-                "expected migration guidance for `{removed_view}`, got: {err}"
-            );
+                tmp.path().join("nonexistent_proj").display().to_string(),
+            ] {
+                let err = execute(vec![
+                    "open".into(),
+                    removed_view.into(),
+                    "--project".into(),
+                    target_proj,
+                ])
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    err.contains("ferrix play")
+                        && err.contains("ferrix scene render")
+                        && err.contains("ferrix mcp")
+                        && err.contains("Blender 5.0"),
+                    "expected migration guidance for `{removed_view}`, got: {err}"
+                );
+            }
         }
 
         // `open scene` routes into `play_scene`, validating play options without invoking a removed editor.

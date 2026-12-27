@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     error::Error,
-    io::Read,
+    io::{IsTerminal, Read},
     path::{Path, PathBuf},
 };
 
@@ -105,12 +105,17 @@ fn play_test(
         Some(p) => root.join(p),
         None => ferrix_mcp::resolve_default_scene(root),
     };
-    let mut raw = String::new();
-    std::io::stdin().read_to_string(&mut raw)?;
-    let script: ferrix_mcp::PlayTestScript = if raw.trim().is_empty() {
+    let stdin = std::io::stdin();
+    let script: ferrix_mcp::PlayTestScript = if stdin.is_terminal() {
         ferrix_mcp::PlayTestScript::default()
     } else {
-        serde_json::from_str(&raw)?
+        let mut raw = String::new();
+        stdin.lock().read_to_string(&mut raw)?;
+        if raw.trim().is_empty() {
+            ferrix_mcp::PlayTestScript::default()
+        } else {
+            serde_json::from_str(&raw)?
+        }
     };
     let report = ferrix_mcp::run_play_test(&scene_path, &script, pov_out)?;
     println!("{}", serde_json::to_string(&report)?);

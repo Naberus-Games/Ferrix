@@ -94,3 +94,59 @@ fn batch_requires_explicit_final_save() {
         json!([3.0, 2.0, 1.0])
     );
 }
+
+#[test]
+fn play_test_handles_null_and_piped_stdin() {
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(".ferrix");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("sandbox.ron"),
+        include_str!("../../../examples/physics/.ferrix/sandbox.ron"),
+    )
+    .unwrap();
+
+    // Null stdin uses default PlayTestScript without blocking.
+    let null_out = Command::new(env!("CARGO_BIN_EXE_ferrix_mcp"))
+        .arg(project.path())
+        .arg("--play-test")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        null_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&null_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&null_out.stdout).unwrap();
+    assert_eq!(report["passed"], true);
+
+    // Piped JSON script is parsed and evaluated cleanly.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrix_mcp"))
+        .arg(project.path())
+        .arg("--play-test")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"steps":[{"ticks":15,"input":{"forward":1.0},"assert":{"grounded":true}}]}"#,
+        )
+        .unwrap();
+    let piped_out = child.wait_with_output().unwrap();
+    assert!(
+        piped_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&piped_out.stderr)
+    );
+    let piped_report: Value = serde_json::from_slice(&piped_out.stdout).unwrap();
+    assert_eq!(piped_report["passed"], true);
+    assert_eq!(piped_report["total_ticks"], 15);
+}

@@ -5,7 +5,7 @@
 //! triggers, spatial audio markers, collision proxies, spawn points, and
 //! navigation markers round-trip deterministically through `.ron` scenes.
 
-use ferrix_core::prelude::SceneRegistry;
+use ferrix_core::prelude::{Entity, SceneRegistry, World};
 use serde::{Deserialize, Serialize};
 
 pub const TIMELINE_KEY: &str = "ferrix.timeline";
@@ -170,6 +170,27 @@ pub enum NavMarkerKind {
 #[serde(default)]
 pub struct NavMarker {
     pub kind: NavMarkerKind,
+}
+
+/// Returns `true` when `entity` carries a non-visual gameplay marker
+/// (`ferrix.collider`, `ferrix.trigger`, `ferrix.audio_marker`, `ferrix.spawn`,
+/// or `ferrix.nav_marker`) or audio-only component (`ferrix.audio`, `ferrix.reverb`)
+/// without any renderable visual, mesh, or point light component.
+#[must_use]
+pub fn is_non_visual_marker(world: &World, entity: Entity) -> bool {
+    let has_non_visual_tag = world.get::<CollisionProxy>(entity).is_some()
+        || world.get::<TriggerVolume>(entity).is_some()
+        || world.get::<AudioMarker>(entity).is_some()
+        || world.get::<SpawnPoint>(entity).is_some()
+        || world.get::<NavMarker>(entity).is_some()
+        || world.get::<ferrix_audio::Emitter>(entity).is_some()
+        || world.get::<ferrix_audio::ReverbZone>(entity).is_some();
+    has_non_visual_tag
+        && world.get::<crate::Visual>(entity).is_none()
+        && world
+            .get::<ferrix_render::scene::MeshAsset>(entity)
+            .is_none()
+        && world.get::<crate::PointLight>(entity).is_none()
 }
 
 /// Register all 9 Blender metadata and gameplay marker components on `registry`.

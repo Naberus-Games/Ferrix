@@ -6,7 +6,7 @@ pub mod prefab;
 use ferrix_core::prelude::{SceneRegistry, Vec3};
 pub use markers::{
     AudioMarker, ColliderShape, CollisionProxy, LightClass, NavMarker, NavMarkerKind, PackId,
-    QualityTier, SpawnPoint, TimelineState, TriggerVolume,
+    QualityTier, SpawnPoint, TimelineState, TriggerVolume, is_non_visual_marker,
 };
 use std::{
     collections::BTreeMap,

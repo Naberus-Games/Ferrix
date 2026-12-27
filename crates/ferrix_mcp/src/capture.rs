@@ -94,16 +94,20 @@ fn build_scene_drawables(
         });
         let visual = world.get::<Visual>(e).copied();
         if mesh.is_some() || visual.is_some() || world.get::<Transform>(e).is_some() {
-            // Skip pure light entities that have neither mesh nor visual.
-            if mesh.is_none() && visual.is_none() && world.get::<PointLight>(e).is_some() {
+            // Skip pure light entities and non-visual gameplay/audio markers
+            // that have neither mesh nor visual.
+            if mesh.is_none()
+                && visual.is_none()
+                && (world.get::<PointLight>(e).is_some()
+                    || ferrix_scene::is_non_visual_marker(world, e))
+            {
                 continue;
             }
-            let vis = visual.unwrap_or(Visual {
-                shape: ferrix_scene::MeshShape::Box,
-                color: [0.22, 0.62, 0.88],
-                roughness: 0.42,
-                emissive: 0.0,
-            });
+            let mut vis = visual.unwrap_or_default();
+            if visual.is_none() && mesh.is_some() {
+                vis.color = [1.0; 3];
+                vis.roughness = 1.0;
+            }
             let material = world
                 .get::<ferrix_scene::MaterialSlots>(e)
                 .and_then(|m| m.slot(0))
@@ -349,4 +353,179 @@ pub fn png(model: Mat4, panels: &[Panel]) -> Result<Vec<u8>, Box<dyn std::error:
         model,
     );
     readback_png(&device, &queue, &texture, 768, 512, panels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn build_scene_drawables_skips_marker_and_audio_only_entities() {
+        let reg = ferrix_scene::registry().unwrap();
+        let ron = r#"(
+    version: 1,
+    kind: Scene,
+    entities: [
+        (
+            id: 1,
+            name: Some("RoomMesh"),
+            transform: Some((translation: (1.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.mesh", value: (file: "assets/levels/room_core.glb")),
+                (key: "ferrix.timeline", value: Past),
+                (key: "ferrix.pack", value: Ep01),
+            ],
+        ),
+        (
+            id: 2,
+            name: Some("VisualCrate"),
+            transform: Some((translation: (2.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.visual", value: (shape: Cylinder, color: (0.9, 0.4, 0.1), roughness: 0.3, emissive: 0.2)),
+            ],
+        ),
+        (
+            id: 3,
+            name: Some("ColdLight"),
+            transform: Some((translation: (3.0, 2.5, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.light", value: (color: (0.8, 0.9, 1.0), intensity: 4.0, range: 10.0)),
+                (key: "ferrix.light_class", value: ColdLight),
+            ],
+        ),
+        (
+            id: 4,
+            name: Some("Floor_BoxCollider"),
+            transform: Some((translation: (4.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (10.0, 0.2, 10.0))),
+            components: [
+                (key: "ferrix.collider", value: (shape: Box)),
+                (key: "ferrix.body", value: (motion: Fixed, shape: Box)),
+            ],
+        ),
+        (
+            id: 5,
+            name: Some("Trigger_Entry"),
+            transform: Some((translation: (5.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (2.0, 2.0, 2.0))),
+            components: [
+                (key: "ferrix.trigger", value: (id: "entry", bounds: (2.0, 2.0, 2.0), timeline: All, once: true, script_hook: "")),
+            ],
+        ),
+        (
+            id: 6,
+            name: Some("Audio_Whisper"),
+            transform: Some((translation: (6.0, 1.5, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.audio_marker", value: (id: "whisper", cue_id: "sfx_whisper", mimic_slot: None, inner_radius: 1.0, outer_radius: 8.0, occlusion_weight: 0.5, timeline: All)),
+            ],
+        ),
+        (
+            id: 7,
+            name: Some("Spawn_Player"),
+            transform: Some((translation: (7.0, 0.0, 4.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.spawn", value: (id: "player_start", timeline: All, yaw: 0.0)),
+            ],
+        ),
+        (
+            id: 8,
+            name: Some("Nav_Walkable"),
+            transform: Some((translation: (8.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (8.0, 0.1, 8.0))),
+            components: [
+                (key: "ferrix.nav_marker", value: (kind: Walkable)),
+            ],
+        ),
+        (
+            id: 9,
+            name: Some("AudioEmitterOnly"),
+            transform: Some((translation: (9.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.audio", value: (file: "assets/hum.wav", looping: true, volume_db: -10.0, range: 12.0)),
+            ],
+        ),
+        (
+            id: 10,
+            name: Some("ReverbOnly"),
+            transform: Some((translation: (10.0, 2.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (8.0, 5.0, 7.0))),
+            components: [
+                (key: "ferrix.reverb", value: (mix: 0.4, fade: 0.5)),
+            ],
+        ),
+        (
+            id: 11,
+            name: Some("DebugTriggerVisual"),
+            transform: Some((translation: (11.0, 0.5, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.trigger", value: (id: "debug", bounds: (1.0, 1.0, 1.0), timeline: All, once: false, script_hook: "")),
+                (key: "ferrix.visual", value: (shape: Sphere, color: (0.1, 0.8, 0.3), roughness: 0.5, emissive: 0.0)),
+            ],
+        ),
+        (
+            id: 12,
+            name: Some("TaggedMesh"),
+            transform: Some((translation: (12.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.collider", value: (shape: ConvexHull)),
+                (key: "ferrix.mesh", value: (file: "assets/prop.glb")),
+            ],
+        ),
+        (
+            id: 13,
+            name: Some("SandboxCube"),
+            transform: Some((translation: (13.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+        ),
+        (
+            id: 14,
+            name: Some("LitMarker"),
+            transform: Some((translation: (14.0, 2.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.spawn", value: (id: "lit", timeline: All, yaw: 0.0)),
+                (key: "ferrix.light", value: (color: (1.0, 0.7, 0.4), intensity: 2.5, range: 6.0)),
+            ],
+        ),
+    ],
+)"#;
+        let world = reg.from_ron(ron).unwrap();
+        let root = PathBuf::from("/tmp/ferrix_capture_unit");
+        let (objects, lights) = build_scene_drawables(&world, &root);
+
+        // Included drawables: 1 (mesh), 2 (visual), 11 (marker+visual), 12 (marker+mesh), 13 (plain transform).
+        let xs: Vec<f32> = objects.iter().map(|o| o.model.w_axis.x).collect();
+        assert_eq!(xs, vec![1.0, 2.0, 11.0, 12.0, 13.0]);
+
+        // Mesh-only entities preserve untinted GLB PBR albedo/roughness (matching horror_kit).
+        assert_eq!(
+            objects[0].mesh.as_deref(),
+            Some(&root.join("assets/levels/room_core.glb"))
+        );
+        assert_eq!(objects[0].color, [1.0, 1.0, 1.0]);
+        assert!((objects[0].roughness - 1.0).abs() < 1e-6);
+
+        // Visual entity keeps its explicit shape and color.
+        assert_eq!(objects[1].shape, PrimitiveShape::Cylinder);
+        assert_eq!(objects[1].color, [0.9, 0.4, 0.1]);
+
+        // Plain transform fallback keeps default blue box.
+        assert_eq!(objects[4].shape, PrimitiveShape::Box);
+        assert_eq!(objects[4].color, [0.22, 0.62, 0.88]);
+
+        // Light entities (3 and 14) emit SceneLights without fallback boxes.
+        let light_xs: Vec<f32> = lights.iter().map(|l| l.position[0]).collect();
+        assert_eq!(light_xs, vec![3.0, 14.0]);
+    }
+
+    #[test]
+    fn build_scene_drawables_keeps_physics_pendulum_and_skips_reverb_zone() {
+        let reg = ferrix_scene::registry().unwrap();
+        let world = reg
+            .from_ron(include_str!(
+                "../../../examples/physics/.ferrix/sandbox.ron"
+            ))
+            .unwrap();
+        let (objects, lights) = build_scene_drawables(&world, Path::new("."));
+        // Entities 1..=5 render (including Pendulum #5); Entity 6 (Reverb area) is skipped.
+        assert_eq!(objects.len(), 5);
+        assert_eq!(lights, Vec::new());
+    }
 }
