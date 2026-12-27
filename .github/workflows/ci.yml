@@ -51,6 +51,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
       - run: python3 tools/blender/schema.py && git diff --exit-code -- tools/blender/ferrix_blender/tools.json
       - run: python3 tools/blender/package.py && python3 -m compileall -q tools/blender/ferrix_blender tools/export_glb.py
+      - run: python3 -B tools/test_blender_addon.py
       - run: python3 -B tools/test_export_glb.py
       - run: cargo test -p ferrix_cli -p ferrix_mcp --locked
   address-sanitizer:

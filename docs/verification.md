@@ -462,44 +462,76 @@ The default build omits the watcher and Blender launcher.
 ## M3.5 Blender MCP add-on
 
 Open a trusted project in Blender 5.0+ in Object Mode. In the 3D View, press
-**N**, open **Ferrix** and click **Start MCP**. In an Antigravity or MCP
-client session running `ferrix mcp --project <dir> --with-blender`, try “List
-the visible Blender meshes” or “Create a two-unit crate at (0, 0, 1), bevel it
-by 0.04 and unwrap it at 60 degrees.” Review your edits before saving.
-**Stop MCP** ends access. Opening another file stops the connection. Only one
-local Blender session should listen at a time.
+**N** and open the **Ferrix** sidebar tab, which provides four modular authoring
+panels:
+
+- **`FERRIX_PT_connection` (Bridge & Live Link)**: **Start MCP** / **Stop MCP**
+  toggle, active port and project badge, `.ferrix/project.ron` project-root
+  auto-detection, **Auto-Export on Save (Ctrl+S)** (`bpy.app.handlers.save_post`),
+  and **Play Here in Ferrix** (`ferrix play --project <dir> --scene <current> --state <active_timeline> --dev-overlay`).
+- **`FERRIX_PT_collections` (Timeline & Layer Switcher)**: one-click **Scaffold
+  Ferrix Collections** (`CORE_Base`, `STATE_*`, `TIER_*`, `MARK_*` with Blender
+  5.0 color tags) and **Viewport State Preview** toggles (`All`, `Past`,
+  `Present`, `Ash`, `DoubleExposure`).
+- **`FERRIX_PT_entity` (Entity, Marker & Light Inspector)**: read-only `SceneId`
+  (plus regenerate-on-duplicate), `pack`, `timeline`, `quality_tier`,
+  `material_slot_0`, and context-sensitive controls for `LightClass`
+  (`ColdLight` / `FlameAsh`), trigger `hook_id`/`script_file`/`once`, spatial
+  audio `audio_cue`/`mimic_slot`/radii, and collider shape selection.
+- **`FERRIX_PT_validate` (Pre-Flight Check)**: checks unapplied scale/rotation,
+  missing UVs, non-`snake_case` names, duplicate `SceneId`s, and episodic
+  spoiler-pack boundaries, optionally runs `ferrix check`, triggers full scene
+  export, and selects failing objects in one click.
+
+Click **Start MCP**, then in an Antigravity or MCP client session running
+`ferrix mcp --project <dir> --with-blender`, try “Scaffold the Ferrix
+collections” or “Create a two-unit crate at (0, 0, 1), bevel it by 0.04 and
+unwrap it at 60 degrees.” Review your edits before saving. **Stop MCP** ends
+access. Opening another file stops the connection. Only one local Blender
+session should listen at a time.
 
 The pure-Rust bridge in [blender_bridge.rs](../crates/ferrix_mcp/src/blender_bridge.rs)
 (exposed via `ferrix mcp --project <dir> --with-blender` and
 `ferrix blender exec`) replaces the retired Node.js sidecar completely — zero
-Node.js or npm packages are required. The Python add-on accepts bounded tool
-requests on a random IPv4 loopback port (`127.0.0.1:<port>`) and validates a
-per-session 64-hex token stored in `~/.ferrix-blender/session.json` (with
-512 KiB request and 1 MiB response limits). When no live Blender GUI session
-is active (or when `--blender-headless` / `--headless` or `--blender-blend` /
-`--blend` is passed), the Rust bridge automatically falls back to executing
-`ferrix_blender.actions.call(tool, args)` via `blender --background --factory-startup --disable-autoexec`.
-Any process running as that user can potentially read the session token. Start
-only for trusted clients. There is no arbitrary Python or shell tool. Blender
-runs commands on its main thread. Baking and exporting can pause the UI. A
-client timeout does not roll back a command. Inspect the scene before retrying.
+Node.js or npm packages are required. The modular Python add-on
+(`tools/blender/ferrix_blender/{__init__,server,props,exporter,validators,ui,actions}.py`)
+accepts bounded tool requests on a random IPv4 loopback port (`127.0.0.1:<port>`)
+and validates a per-session 64-hex token stored alongside `project_dir` in
+`~/.ferrix-blender/session.json` (with 512 KiB request and 1 MiB response
+limits). When no live Blender GUI session is active (or when
+`--blender-headless` / `--headless` or `--blender-blend` / `--blend` is passed),
+the Rust bridge automatically falls back to executing
+`ferrix_blender.actions.call(tool, args)` via
+`blender --background --factory-startup --disable-autoexec`. Any process running
+as that user can potentially read the session token. Start only for trusted
+clients. There is no arbitrary Python or shell tool. Blender runs commands on
+its main thread. Baking and exporting can pause the UI. A client timeout does
+not roll back a command. Inspect the scene before retrying.
 
 | Tool suffix after `blender_` | Operation |
 |---|---|
-| `scene` | Inspect up to 100 visible meshes, modifiers, UVs and shape keys |
+| `scene`, `scene_tree` | Inspect up to 100 visible meshes, or query the full collection/object tree with `SceneId`s, `ferrix.*` tags, polycounts, materials and timeline visibility |
+| `collection_scaffold`, `move_to_collection` | Create or verify standard Ferrix `CORE_*`/`STATE_*`/`TIER_*`/`MARK_*` collections with color tags and move objects between them |
+| `set_ferrix_props`, `assign_scene_ids` | Batch-set `ferrix.*` metadata (`pack`, `timeline`, `quality_tier`, `light_class`, markers, audio, material slot) and assign monotonic positive `SceneId`s |
+| `place_marker`, `generate_collision_proxies` | Spawn pre-tagged `MARK_Triggers`/`MARK_Audio`/`MARK_Spawns`/`MARK_Nav` empties or auto-generate box/convex-hull/decimated trimesh colliders in `MARK_Collision` |
+| `batch_normalize`, `duplicate_timeline_variant` | Normalize object/mesh/material/image names to lowercase ASCII `snake_case` (optionally applying static transforms) and duplicate props across `STATE_*` timeline variants with distinct `SceneId`s |
 | `primitive`, `mesh`, `transform` | Create a cube, sphere, cylinder or indexed mesh and set local transforms |
 | `modifier`, `remove_modifier`, `geometry_nodes` | Bevel, solidify, remove Ferrix-prefixed modifiers or add a face extrusion graph |
-| `unwrap`, `pack` | Mark angle seams, unwrap a new UV layer and pack active islands |
-| `bake` | Bake four-sample Cycles ambient occlusion into a packed 32–1024 px image |
-| `weights`, `facs` | Paint a named vertex group and offset its vertices to make a relative facial key, or set an existing key's value |
-| `export` | Export a selected mesh and its armature to a unique GLB in `.ferrix_exports` beside the saved project |
+| `unwrap`, `pack`, `pbr_material` | Mark angle seams, unwrap a new UV layer, pack active islands, and author Principled BSDF materials (with optional `.mat.ron` export) |
+| `bake`, `bake_maps` | Bake Cycles ambient occlusion (`bake`) or `AO`/`NORMAL`/`ROUGHNESS` maps up to `4096×4096` (`bake_maps`) |
+| `weights`, `facs` | Paint a named vertex group and offset its vertices to create or update any of the **52 standard ARKit / FACS** facial shape keys |
+| `validate_scene` | Run pre-export diagnostics (scale/rotation, UVs, `snake_case`, duplicate `SceneId`s, spoiler-pack rules, optional `ferrix check`) returning structured JSON findings |
+| `export`, `export_scene` | Export a single mesh to `.ferrix_exports` (`export`) or perform full multi-collection `.glb` + `scenes/<level>.ron` export preserving `.overrides.ron` (`export_scene`) |
 
-The initial facial controls cover 15 named actions and require authored
-weights. The [schemas](../tools/blender/ferrix_blender/tools.json) list all
-arguments, and [blender_manifest.toml](../tools/blender/ferrix_blender/blender_manifest.toml)
+The `blender_facs` `channel` enum covers all **52 standard ARKit / FACS**
+blendshape names matching `ferrix_render::character`. The
+[schemas](../tools/blender/ferrix_blender/tools.json) list all 26 `blender_*`
+tool arguments, and
+[blender_manifest.toml](../tools/blender/ferrix_blender/blender_manifest.toml)
 declares Blender 5.0 Extensions metadata and permissions. For deterministic
 multi-collection scene export into `assets/levels/<scene>/` and
-`scenes/<scene>.ron`, run `ferrix blender export --project <dir> [--changed] [--save-ids]`.
+`scenes/<scene>.ron`, run `ferrix blender export --project <dir> [--changed] [--save-ids]`
+or invoke `blender_export_scene`.
 
 ### Install, diagnose, or verify
 
@@ -512,24 +544,28 @@ ferrix blender doctor --json
 # Auto-detect Blender 5.0+ add-ons directory and install ferrix_blender
 ferrix blender install
 
-# Package target/ferrix_blender.zip (including blender_manifest.toml)
+# Regenerate tools.json and package target/ferrix_blender.zip (including blender_manifest.toml)
 python3 -B tools/blender/schema.py
 python3 -B tools/blender/package.py
 
-# Pure-Python exporter unit tests + Rust bridge/CLI tests (no Blender required)
+# Pure-Python add-on & exporter unit tests + Rust bridge/CLI tests (no Blender required)
+python3 -B tools/test_blender_addon.py
 python3 -B tools/test_export_glb.py
 cargo test --locked -p ferrix_cli -p ferrix_mcp
 
-# End-to-end Blender 5.0+ MCP + multi-collection export smoke test
+# End-to-end Blender 5.0+ N-Sidebar + 26-tool MCP + multi-collection export smoke test
 FERRIX_BLENDER=/Applications/Blender.app/Contents/MacOS/Blender python3 -B tools/blender/smoke.py
 ```
 
 Configure a project-scoped stdio MCP server named `ferrix` with `ferrix` as the
 command and `["mcp", "--project", ".", "--with-blender"]` as its arguments (or
 invoke `ferrix_mcp <project_dir> --with-blender` directly). `smoke.py`
-installs `target/ferrix_blender.zip` into a temporary Blender profile, verifies
-invalid token rejection on the TCP socket, exercises all 13 `blender_*` tools
-over real stdio JSON-RPC through `ferrix_mcp --with-blender`, and runs a
+installs `target/ferrix_blender.zip` into a temporary Blender profile, asserts
+registration of all 4 N-Sidebar panels and key operators plus `{port, token,
+project_dir}` in `session.json`, verifies invalid token rejection on the TCP
+socket, exercises all **26** `blender_*` tools (including expanded 52-FACS
+channels and `blender_export_scene` with `.overrides.ron` preservation) over
+real stdio JSON-RPC through `ferrix_mcp --with-blender`, and runs a
 multi-collection `tools/export_glb.py` export verifying `.glb` outputs,
 `scenes/<scene>.ron`, untouched `.overrides.ron`, and orphaned-`SceneId`
 warnings.

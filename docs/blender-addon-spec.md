@@ -78,41 +78,41 @@ Every tagged object in Blender stores typed `bpy.props` synced against `schemas/
 
 ## 5. Phase 3 Checklist — Blender 5.0 N-Sidebar Authoring Panels
 
-- [ ] Split `tools/blender/ferrix_blender/` cleanly into modular files (`__init__.py`, `server.py`, `props.py`, `exporter.py`, `validators.py`, `actions.py`, `ui.py`, `tools.json`, `blender_manifest.toml`).
-- [ ] Build **`FERRIX_PT_connection` (Bridge & Live Link Panel)**:
-  - [ ] `Start MCP` / `Stop MCP` toggle + active port/project badge.
-  - [ ] Project root picker (`ferrix_project_dir`) auto-detected from `.ferrix/project.ron`.
-  - [ ] **`Auto-Export on Save (Ctrl+S)`** checkbox (`bpy.app.handlers.save_post`) triggering fast incremental `.glb` + `.ron` export.
-  - [ ] **`Play Here in Ferrix`** button spawning `ferrix play --project <dir> --scene <current> --state <active_timeline> --dev-overlay`.
-- [ ] Build **`FERRIX_PT_collections` (Timeline & Layer Switcher Panel)**:
-  - [ ] **`Scaffold Ferrix Collections`** operator creating `CORE_Base`, `STATE_Past`, `STATE_Present`, `STATE_Ash`, `TIER_RT_Only`, `TIER_Fallback_Baked`, and `MARK_*` with color-coded Blender 5.0 collection tags.
-  - [ ] One-click **Viewport State Preview** radio buttons (`Past` | `Present` | `Ash` | `All`) toggling collection viewport visibility.
-- [ ] Build **`FERRIX_PT_entity` (Entity, Marker & Light Inspector)**:
-  - [ ] Read-only `SceneId` (+ regenerate on duplicate), `pack`, `timeline`, and `quality_tier`.
-  - [ ] Context-sensitive controls for `LightClass`, `Trigger ID` + `.fx` script picker, `Audio Cue` + `Mimic Slot` + 3D radius wireframes, and collider shape selector.
-- [ ] Build **`FERRIX_PT_validate` (Pre-Flight Check Panel)**:
-  - [ ] Checks unapplied scale/rotation, UV presence, lowercase snake_case, and spoiler-pack rules, plus runs `ferrix check --json` and selects failing objects in one click.
+- [x] Split `tools/blender/ferrix_blender/` cleanly into modular files (`__init__.py`, `server.py`, `props.py`, `exporter.py`, `validators.py`, `actions.py`, `ui.py`, `tools.json`, `blender_manifest.toml`).
+- [x] Build **`FERRIX_PT_connection` (Bridge & Live Link Panel)**:
+  - [x] `Start MCP` / `Stop MCP` toggle + active port/project badge.
+  - [x] Project root picker (`ferrix_project_dir`) auto-detected from `.ferrix/project.ron`.
+  - [x] **`Auto-Export on Save (Ctrl+S)`** checkbox (`bpy.app.handlers.save_post`) triggering fast incremental `.glb` + `.ron` export.
+  - [x] **`Play Here in Ferrix`** button spawning `ferrix play --project <dir> --scene <current> --state <active_timeline> --dev-overlay`.
+- [x] Build **`FERRIX_PT_collections` (Timeline & Layer Switcher Panel)**:
+  - [x] **`Scaffold Ferrix Collections`** operator creating `CORE_Base`, `STATE_Past`, `STATE_Present`, `STATE_Ash`, `TIER_RT_Only`, `TIER_Fallback_Baked`, and `MARK_*` with color-coded Blender 5.0 collection tags.
+  - [x] One-click **Viewport State Preview** radio buttons (`Past` | `Present` | `Ash` | `All`) toggling collection viewport visibility.
+- [x] Build **`FERRIX_PT_entity` (Entity, Marker & Light Inspector)**:
+  - [x] Read-only `SceneId` (+ regenerate on duplicate), `pack`, `timeline`, and `quality_tier`.
+  - [x] Context-sensitive controls for `LightClass`, `Trigger ID` + `.fx` script picker, `Audio Cue` + `Mimic Slot` + 3D radius wireframes, and collider shape selector.
+- [x] Build **`FERRIX_PT_validate` (Pre-Flight Check Panel)**:
+  - [x] Checks unapplied scale/rotation, UV presence, lowercase snake_case, and spoiler-pack rules, plus runs `ferrix check --json` and selects failing objects in one click.
 
 ## 6. Phase 4 Checklist — Expanded MCP & Headless Tool Suite for Antigravity (`schema.py`)
 
-- [ ] **Scene & Hierarchy Tools:**
-  - [ ] `blender_scene_tree`: Inspect collections, objects, `SceneId`s, custom `ferrix.*` tags, polycounts, materials, and active timeline visibility.
-  - [ ] `blender_collection_scaffold`: Create or verify standard Ferrix `CORE_*` / `STATE_*` / `TIER_*` / `MARK_*` collections.
-  - [ ] `blender_move_to_collection`: Move one or more objects into a target Ferrix collection.
-  - [ ] `blender_set_ferrix_props`: Batch-set `pack`, `timeline`, `quality_tier`, `light_class`, `marker_kind`, `hook_id`, `script_file`, `audio_cue`, `mimic_slot`, or `material_slot_0`.
-  - [ ] `blender_assign_scene_ids`: Assign deterministic `SceneId`s to all untagged scene objects and return the ID map.
-- [ ] **Level Blockout, Markers & Horror Helpers:**
-  - [ ] `blender_place_marker`: Spawn a pre-tagged `MARK_Triggers`, `MARK_Audio`, `MARK_Spawns`, or `MARK_Nav` empty with exact bounds/radii and Ferrix metadata.
-  - [ ] `blender_generate_collision_proxies`: Auto-generate box, convex-hull, or decimated trimesh colliders in `MARK_Collision`.
-  - [ ] `blender_batch_normalize`: Convert object/mesh/material/image names to lowercase ASCII `snake_case` and optionally apply scale/transforms on static props.
-  - [ ] `blender_duplicate_timeline_variant`: Copy base architectural props from `STATE_Past` into `STATE_Present` or `STATE_Ash` with distinct `SceneId`s.
-- [ ] **Materials, Baking & Hero Character Upgrades:**
-  - [ ] `blender_pbr_material`: Create or update a Principled BSDF material ready for glTF 2.0 + `.mat.ron` export.
-  - [ ] `blender_bake_maps`: Cycles baking of `AO`, `NORMAL`, and `ROUGHNESS` maps up to `4096x4096` into `assets/textures/`.
-  - [ ] `blender_facs`: Expand `channel` enum in `schema.py` from 15 channels to all **52 standard ARKit / FACS blendshape names** matching `ferrix_render::character`.
-- [ ] **Validation & Export Tools:**
-  - [ ] `blender_validate_scene`: Pre-export diagnostics returning structured JSON findings.
-  - [ ] `blender_export_scene`: Full multi-collection `.glb` + `scenes/<level>.ron` export returning file paths, triangle counts, and SHA-256 hashes.
+- [x] **Scene & Hierarchy Tools:**
+  - [x] `blender_scene_tree`: Inspect collections, objects, `SceneId`s, custom `ferrix.*` tags, polycounts, materials, and active timeline visibility.
+  - [x] `blender_collection_scaffold`: Create or verify standard Ferrix `CORE_*` / `STATE_*` / `TIER_*` / `MARK_*` collections.
+  - [x] `blender_move_to_collection`: Move one or more objects into a target Ferrix collection.
+  - [x] `blender_set_ferrix_props`: Batch-set `pack`, `timeline`, `quality_tier`, `light_class`, `marker_kind`, `hook_id`, `script_file`, `audio_cue`, `mimic_slot`, or `material_slot_0`.
+  - [x] `blender_assign_scene_ids`: Assign deterministic `SceneId`s to all untagged scene objects and return the ID map.
+- [x] **Level Blockout, Markers & Horror Helpers:**
+  - [x] `blender_place_marker`: Spawn a pre-tagged `MARK_Triggers`, `MARK_Audio`, `MARK_Spawns`, or `MARK_Nav` empty with exact bounds/radii and Ferrix metadata.
+  - [x] `blender_generate_collision_proxies`: Auto-generate box, convex-hull, or decimated trimesh colliders in `MARK_Collision`.
+  - [x] `blender_batch_normalize`: Convert object/mesh/material/image names to lowercase ASCII `snake_case` and optionally apply scale/transforms on static props.
+  - [x] `blender_duplicate_timeline_variant`: Copy base architectural props from `STATE_Past` into `STATE_Present` or `STATE_Ash` with distinct `SceneId`s.
+- [x] **Materials, Baking & Hero Character Upgrades:**
+  - [x] `blender_pbr_material`: Create or update a Principled BSDF material ready for glTF 2.0 + `.mat.ron` export.
+  - [x] `blender_bake_maps`: Cycles baking of `AO`, `NORMAL`, and `ROUGHNESS` maps up to `4096x4096` into `assets/textures/`.
+  - [x] `blender_facs`: Expand `channel` enum in `schema.py` from 15 channels to all **52 standard ARKit / FACS blendshape names** matching `ferrix_render::character`.
+- [x] **Validation & Export Tools:**
+  - [x] `blender_validate_scene`: Pre-export diagnostics returning structured JSON findings.
+  - [x] `blender_export_scene`: Full multi-collection `.glb` + `scenes/<level>.ron` export returning file paths, triangle counts, and SHA-256 hashes.
 
 ## 7. Verification Gate Before Checking `[x]`
 

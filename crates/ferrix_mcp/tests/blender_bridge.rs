@@ -154,10 +154,51 @@ fn server_with_blender_lists_and_dispatches_blender_scene() {
     .unwrap();
 
     // Embedded tool catalog sanity check.
+    let all_tools = tools_with_blender();
     let native_count = tools().len();
     let blender_count = blender_tools().len();
-    assert_eq!(blender_count, 13);
-    assert_eq!(tools_with_blender().len(), native_count + blender_count);
+    assert_eq!(blender_count, 26);
+    assert_eq!(all_tools.len(), native_count + blender_count);
+
+    for required in [
+        "blender_scene_tree",
+        "blender_collection_scaffold",
+        "blender_move_to_collection",
+        "blender_set_ferrix_props",
+        "blender_assign_scene_ids",
+        "blender_place_marker",
+        "blender_generate_collision_proxies",
+        "blender_batch_normalize",
+        "blender_duplicate_timeline_variant",
+        "blender_pbr_material",
+        "blender_bake_maps",
+        "blender_validate_scene",
+        "blender_export_scene",
+    ] {
+        assert!(
+            all_tools.iter().any(|t| t.name.as_ref() == required),
+            "missing Phase 4 tool {required}"
+        );
+    }
+
+    let facs_tool = all_tools
+        .iter()
+        .find(|t| t.name.as_ref() == "blender_facs")
+        .expect("blender_facs tool must exist");
+    let facs_channels = facs_tool
+        .input_schema
+        .get("properties")
+        .and_then(|v| v.get("channel"))
+        .and_then(|v| v.get("enum"))
+        .and_then(Value::as_array)
+        .expect("blender_facs.channel enum must be an array");
+    assert_eq!(facs_channels.len(), 52);
+    for sample in ["mouthSmileLeft", "eyeWideLeft", "jawLeft", "tongueOut"] {
+        assert!(
+            facs_channels.iter().any(|v| v.as_str() == Some(sample)),
+            "missing ARKit/FACS channel {sample}"
+        );
+    }
 
     // Without Blender enabled, `blender_scene` is rejected.
     let plain = Server::open_scene(tmp.path(), None).unwrap();
@@ -299,7 +340,7 @@ fn routing_triggers_headless_fallback_only_when_live_unavailable() {
 #[test]
 fn cli_flags_work_for_tools_and_batch_with_blender() {
     let tmp = tempfile::tempdir().unwrap();
-    // 1. `--tools --with-blender` exposes native + 13 blender tools.
+    // 1. `--tools --with-blender` exposes native + 26 blender tools.
     let tools_out = Command::new(env!("CARGO_BIN_EXE_ferrix_mcp"))
         .arg(tmp.path())
         .args(["--with-blender", "--tools"])

@@ -1,12 +1,16 @@
 """Pure-Python + Rust ferrix_mcp end-to-end smoke test for the Blender 5.0 add-on and exporter.
 
 Verifies:
-1. Packaging and installing ``target/ferrix_blender.zip`` (including ``blender_manifest.toml``)
-   inside an isolated Blender profile.
-2. Live TCP session invalid-token rejection.
-3. Full stdio MCP JSON-RPC session against ``ferrix_mcp --with-blender`` exercising all 13
-   ``blender_*`` tools plus negative error checks (zero Node.js / npm dependencies).
-4. Headless multi-collection ``tools/export_glb.py`` export verifying split & instanced ``.glb``
+1. Packaging and installing ``target/ferrix_blender.zip`` (including all 9 modular files and
+   ``blender_manifest.toml``) inside an isolated Blender profile.
+2. Registration of all 4 N-Sidebar panels (``FERRIX_PT_connection``, ``FERRIX_PT_collections``,
+   ``FERRIX_PT_entity``, ``FERRIX_PT_validate``), key operators, and ``{port, token, project_dir}``
+   in ``session.json``.
+3. Live TCP session invalid-token rejection.
+4. Full stdio MCP JSON-RPC session against ``ferrix_mcp --with-blender`` exercising all 26
+   ``blender_*`` tools (13 legacy incl. 52-FACS channels + 13 Phase 4 tools incl.
+   ``blender_export_scene`` preserving ``.overrides.ron``) plus negative error checks.
+5. Headless multi-collection ``tools/export_glb.py`` export verifying split & instanced ``.glb``
    outputs, ``scenes/<scene>.ron``, untouched ``.overrides.ron``, deleted-``SceneId`` orphan
    warnings, and legacy positional single-GLB mode.
 """
@@ -55,7 +59,8 @@ def _mcp_supports_blender(binary: Path) -> bool:
         if proc.returncode != 0:
             return False
         tools = json.loads(proc.stdout)
-        return any(t.get("name") == "blender_scene" for t in tools)
+        blender_names = [t.get("name", "") for t in tools if t.get("name", "").startswith("blender_")]
+        return len(blender_names) == 26 and "blender_export_scene" in blender_names
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -225,9 +230,49 @@ def inside() -> None:
     addon_path = Path(addon.__file__).resolve()
     assert home in addon_path.parents
     assert addon_path.with_name("blender_manifest.toml").is_file()
-    bpy.ops.wm.save_as_mainfile(filepath=str(home / "test.blend"))
+
+    # Assert all 4 N-Sidebar panels are registered on bpy.types.
+    for panel_name in (
+        "FERRIX_PT_connection",
+        "FERRIX_PT_collections",
+        "FERRIX_PT_entity",
+        "FERRIX_PT_validate",
+    ):
+        assert hasattr(bpy.types, panel_name), f"Missing N-Sidebar panel on bpy.types: {panel_name}"
+
+    # Assert key operators are registered on bpy.types.
+    for op_id in (
+        "ferrix.toggle_mcp",
+        "ferrix.scaffold_collections",
+        "ferrix.validate_scene",
+        "ferrix.export_scene",
+        "ferrix.play_here",
+        "ferrix.regenerate_scene_id",
+        "ferrix.select_object",
+    ):
+        cat, op_name = op_id.split(".", 1)
+        rna_name = f"{cat.upper()}_OT_{op_name}"
+        assert hasattr(bpy.types, rna_name), f"Missing operator {op_id} ({rna_name}) on bpy.types"
+
+    # Prepare an isolated Ferrix project so session.json captures project_dir via detect_project.
+    phase4_project = home / "phase4_project"
+    (phase4_project / ".ferrix").mkdir(parents=True, exist_ok=True)
+    (phase4_project / ".ferrix" / "project.ron").write_text(
+        '(name: "phase4_smoke", engine_version: "0.1.0")\n',
+        encoding="utf-8",
+    )
+    bpy.ops.wm.save_as_mainfile(filepath=str(phase4_project / "test.blend"))
+    bpy.ops.ferrix.detect_project()
     bpy.ops.ferrix.toggle_mcp()
-    end = time.monotonic() + 90
+
+    session_info = json.loads(addon.SESSION.read_text(encoding="utf-8"))
+    assert isinstance(session_info.get("port"), int) and session_info["port"] > 0, session_info
+    assert (
+        isinstance(session_info.get("token"), str) and len(session_info["token"]) == 64
+    ), session_info
+    assert session_info.get("project_dir") == str(phase4_project.resolve()), session_info
+
+    end = time.monotonic() + 120
 
     def finish():
         if not (home / "done").exists() and time.monotonic() < end:
@@ -238,6 +283,7 @@ def inside() -> None:
         assert img.packed_file and img.use_fake_user
         obj = bpy.data.objects["Block"]
         assert abs(obj.data.shape_keys.key_blocks["mouthSmileLeft"].value - 0.5) < 0.01
+        assert abs(obj.data.shape_keys.key_blocks["eyeWideLeft"].value - 0.25) < 0.01
         assert bpy.data.objects["ring"].modifiers[0].node_group
         assert bpy.context.view_layer.objects.active.name == "Cube"
         (home / "passed").touch()
@@ -258,6 +304,9 @@ def inside() -> None:
 def exercise_mcp_tools(mcp_bin: Path, home: Path, env: dict[str, str]) -> None:
     project = home / "mcp_project"
     project.mkdir(parents=True, exist_ok=True)
+    phase4_project = home / "phase4_project"
+    (phase4_project / "scenes").mkdir(parents=True, exist_ok=True)
+
     client = StdioMcpClient(
         [str(mcp_bin), str(project), "--with-blender"],
         env=env,
@@ -268,8 +317,11 @@ def exercise_mcp_tools(mcp_bin: Path, home: Path, env: dict[str, str]) -> None:
         assert "tools" in init.get("capabilities", {}), init
         tools = client.list_tools()
         blender_tools = [t["name"] for t in tools if t["name"].startswith("blender_")]
-        assert len(blender_tools) == 13, f"Expected 13 blender_* tools, got {blender_tools}"
+        assert len(blender_tools) == 26, f"Expected 26 blender_* tools, got {len(blender_tools)}: {blender_tools}"
 
+        # ------------------------------------------------------------------
+        # 1. Exercise all 13 original tools (plus expanded 52-FACS channel).
+        # ------------------------------------------------------------------
         obj_name = "Block"
         client.call_tool("blender_scene", {})
         client.call_tool(
@@ -315,6 +367,16 @@ def exercise_mcp_tools(mcp_bin: Path, home: Path, env: dict[str, str]) -> None:
                 "value": 0.5,
             },
         )
+        client.call_tool(
+            "blender_facs",
+            {
+                "object": obj_name,
+                "group": "Left",
+                "offset": [0, 0.05, 0.1],
+                "channel": "eyeWideLeft",
+                "value": 0.25,
+            },
+        )
         exported = client.call_tool("blender_export", {"object": obj_name})
         export_path = Path(exported["path"])
         assert export_path.read_bytes()[:4] == b"glTF", f"Invalid GLB header in {export_path}"
@@ -330,14 +392,284 @@ def exercise_mcp_tools(mcp_bin: Path, home: Path, env: dict[str, str]) -> None:
             {"object": obj_name, "name": "Bad", "kind": "SCRIPT", "amount": 1},
             expect_error=True,
         )
+        client.call_tool(
+            "blender_facs",
+            {
+                "object": obj_name,
+                "group": "Left",
+                "offset": [0, 0, 0.1],
+                "channel": "notARealChannel",
+                "value": 0.5,
+            },
+            expect_error=True,
+        )
 
         scene = client.call_tool("blender_scene", {})
         block = next(x for x in scene if x["name"] == obj_name)
-        assert block["shapes"] == ["Basis", "mouthSmileLeft"], block
+        assert block["shapes"] == ["Basis", "mouthSmileLeft", "eyeWideLeft"], block
         assert "Ferrix" in block["uv"], block
         assert block["modifiers"] == [], block
         ring = next(x for x in scene if x["name"] == "ring")
         assert "Ferrix extrusion" in ring["modifiers"], ring
+
+        # ------------------------------------------------------------------
+        # 2. Exercise all 13 new Phase 4 tools.
+        # ------------------------------------------------------------------
+        scaffold = client.call_tool("blender_collection_scaffold", {})
+        assert len(scaffold["collections"]) == 12, scaffold
+        scaffold_names = {c["name"] for c in scaffold["collections"]}
+        assert {"CORE_Base", "STATE_Past", "STATE_Present", "MARK_Collision", "MARK_Triggers"}.issubset(
+            scaffold_names
+        ), scaffold_names
+
+        # Author a dedicated prop for Phase 4 operations without mutating Block/Cube/Ferrix AO.
+        client.call_tool(
+            "blender_primitive",
+            {"name": "MessyProp", "kind": "cube", "size": 1, "location": [0, 2, 0.5]},
+        )
+        client.call_tool(
+            "blender_transform",
+            {
+                "object": "MessyProp",
+                "location": [0, 2, 0.5],
+                "rotation": [0, 0, 0],
+                "scale": [2, 1, 1],
+            },
+        )
+        client.call_tool("blender_unwrap", {"object": "MessyProp", "angle": 60})
+
+        moved = client.call_tool(
+            "blender_move_to_collection",
+            {"objects": ["MessyProp"], "collection": "STATE_Past", "unlink_others": True},
+        )
+        assert moved["collection"] == "STATE_Past" and moved["moved"] == ["MessyProp"], moved
+        client.call_tool(
+            "blender_move_to_collection",
+            {"objects": ["ring"], "collection": "CORE_Base", "unlink_others": True},
+        )
+
+        mat_res = client.call_tool(
+            "blender_pbr_material",
+            {
+                "name": "MessyMat",
+                "base_color": [0.45, 0.32, 0.24],
+                "roughness": 0.65,
+                "metallic": 0.1,
+                "emission_color": [0.2, 0.1, 0.05],
+                "emission_strength": 0.5,
+                "object": "MessyProp",
+                "mat_ron_path": "assets/materials/messy_mat.mat.ron",
+                "project_dir": str(phase4_project),
+            },
+        )
+        assert mat_res["assigned_object"] == "MessyProp", mat_res
+        mat_ron_disk = phase4_project / "assets" / "materials" / "messy_mat.mat.ron"
+        assert mat_ron_disk.is_file(), f"Missing exported .mat.ron at {mat_ron_disk}"
+        mat_ron_text = mat_ron_disk.read_text(encoding="utf-8")
+        assert "PbrOutput(" in mat_ron_text and "ConstantColor(" in mat_ron_text, mat_ron_text
+
+        norm = client.call_tool(
+            "blender_batch_normalize",
+            {
+                "objects": ["MessyProp"],
+                "apply_transforms": True,
+                "normalize_materials": True,
+                "normalize_images": False,
+            },
+        )
+        assert {"from": "MessyProp", "to": "messy_prop"} in norm["renamed_objects"], norm
+        assert {"from": "MessyMat", "to": "messy_mat"} in norm["renamed_materials"], norm
+        assert "messy_prop" in norm["applied_transforms"], norm
+
+        props_res = client.call_tool(
+            "blender_set_ferrix_props",
+            {
+                "objects": ["messy_prop"],
+                "pack": "ep01",
+                "timeline": "past",
+                "quality_tier": "all",
+                "material_slot_0": "assets/materials/messy_mat.mat.ron",
+            },
+        )
+        assert props_res["count"] == 1, props_res
+        assert props_res["updated"][0]["ferrix"]["pack"] == "ep01", props_res
+        assert (
+            props_res["updated"][0]["ferrix"]["material_slot_0"]
+            == "assets/materials/messy_mat.mat.ron"
+        ), props_res
+
+        id_res = client.call_tool("blender_assign_scene_ids", {})
+        assert id_res["total"] >= 4, id_res
+        assert "messy_prop" in id_res["ids"] and id_res["ids"]["messy_prop"] >= 1, id_res
+        assert len(set(id_res["ids"].values())) == len(id_res["ids"]), id_res
+
+        dup_res = client.call_tool(
+            "blender_duplicate_timeline_variant",
+            {
+                "source_collection": "STATE_Past",
+                "target_collection": "STATE_Present",
+                "objects": ["messy_prop"],
+                "suffix": "present",
+            },
+        )
+        assert dup_res["count"] == 1, dup_res
+        dup_entry = dup_res["duplicated"][0]
+        assert dup_entry["duplicate"] == "messy_prop_present", dup_res
+        assert dup_entry["scene_id"] != id_res["ids"]["messy_prop"], dup_res
+
+        trig_res = client.call_tool(
+            "blender_place_marker",
+            {
+                "name": "trig_hallway",
+                "kind": "trigger",
+                "location": [0, 3, 1],
+                "bounds": [2, 2, 2],
+                "timeline": "past",
+                "pack": "core",
+                "hook_id": "trig_hallway_scare",
+                "script_file": "scripts/scare.fx",
+                "once": True,
+            },
+        )
+        assert trig_res["collection"] == "MARK_Triggers" and trig_res["scene_id"] >= 1, trig_res
+
+        audio_res = client.call_tool(
+            "blender_place_marker",
+            {
+                "name": "voice_mary",
+                "kind": "audio_emitter",
+                "location": [1, 3, 1.5],
+                "inner_radius": 1.5,
+                "outer_radius": 12.0,
+                "occlusion_weight": 0.6,
+                "audio_cue": "ent_mimic_mary_01",
+                "mimic_slot": "mary",
+            },
+        )
+        assert audio_res["collection"] == "MARK_Audio" and audio_res["scene_id"] >= 1, audio_res
+
+        spawn_res = client.call_tool(
+            "blender_place_marker",
+            {
+                "name": "player_start",
+                "kind": "spawn_point",
+                "location": [0, -2, 0],
+                "yaw": 1.57,
+            },
+        )
+        assert spawn_res["collection"] == "MARK_Spawns" and spawn_res["scene_id"] >= 1, spawn_res
+
+        col_res = client.call_tool(
+            "blender_generate_collision_proxies",
+            {
+                "objects": ["messy_prop"],
+                "kind": "box",
+                "pack": "core",
+                "timeline": "all",
+            },
+        )
+        assert col_res["collection"] == "MARK_Collision", col_res
+        assert col_res["marker_kind"] == "collider_box", col_res
+        assert len(col_res["proxies"]) == 1 and col_res["proxies"][0]["scene_id"] >= 1, col_res
+
+        bake_res = client.call_tool(
+            "blender_bake_maps",
+            {
+                "object": "messy_prop",
+                "maps": ["AO", "NORMAL", "ROUGHNESS"],
+                "resolution": 32,
+                "samples": 2,
+                "out_dir": "assets/textures",
+            },
+        )
+        assert bake_res["resolution"] == 32 and len(bake_res["baked"]) == 3, bake_res
+        for baked_item in bake_res["baked"]:
+            baked_path = Path(baked_item["path"])
+            assert baked_path.is_file(), f"Missing baked map {baked_path}"
+            assert baked_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", baked_path
+
+        tree = client.call_tool("blender_scene_tree", {})
+        assert tree["viewport_timeline"] == "all", tree
+        tree_obj_names = {o["name"] for o in tree["objects"]}
+        for expected_obj in (
+            "messy_prop",
+            "messy_prop_present",
+            "trig_hallway",
+            "voice_mary",
+            "player_start",
+        ):
+            assert expected_obj in tree_obj_names, f"Missing {expected_obj} in {tree_obj_names}"
+
+        present_tree = client.call_tool("blender_scene_tree", {"collection": "STATE_Present"})
+        assert any(o["name"] == "messy_prop_present" for o in present_tree["objects"]), present_tree
+
+        val_res = client.call_tool(
+            "blender_validate_scene",
+            {"project_dir": str(phase4_project), "run_cli_check": False},
+        )
+        for key in ("ok", "error_count", "warning_count", "findings"):
+            assert key in val_res, val_res
+        assert isinstance(val_res["findings"], list), val_res
+
+        # Pre-seed scenes/phase4_smoke.overrides.ron to verify preservation + orphan warning.
+        overrides_path = phase4_project / "scenes" / "phase4_smoke.overrides.ron"
+        valid_sid = id_res["ids"]["messy_prop"]
+        overrides_content = (
+            "// Preserved engine-side overrides\n"
+            "(\n"
+            "    entities: {\n"
+            f"        {valid_sid}: (fog_density: 0.03),\n"
+            '        98765: (note: "deleted entity"),\n'
+            "    },\n"
+            ")\n"
+        )
+        overrides_path.write_text(overrides_content, encoding="utf-8")
+        overrides_sha_before = hashlib.sha256(overrides_path.read_bytes()).hexdigest()
+
+        exp_res = client.call_tool(
+            "blender_export_scene",
+            {
+                "project_dir": str(phase4_project),
+                "scene_name": "phase4_smoke",
+                "save_ids": False,
+            },
+        )
+        assert exp_res["scene"] == "phase4_smoke", exp_res
+        assert exp_res["scene_ron"] == "scenes/phase4_smoke.ron", exp_res
+        assert exp_res["overrides_ron"] == "scenes/phase4_smoke.overrides.ron", exp_res
+        assert exp_res["entities"] >= 6, exp_res
+        assert len(exp_res["glb_files"]) >= 2, exp_res
+        assert any("SceneId(98765)" in w for w in exp_res["warnings"]), exp_res["warnings"]
+
+        # Verify .overrides.ron was NEVER modified.
+        assert hashlib.sha256(overrides_path.read_bytes()).hexdigest() == overrides_sha_before
+        assert overrides_path.read_text(encoding="utf-8") == overrides_content
+
+        # Verify every exported GLB has valid glTF magic and matching SHA-256.
+        for glb_info in exp_res["glb_files"]:
+            disk_glb = phase4_project / glb_info["path"]
+            data = disk_glb.read_bytes()
+            assert data[:4] == b"glTF", f"Bad GLB header in {disk_glb}"
+            assert len(data) == glb_info["bytes"], glb_info
+            assert hashlib.sha256(data).hexdigest() == glb_info["sha256"], glb_info
+            assert glb_info["triangles"] > 0, glb_info
+
+        # Verify exported scenes/phase4_smoke.ron has LF endings and Ferrix components.
+        scene_ron_path = phase4_project / "scenes" / "phase4_smoke.ron"
+        scene_ron = scene_ron_path.read_text(encoding="utf-8")
+        assert "\r\n" not in scene_ron
+        for needle in (
+            '"ferrix.mesh"',
+            '"ferrix.timeline"',
+            '"ferrix.pack"',
+            '"ferrix.trigger"',
+            '"ferrix.audio_marker"',
+            'mimic_slot: Some("mary")',
+            '"ferrix.collider"',
+            '"ferrix.spawn"',
+            '"ferrix.material"',
+        ):
+            assert needle in scene_ron, f"Missing {needle} in scenes/phase4_smoke.ron"
     finally:
         client.close()
 
@@ -352,7 +684,7 @@ def run_export_smoke(blender_bin: str, home: Path, env: dict[str, str]) -> None:
         "(\n"
         "    entities: {\n"
         "        10: (fog_density: 0.04),\n"
-        "        9999: (note: \"deleted entity\"),\n"
+        '        9999: (note: "deleted entity"),\n'
         "    },\n"
         ")\n"
     )
@@ -538,7 +870,7 @@ bpy.ops.wm.save_as_mainfile(filepath={str(blend_path)!r})
         '"ferrix.mesh"',
         '"ferrix.light"',
         '"ferrix.light_class"',
-        'value: FlameAsh',
+        "value: FlameAsh",
         '"ferrix.timeline"',
         '"ferrix.pack"',
         '"ferrix.quality_tier"',
@@ -581,7 +913,7 @@ bpy.ops.wm.save_as_mainfile(filepath={str(blend_path)!r})
 def run() -> None:
     blender_bin = find_blender()
     mcp_bin = find_or_build_ferrix_mcp()
-    subprocess.run([sys.executable, "package.py"], cwd=root, check=True)
+    subprocess.run([sys.executable, "-B", "package.py"], cwd=root, check=True)
     with tempfile.TemporaryDirectory() as folder:
         home = Path(folder).resolve()
         (home / "ferrix-smoke").write_text("isolated", encoding="utf-8")
@@ -619,7 +951,9 @@ def run() -> None:
                 raise RuntimeError(
                     f"Blender did not create session file {session} (rc={child.poll()})"
                 )
-            port = json.loads(session.read_text(encoding="utf-8"))["port"]
+            session_info = json.loads(session.read_text(encoding="utf-8"))
+            assert "port" in session_info and "token" in session_info and "project_dir" in session_info, session_info
+            port = session_info["port"]
             with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
                 sock.sendall(b'{"token":"bad","name":"blender_scene","args":{}}\n')
                 reply = json.loads(sock.makefile("rb").readline())
