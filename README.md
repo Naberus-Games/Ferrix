@@ -132,12 +132,14 @@ fn main() -> Result<(), SceneError> {
 
 | Document | Contents |
 | --- | --- |
-| **[How to Use Ferrix](docs/usage.md)** | Complete guide to the CLI, GPUI Editor, MCP server, 3D DCC tools, materials, animation curves, gameplay systems, cooking, and packaging |
+| **[CLI-First Engine Roadmap](docs/engine-roadmap.md)** | 19-crate baseline audit, GPUI Editor/Hub removal, `ferrix_platform`, multi-timeline schema, `dev-overlay`, VisBuffer/GI scaling, and Antigravity checklists |
+| **[Blender 5.0 Add-on Spec](docs/blender-addon-spec.md)** | Pure-Rust MCP/headless Blender bridge, multi-collection `CORE_*`/`STATE_*`/`TIER_*`/`MARK_*` `.glb` + `.ron` exporter, N-Sidebar UI, and 25+ agent tools |
+| **[Antigravity Playbook](docs/antigravity-playbook.md)** | Google Antigravity `.agents/rules/`, `.agents/skills/`, MCP wiring, and sequential `/plan` kickoff prompts |
+| **[How to Use Ferrix](docs/usage.md)** | Guide to the `ferrix` CLI, MCP server, 3D DCC tools, materials, animation curves, gameplay systems, cooking, and packaging |
 | **[Benchmarks & Upscalers](docs/benchmarks.md)** | Cross-platform upscaler capability matrix (`MetalFX` / `DLSS` / `FSR` / Portable) and measured Apple M5 Pro Metal release timings |
 | **[Verification Runbook](docs/verification.md)** | Full per-milestone GPU tests, smoke checks, Blender `.blend` live reload & MCP add-on setup, Windows ANGLE builds, and pacing benchmarks |
-| **[Architecture Spec](docs/architecture.pdf)** | Engine & rendering architecture specification |
-| **[Implementation Plan](docs/implementation-plan.pdf)** | Phased M0–M8 engineering roadmap and acceptance gates |
 | **[AGENTS.md](AGENTS.md)** | Contributor & AI agent operating guide, engineering invariants, and remaining verification tracker |
+| **[Archived GPUI Specs](docs/archive/)** | Legacy GPUI Editor & Hub PDFs (`architecture.pdf`, `implementation-plan.pdf`) |
 
 ---
 

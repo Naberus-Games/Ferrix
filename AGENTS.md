@@ -1,13 +1,18 @@
+---
+description: Ferrix Rust game engine contributor and Google Antigravity agent guide — CLI-first runtime, MCP authoring, Blender 5.0 add-on pipeline, MSRV 1.87 invariants, and verification gates.
+---
 # Working on Ferrix
+
+> **CLI-First + Blender 5.0 + Antigravity Pivot:** Active engine requirements, GPUI Editor/Hub retirement checklists, and Blender 5.0 spatial authoring upgrades are tracked in [`docs/engine-roadmap.md`](docs/engine-roadmap.md), [`docs/blender-addon-spec.md`](docs/blender-addon-spec.md), and [`docs/antigravity-playbook.md`](docs/antigravity-playbook.md) (with Antigravity customizations in `.agents/rules/` and `.agents/skills/`). Legacy GPUI-era PDFs live in `docs/archive/`.
 
 ## Repository layout and conventions
 
-- **Layout**: `crates/` (19 engine, DCC, editor, hub, and MCP crates),
-  `examples/` (`sandbox`, `cube`, `showcase`, `physics`), `docs/` (`usage.md`,
-  `benchmarks.md`, `verification.md`, `architecture.pdf`,
-  `implementation-plan.pdf`, and `docs/images/`), `assets/icons/`, and `tools/`
-  (Blender MCP add-on, ANGLE staging, icon/font baking, and release benchmark
-  sweep scripts).
+- **Layout**: `crates/` (engine, DCC, CLI/hub, and MCP crates),
+  `examples/` (`sandbox`, `cube`, `showcase`, `physics`), `docs/` (`engine-roadmap.md`,
+  `blender-addon-spec.md`, `antigravity-playbook.md`, `usage.md`,
+  `benchmarks.md`, `verification.md`, `docs/archive/`, and `docs/images/`), `.agents/`
+  (`rules/` and `skills/`), `assets/icons/`, and `tools/` (Blender 5.0 MCP add-on,
+  ANGLE staging, icon/font baking, and release benchmark sweep scripts).
 - **Single agent guide**: `AGENTS.md` is the canonical contributor/agent guide
   (do not recreate lowercase `agent.md` symlinks).
 - **Licensing & metadata**: Dual-licensed under `MIT OR Apache-2.0`
@@ -384,10 +389,12 @@ and update this table when the implementation and tests land.
     `docs/benchmarks.md` (Windows/Linux DLSS & FSR paths remain runtime-probed/untested on macOS).
 
 Keep `ferrix_core` genre-independent and usable headlessly. Keep rendering,
-editor dependencies, platform UI and game logic outside the core. The PDFs in
-`docs/` describe the target architecture. Keep `AGENTS.md`, `README.md`,
-`docs/usage.md`, and `docs/verification.md` aligned with the implemented subset
-as milestones land.
+editor dependencies, platform UI and game logic outside the core. The active
+Markdown specs in `docs/` (`engine-roadmap.md`, `blender-addon-spec.md`, and
+`antigravity-playbook.md`) describe the CLI-first + Blender 5.0 target architecture
+(with legacy GPUI specs archived under `docs/archive/`). Keep `AGENTS.md`,
+`README.md`, `docs/usage.md`, and `docs/verification.md` aligned with the
+implemented subset as phases land.
 
 ## Verification
 
