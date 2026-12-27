@@ -61,7 +61,7 @@ Run these phases sequentially in Antigravity so each PR stays small, reviewable 
   ```text
   /plan Read @docs/engine-roadmap.md (Section 4: Phase 3). Extend ferrix_scene with TimelineState, PackId, QualityTier, LightClass, markers, .overrides.ron layering, and ferrix schema export, then implement the #[cfg(feature = "dev-overlay")] runtime debug overlay in ferrix_ui and horror_kit with live hot-reload and PNG render proof.
   ```
-- [ ] **Kickoff 4 (Blender Phase 3 & 4 — N-Sidebar Panels & 25+ Antigravity Tools):**
+- [x] **Kickoff 4 (Blender Phase 3 & 4 — N-Sidebar Panels & 25+ Antigravity Tools):**
   ```text
   /plan Read @docs/blender-addon-spec.md (Sections 5 and 6). Build the modular Blender 5.0 N-Sidebar panels (Live Link, Timeline Switcher, Entity/LightClass Inspector, Pre-Flight Validator) and expand schema.py / actions.py to the full level, collision-proxy, PBR material, and 52-channel FACS toolset.
   ```
