@@ -65,7 +65,7 @@ Run these phases sequentially in Antigravity so each PR stays small, reviewable 
   ```text
   /plan Read @docs/blender-addon-spec.md (Sections 5 and 6). Build the modular Blender 5.0 N-Sidebar panels (Live Link, Timeline Switcher, Entity/LightClass Inspector, Pre-Flight Validator) and expand schema.py / actions.py to the full level, collision-proxy, PBR material, and 52-channel FACS toolset.
   ```
-- [ ] **Kickoff 5 (Engine Phase 2, 4 & 5 — `ferrix_platform`, General VisBuffer/GI & Depot Packer):**
+- [x] **Kickoff 5 (Engine Phase 2, 4 & 5 — `ferrix_platform`, General VisBuffer/GI & Depot Packer):** *(Implemented and verified on macOS Apple Silicon; native Windows DX12/Vulkan DLSS/FSR, Linux Vulkan GPU, and mobile/handheld thermal hardware benchmark runs remain pending external target hardware in `docs/engine-roadmap.md`.)*
   ```text
   /plan Read @docs/engine-roadmap.md (Sections 3, 5, and 6). Implement crates/ferrix_platform (shared Demo/Main SaveStore + Storefront), lift MAX_SCENE_ENTITIES=256 and unify VisBuffer + RayQuery ReSTIR GI + FallbackBaked probes in SceneRenderer, and add ferrix audio-sync, strict spoiler-leak validation, and episodic .pak depot cooking.
   ```

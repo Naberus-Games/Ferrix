@@ -4,16 +4,22 @@ use ferrix_render::{
     upscale::{self, UpscalerBackend, UpscalerConfig, UpscalerInputs},
 };
 use ferrix_scene::markers::TimelineState;
-use ferrix_ui::{Pointer, UiAction};
+use ferrix_ui::{LayoutEngine, Pointer, UiAction, a11y::FocusDirection};
 #[cfg(feature = "dev-overlay")]
 use horror_kit::dev_overlay::DevOverlayHost;
 use horror_kit::{
     corridor::CorridorRenderer,
-    hud::HorrorHud,
-    scene_play::LiveScene,
+    hud::{HorrorHud, build_hud_tree},
+    scene_play::{LiveScene, PlayLifecycle},
     sim::{HorrorWorld, InputState},
 };
-use std::{collections::HashSet, error::Error, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::HashSet,
+    error::Error,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use wgpu::CurrentSurfaceTexture as Frame;
 use winit::{
     application::ApplicationHandler,
@@ -50,6 +56,7 @@ struct LaunchConfig {
     capture_out: Option<PathBuf>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct SliceApp {
     window: Arc<Window>,
     instance: wgpu::Instance,
@@ -69,6 +76,9 @@ struct SliceApp {
     sim: HorrorWorld,
     gamepad: ferrix_input::GamepadHost,
     gamepad_mapping: ferrix_input::GamepadMapping,
+    focus_layout: LayoutEngine,
+    stick_nav_latched: bool,
+    last_material_hot_reload: Instant,
     keys: HashSet<KeyCode>,
     mouse: MouseMode,
     last_cursor: Option<(f64, f64)>,
@@ -197,6 +207,9 @@ impl SliceApp {
             sim: HorrorWorld::new(),
             gamepad: ferrix_input::GamepadHost::new(),
             gamepad_mapping: ferrix_input::GamepadMapping::default(),
+            focus_layout: LayoutEngine::new(),
+            stick_nav_latched: false,
+            last_material_hot_reload: Instant::now(),
             corridor_audio: None,
             keys: HashSet::new(),
             mouse: MouseMode::Free,
@@ -347,7 +360,42 @@ impl SliceApp {
         Ok(())
     }
 
-    fn sample_input(&mut self, automated: bool) -> (InputState, bool, f32) {
+    fn sync_lifecycle_audio(&mut self, lifecycle: &mut PlayLifecycle, allow_device_audio: bool) {
+        if let Some(live) = &mut self.live_scene {
+            let _ = lifecycle.sync_scene_audio(live);
+            return;
+        }
+        if lifecycle.should_pause_audio() {
+            self.corridor_audio = None;
+        } else if allow_device_audio && self.corridor_audio.is_none() {
+            self.corridor_audio =
+                ferrix_audio::SceneAudio::new(&self.sim.world, std::path::Path::new("."));
+        }
+    }
+
+    fn navigate_controller_focus(
+        &mut self,
+        lifecycle: &mut PlayLifecycle,
+        direction: FocusDirection,
+    ) {
+        let snap = self.sim.snapshot();
+        let tree = build_hud_tree(snap);
+        #[allow(clippy::cast_possible_truncation)]
+        let scale = self.window.scale_factor() as f32;
+        if self
+            .focus_layout
+            .solve(&tree, self.config.width, self.config.height, scale)
+            .is_ok()
+        {
+            let _ = lifecycle.navigate_focus(self.focus_layout.nodes(), direction);
+        }
+    }
+
+    fn sample_input(
+        &mut self,
+        automated: bool,
+        lifecycle: &mut PlayLifecycle,
+    ) -> (InputState, bool, f32) {
         if automated {
             return (
                 InputState {
@@ -362,10 +410,32 @@ impl SliceApp {
         let [look_mult, vertical_sign] = self.hud.look();
         self.gamepad_mapping.invert_y = vertical_sign < 0.0;
         let pad = self.gamepad.poll(&self.gamepad_mapping);
-        if pad.was_just_pressed(ferrix_input::GamepadAction::Pause)
-            && self.mouse == MouseMode::Captured
-        {
-            self.set_mouse_capture(false);
+        let _ = lifecycle.sync_gamepad_count(pad.connected_count);
+        let pad_active = pad.move_vec[0].hypot(pad.move_vec[1]) > 0.1
+            || pad.look_vec[0].hypot(pad.look_vec[1]) > 0.1
+            || !pad.held.is_empty();
+        if pad_active {
+            lifecycle.on_gamepad_activity();
+        }
+        if pad.was_just_pressed(ferrix_input::GamepadAction::Pause) {
+            if self.mouse == MouseMode::Captured {
+                self.set_mouse_capture(false);
+            }
+            if lifecycle.should_use_controller_focus() {
+                self.navigate_controller_focus(lifecycle, FocusDirection::Next);
+            }
+        }
+        if self.mouse == MouseMode::Free && lifecycle.should_use_controller_focus() {
+            if let Some(dir) = stick_focus_direction(pad.move_vec) {
+                if !self.stick_nav_latched {
+                    self.stick_nav_latched = true;
+                    self.navigate_controller_focus(lifecycle, dir);
+                }
+            } else {
+                self.stick_nav_latched = false;
+            }
+        } else {
+            self.stick_nav_latched = false;
         }
 
         let axis = |pos: KeyCode, neg: KeyCode| {
@@ -546,7 +616,7 @@ impl SliceApp {
         Ok(())
     }
 
-    fn redraw(&mut self, automated: bool) -> Result<()> {
+    fn redraw(&mut self, automated: bool, lifecycle: &mut PlayLifecycle) -> Result<()> {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_frame);
         self.last_frame = now;
@@ -554,7 +624,13 @@ impl SliceApp {
         if let Some(dev) = &mut self.dev_overlay {
             dev.record_frame_ms(dt.as_secs_f32() * 1000.0);
         }
-        let (input, jump, freecam_vert) = self.sample_input(automated);
+        if let (Some(live), Some(sr)) = (&self.live_scene, &mut self.scene_renderer) {
+            if self.last_material_hot_reload.elapsed() >= Duration::from_millis(500) {
+                self.last_material_hot_reload = Instant::now();
+                let _ = sr.poll_material_hot_reload(&self.device, &self.queue, live.project_root());
+            }
+        }
+        let (input, jump, freecam_vert) = self.sample_input(automated, lifecycle);
         let snap = if let Some(live) = &mut self.live_scene {
             live.set_freecam_vertical(freecam_vert);
             live.advance(
@@ -637,6 +713,7 @@ enum AudioMode {
 
 struct Host {
     app: Option<SliceApp>,
+    lifecycle: PlayLifecycle,
     error: Option<Box<dyn Error>>,
     mode: RunMode,
     launch: LaunchConfig,
@@ -646,13 +723,28 @@ struct Host {
 }
 
 impl ApplicationHandler for Host {
+    fn suspended(&mut self, _events: &ActiveEventLoop) {
+        let _ = self.lifecycle.on_suspended();
+        let allow_audio = matches!(self.audio, AudioMode::Device);
+        if let Some(app) = &mut self.app {
+            app.set_mouse_capture(false);
+            app.keys.clear();
+            app.sync_lifecycle_audio(&mut self.lifecycle, allow_audio);
+        }
+    }
+
     fn resumed(&mut self, events: &ActiveEventLoop) {
-        if self.app.is_some() {
+        let _ = self.lifecycle.on_resumed();
+        let allow_audio = matches!(self.audio, AudioMode::Device);
+        if let Some(app) = &mut self.app {
+            app.last_frame = Instant::now();
+            app.sync_lifecycle_audio(&mut self.lifecycle, allow_audio);
+            app.window.request_redraw();
             return;
         }
         match pollster::block_on(SliceApp::new(events, &self.launch)) {
             Ok(mut app) => {
-                if matches!(self.audio, AudioMode::Device) {
+                if allow_audio {
                     if let Some(live) = &mut app.live_scene {
                         live.enable_audio();
                     } else {
@@ -675,25 +767,39 @@ impl ApplicationHandler for Host {
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
             if let Some(app) = &mut self.app {
-                if app.mouse == MouseMode::Captured && self.mode == RunMode::Interactive {
+                if app.mouse == MouseMode::Captured
+                    && self.mode == RunMode::Interactive
+                    && !self.lifecycle.should_pause_render()
+                {
+                    self.lifecycle.on_keyboard_or_mouse_input();
                     app.apply_mouse_delta(dx, dy);
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(app) = &mut self.app else {
             return;
         };
+        let allow_audio = matches!(self.audio, AudioMode::Device);
         match event {
             WindowEvent::CloseRequested => events.exit(),
-            WindowEvent::Focused(false) => app.set_mouse_capture(false),
+            WindowEvent::Focused(focused) => {
+                let _ = self.lifecycle.on_focus_changed(focused);
+                if !focused {
+                    app.set_mouse_capture(false);
+                    app.keys.clear();
+                }
+                app.sync_lifecycle_audio(&mut self.lifecycle, allow_audio);
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } if self.mode == RunMode::Interactive => {
+                self.lifecycle.on_keyboard_or_mouse_input();
                 app.left_button(state);
             }
             WindowEvent::CursorMoved { position, .. } if self.mode == RunMode::Interactive => {
@@ -718,6 +824,7 @@ impl ApplicationHandler for Host {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                self.lifecycle.on_keyboard_or_mouse_input();
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
                     if app.handle_key(code, pressed, event.repeat) {
@@ -726,8 +833,13 @@ impl ApplicationHandler for Host {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if self.lifecycle.should_pause_render() {
+                    return;
+                }
                 if !app.minimized {
-                    if let Err(err) = app.redraw(self.mode != RunMode::Interactive) {
+                    if let Err(err) =
+                        app.redraw(self.mode != RunMode::Interactive, &mut self.lifecycle)
+                    {
                         self.error = Some(err);
                         events.exit();
                         return;
@@ -846,6 +958,7 @@ fn main() -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut host = Host {
         app: None,
+        lifecycle: PlayLifecycle::new(),
         error: None,
         mode,
         launch: LaunchConfig {
@@ -872,4 +985,48 @@ fn main() -> Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+fn stick_focus_direction(move_vec: [f32; 2]) -> Option<FocusDirection> {
+    const THRESHOLD: f32 = 0.65;
+    let [x, y] = move_vec;
+    if x.abs() < THRESHOLD && y.abs() < THRESHOLD {
+        return None;
+    }
+    if x.abs() >= y.abs() {
+        Some(if x > 0.0 {
+            FocusDirection::Right
+        } else {
+            FocusDirection::Left
+        })
+    } else {
+        Some(if y > 0.0 {
+            FocusDirection::Up
+        } else {
+            FocusDirection::Down
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stick_focus_direction_maps_cardinals_and_ignores_deadzone() {
+        assert_eq!(stick_focus_direction([0.2, -0.3]), None);
+        assert_eq!(
+            stick_focus_direction([0.85, 0.1]),
+            Some(FocusDirection::Right)
+        );
+        assert_eq!(
+            stick_focus_direction([-0.85, 0.1]),
+            Some(FocusDirection::Left)
+        );
+        assert_eq!(stick_focus_direction([0.1, 0.9]), Some(FocusDirection::Up));
+        assert_eq!(
+            stick_focus_direction([0.1, -0.9]),
+            Some(FocusDirection::Down)
+        );
+    }
 }

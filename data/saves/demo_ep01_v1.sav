@@ -1,0 +1,16 @@
+(
+  version: 1,
+  slot: "demo_ep01",
+  active_scene: "scenes/wilson_barn.ron",
+  active_timeline: "",
+  flags: {
+    "demo_complete": true,
+    "flashlight_acquired": true,
+  },
+  counters: {
+    "batteries_collected": 2,
+  },
+  strings: {
+    "last_checkpoint": "barn_exit",
+  },
+)

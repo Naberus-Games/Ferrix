@@ -33,10 +33,13 @@ fn usage() -> &'static str {
      ferrix play --project DIR [--scene PATH] [--state all|past|present|ash|double_exposure] [--spawn ID] [--flags PATH.ron] [--dev-overlay] [--capture-out FILE.png] [--mute] [--upscale] [--smoke-test]\n  \
      ferrix play-test --project DIR [--scene PATH] [--script FILE.json] [--pov FILE.png]\n  \
      ferrix hud query|apply|edit [--save] --project DIR\n  \
-     ferrix check --project DIR [--scene PATH]\n  \
+     ferrix check --project DIR [--scene PATH] [--strict] [--demo] [--target windows-rt|linux-rt|macos|steamdeck|ios|android] [--json]\n  \
+     ferrix saves test [--project DIR] [--dir data/saves] [--json]\n  \
+     ferrix audio-sync --project DIR [--scripts DIR] [--out DIR] [--json]\n  \
      ferrix preset list|save|remove --project DIR [--name NAME] [--target TARGET|custom:NAME] [--out DIR] [--app-name APP] [--bundle-id ID] [--version VER] [--icon PATH] [--data-dir SUBDIR] [--include PATH]... [--exclude PAT]... [--meta K=V]... [--hook CMD] [--no-binary] [--debug]\n  \
      ferrix build --project DIR [--preset NAME] [--out NEW_DIR] [--target TARGET|custom:NAME] [--name APP] [--bundle-id ID] [--icon PATH] [--data-dir SUBDIR] [--include PATH]... [--exclude PAT]... [--meta K=V]... [--hook CMD] [--no-binary] [--debug] [--rebuild]\n  \
-     ferrix cook --project DIR [--clean] [--recipe-version N] [--json]\n  \
+     ferrix cook --project DIR [--target windows-rt|linux-rt|macos|steamdeck|ios|android] [--clean] [--recipe-version N] [--json]\n  \
+     ferrix pack --project DIR [--manifest PATH] [--target windows-rt|linux-rt|macos|steamdeck|ios|android] [--out dist/steam/] [--demo] [--json]\n  \
      ferrix package|release --project DIR [--format homebrew|winget|deb|all] [--out DIR] [--version V] [--sign-dry-run] [--json]\n  \
      ferrix install [--dir DIR] [--debug]\n  \
      ferrix doctor [--targets]\n  \
@@ -298,10 +301,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Some(
-            "hud" | "check" | "scene" | "prefab" | "mesh" | "anim" | "material" | "terrain"
-            | "sculpt" | "rig" | "ik" | "preset" | "tools" | "mcp" | "open" | "play" | "play-test"
-            | "build" | "cook" | "package" | "release" | "install" | "doctor" | "blender"
-            | "schema",
+            "hud" | "check" | "saves" | "audio-sync" | "scene" | "prefab" | "mesh" | "anim"
+            | "material" | "terrain" | "sculpt" | "rig" | "ik" | "preset" | "tools" | "mcp"
+            | "open" | "play" | "play-test" | "build" | "cook" | "pack" | "package" | "release"
+            | "install" | "doctor" | "blender" | "schema",
         ) => workflow::execute(args),
         Some("plugin") if matches!(args.get(1).map(String::as_str), Some("verify" | "run")) => {
             workflow::execute(args)

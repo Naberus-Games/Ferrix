@@ -74,6 +74,12 @@ Project layout:
 # Validate scene, hierarchy, HUD RON/JSON, and .fx script syntax
 ferrix check --project MyGame
 
+# Run strict 3-gate release validation (Spoiler-Leak, Reference Integrity, Portability)
+ferrix check --project MyGame --strict --demo --target steamdeck --json
+
+# Verify Demo/Full-Game save forward-compatibility fixtures (v1 -> v2 -> v3)
+ferrix saves test --dir data/saves --json
+
 # Emit JSON Schema 2020-12 files directly from Rust ferrix_scene types
 ferrix schema --out schemas/
 
@@ -227,7 +233,7 @@ ferrix mcp --project MyGame --with-blender
 
 Passing `--with-blender` exposes all `blender_*` tools alongside Ferrix's native ECS/scene/HUD tools via the pure-Rust bridge (connecting to an active Blender 5.0 TCP session or automatically falling back to headless `blender --background`; optional flags: `--blender-blend <path>`, `--blender-headless`, `--blender-save`).
 
-Exposed native MCP tools include: `ecs_query`, `ecs_apply_tx`, `scene_diff_sync`, `viewport_inspect`, `playtest_step`, `ui_apply_tx`, `hud_apply_tx`, `prefab_tool`, `mesh_create`, `game_play`, `anim_edit`, `material_create`, `plugin_run`, `terrain_create`, `sculpt_mesh`, `rig_mesh`, and `ik_animate`.
+Exposed native MCP tools (20 native, 46 with `--with-blender`) include: `ecs_query`, `ecs_apply_tx`, `scene_diff_sync`, `scene_history`, `viewport_inspect`, `playtest_step`, `ui_apply_tx`, `hud_apply_tx`, `prefab_tool`, `mesh_create`, `game_play`, `anim_edit`, `material_create`, `plugin_run`, `terrain_create`, `sculpt_mesh`, `rig_mesh`, `ik_animate`, `validate_depot`, and `override_patch`.
 
 ---
 
@@ -314,6 +320,7 @@ ferrix anim sample   --project MyGame --id 2 --time 0.5
 
 ## 7. Gameplay Runtime Systems
 
+- **Cross-Platform Abstraction (`ferrix_platform`)**: Trait boundaries for `SaveStore` / `LocalSaveStore` (atomic slot writes, optional user-scoped subdirectories, one shared Demo/Full-Game save root, and pure `v1 -> v2 -> v3` forward migrations), `Storefront` / `OfflineStorefront` (deferred Demo -> Full-Game achievements and `ep01`..`ep06` depot entitlements), and `AppLifecycle` / `DefaultLifecycle` (clean suspend/resume audio & render pausing plus gamepad-first UI focus).
 - **ECS & Deterministic RON Scenes (`ferrix_core`, `ferrix_scene`)**: Archetype ECS with 64-bit generational handles, `FixedClock` simulation independent of render FPS, double-buffered thread-local scratch arenas (`with_frame`), and byte-identical RON serialization keyed by stable `SceneId`.
 - **Scripting (`ferrix_script`)**: Godot-style `.fx` Rhai scripts with `_ready` / `_process` callbacks and built-in LSP completions, diagnostics, hover, and symbols (`ferrix_script::lsp`).
 - **Physics (`ferrix_physics`)**: 120 Hz Rapier 3D rigid bodies (`ferrix.body`), joints (`ferrix.joint`), raycasts, sensors, and upright capsule character control.
@@ -331,13 +338,36 @@ ferrix anim sample   --project MyGame --id 2 --time 0.5
 
 ## 8. Incremental Cooking, Export Presets & Release Packaging
 
-### Incremental Dependency Cook Cache
+### Target-Aware Incremental Cooking, Audio Sync, Save Tests & Episodic `.pak` Depots
 
-`ferrix cook` maintains a content-addressed `.ferrix_cache/cook_manifest.ron` tracking SHA-256 digests of source assets and transitive dependencies (scenes → meshes, materials, scripts):
+`ferrix cook` maintains a content-addressed `.ferrix_cache/cook_manifest.ron` tracking SHA-256 digests of source assets and transitive dependencies (scenes → meshes, materials, scripts), and supports platform-specific cooking (KTX2 UASTC/Zstd textures, streaming Opus audio, and `QualityTier` stripping of `RtOnly` assets on fallback tiers):
 
 ```sh
-ferrix cook --project MyGame --json         # cooks only changed assets; skips cache hits
-ferrix cook --project MyGame --clean --json # full rebuild of cook cache
+ferrix cook --project MyGame --json                       # incremental host cook
+ferrix cook --project MyGame --target steamdeck --json    # fallback cook (strips RtOnly)
+ferrix cook --project MyGame --target windows-rt --clean  # clean target rebuild
+```
+
+Synchronize `ElevenLabs` voice and Entity mimicry dialogue scripts (`SPEAKER:`, `ENTITY (<VOICE>):`, `[cue_id]` tags) against `assets/audio/*.{opus,ogg,wav}` to emit deterministic `data/dialogue/<episode>.ron` tables:
+
+```sh
+ferrix audio-sync --project MyGame --json
+ferrix audio-sync --project MyGame --scripts data/dialogue --out data/dialogue --json
+```
+
+Verify forward-compatibility of historical Demo and episodic save fixtures (`v1 -> v2 -> v3`):
+
+```sh
+ferrix saves test --dir data/saves --json
+ferrix saves test --project MyGame --json
+```
+
+Stage seekable Zstd-compressed episodic `.pak` archives (`core.pak` + `ep01.pak`..`ep06.pak`, or strictly `core.pak` + `ep01.pak` with `--demo` spoiler-leak guards) and enforce all 3 release gates (Spoiler-Leak, Reference Integrity, Portability):
+
+```sh
+ferrix check --project MyGame --strict --demo --target windows-rt --json
+ferrix pack --project MyGame --manifest data/manifests/ep01.toml --target windows-rt --out dist/steam/ --json
+ferrix pack --project MyGame --demo --target windows-rt --out dist/demo/ --json
 ```
 
 ### Reusable Export Presets & Host Builds

@@ -9,6 +9,7 @@ use ferrix_core::prelude::{
 };
 use ferrix_nav::{NavAgent, NavAgentRuntime, NavMesh, NavMeshConfig, NavObstacle, NavSurface};
 use ferrix_physics::{Body, Motion, Shape, Simulation};
+use ferrix_platform::{AppLifecycle, DefaultLifecycle, InputMode, LifecycleEvent, LifecycleState};
 use ferrix_render::scene::{
     DEFAULT_EXPOSURE, MaterialTextureSlice, MaterialTextures, SceneEnvironment, SceneLight,
     SceneObject, SceneRenderer, SceneSpotlight, extract_material_textures, load_rgba8_texture,
@@ -23,6 +24,10 @@ pub use ferrix_scene::{
     schemas::TestFlags,
 };
 use ferrix_script::{CompiledScript, Hook, RayHit, ScriptNode, ScriptVm};
+use ferrix_ui::{
+    SolvedNode,
+    a11y::{FocusDirection, FocusManager},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -175,6 +180,156 @@ fn resolve_project_root(scene_path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// Runtime application lifecycle + controller-first UI focus bridge for `horror_kit`.
+///
+/// Wraps [`ferrix_platform::DefaultLifecycle`] and [`ferrix_ui::a11y::FocusManager`] so desktop,
+/// handheld, console, and mobile hosts can pause/resume audio & rendering cleanly on OS suspend
+/// and drive controller-first UI focus on gamepad hot-plug.
+#[derive(Debug, Clone, Default)]
+pub struct PlayLifecycle {
+    lifecycle: DefaultLifecycle,
+    focus: FocusManager,
+    last_connected_gamepads: usize,
+    audio_paused_by_lifecycle: bool,
+}
+
+impl PlayLifecycle {
+    /// Create a lifecycle bridge starting in [`LifecycleState::Active`] and
+    /// [`InputMode::KeyboardMouse`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configure whether losing window focus (`Backgrounded`) should also pause audio output.
+    #[must_use]
+    pub fn with_pause_audio_in_background(mut self, pause: bool) -> Self {
+        self.lifecycle = self.lifecycle.with_pause_audio_in_background(pause);
+        self
+    }
+
+    /// Handle OS/window suspension (e.g. `winit::application::ApplicationHandler::suspended`).
+    pub fn on_suspended(&mut self) -> LifecycleState {
+        self.lifecycle.handle_event(LifecycleEvent::Suspended)
+    }
+
+    /// Handle OS/window resume (e.g. `winit::application::ApplicationHandler::resumed`).
+    pub fn on_resumed(&mut self) -> LifecycleState {
+        self.lifecycle.handle_event(LifecycleEvent::Resumed)
+    }
+
+    /// Handle `winit::event::WindowEvent::Focused`.
+    pub fn on_focus_changed(&mut self, focused: bool) -> LifecycleState {
+        let event = if focused {
+            LifecycleEvent::FocusGained
+        } else {
+            LifecycleEvent::FocusLost
+        };
+        self.lifecycle.handle_event(event)
+    }
+
+    /// Switch active input prompts back to keyboard/mouse when keyboard or pointer input arrives.
+    pub fn on_keyboard_or_mouse_input(&mut self) {
+        self.lifecycle.set_input_mode(InputMode::KeyboardMouse);
+    }
+
+    /// Switch active input prompts to gamepad when controller sticks or buttons are used.
+    pub fn on_gamepad_activity(&mut self) {
+        self.lifecycle.set_input_mode(InputMode::Gamepad);
+    }
+
+    /// Reconcile the observed connected gamepad count from `ferrix_input::GamepadHost::poll`,
+    /// emitting [`LifecycleEvent::GamepadConnected`] / [`LifecycleEvent::GamepadDisconnected`]
+    /// transitions into [`DefaultLifecycle`].
+    pub fn sync_gamepad_count(&mut self, connected_count: usize) -> InputMode {
+        if connected_count > self.last_connected_gamepads {
+            for _ in self.last_connected_gamepads..connected_count {
+                let _ = self
+                    .lifecycle
+                    .handle_event(LifecycleEvent::GamepadConnected);
+            }
+        } else if connected_count < self.last_connected_gamepads {
+            for _ in connected_count..self.last_connected_gamepads {
+                let _ = self
+                    .lifecycle
+                    .handle_event(LifecycleEvent::GamepadDisconnected);
+            }
+        }
+        self.last_connected_gamepads = connected_count;
+        self.lifecycle.input_mode()
+    }
+
+    /// Current coarse [`LifecycleState`].
+    #[must_use]
+    pub fn state(&self) -> LifecycleState {
+        self.lifecycle.state()
+    }
+
+    /// Current active [`InputMode`].
+    #[must_use]
+    pub fn input_mode(&self) -> InputMode {
+        self.lifecycle.input_mode()
+    }
+
+    /// Number of connected gamepads tracked by the lifecycle handler.
+    #[must_use]
+    pub fn connected_gamepads(&self) -> usize {
+        self.lifecycle.connected_gamepads()
+    }
+
+    /// Returns `true` when audio playback should be paused (e.g. while `Suspended`).
+    #[must_use]
+    pub fn should_pause_audio(&self) -> bool {
+        self.lifecycle.should_pause_audio()
+    }
+
+    /// Returns `true` when GPU rendering/presentation should be paused (while `Suspended`).
+    #[must_use]
+    pub fn should_pause_render(&self) -> bool {
+        self.lifecycle.should_pause_render()
+    }
+
+    /// Returns `true` when controller-first UI focus rings & directional navigation are active.
+    #[must_use]
+    pub const fn should_use_controller_focus(&self) -> bool {
+        self.lifecycle.should_use_controller_focus()
+    }
+
+    /// Borrow the underlying [`FocusManager`] for focus-ring rendering or inspection.
+    #[must_use]
+    pub const fn focus_manager(&self) -> &FocusManager {
+        &self.focus
+    }
+
+    /// Mutably borrow the underlying [`FocusManager`].
+    pub fn focus_manager_mut(&mut self) -> &mut FocusManager {
+        &mut self.focus
+    }
+
+    /// Move controller/keyboard UI focus across `nodes` in `direction`.
+    pub fn navigate_focus(
+        &mut self,
+        nodes: &[SolvedNode],
+        direction: FocusDirection,
+    ) -> Option<&str> {
+        self.focus.navigate(nodes, direction)
+    }
+
+    /// Synchronize [`LiveScene`] audio pause/resume with [`Self::should_pause_audio`].
+    /// Returns `true` if audio is currently paused.
+    pub fn sync_scene_audio(&mut self, live: &mut LiveScene) -> bool {
+        let want_pause = self.should_pause_audio();
+        if want_pause && !self.audio_paused_by_lifecycle {
+            live.pause_audio();
+            self.audio_paused_by_lifecycle = true;
+        } else if !want_pause && self.audio_paused_by_lifecycle {
+            live.resume_audio();
+            self.audio_paused_by_lifecycle = false;
+        }
+        self.audio_paused_by_lifecycle
+    }
+}
+
 /// Runtime player + live-reloaded ECS scene state.
 #[allow(clippy::struct_excessive_bools)]
 pub struct LiveScene {
@@ -195,6 +350,9 @@ pub struct LiveScene {
     base_transforms: HashMap<u64, Transform>,
     terrains: Vec<(Vec3, ferrix_terrain::Heightfield)>,
     audio: Option<ferrix_audio::SceneAudio>,
+    audio_enabled: bool,
+    audio_paused: bool,
+    volumetric_scattering_override: Option<f32>,
     physics: Rc<RefCell<Simulation>>,
     navmesh: NavMesh,
     nav_surfaces: Vec<NavSurface>,
@@ -280,6 +438,9 @@ impl LiveScene {
         let freecam_pos = player_pos + Vec3::Y * EYE_HEIGHT;
         let mut live = Self {
             audio: None,
+            audio_enabled: false,
+            audio_paused: false,
+            volumetric_scattering_override: None,
             render_order: render_order(&world),
             scripts: scripts(&world, &project_root),
             path: path.to_path_buf(),
@@ -1119,7 +1280,61 @@ impl LiveScene {
 
     /// Called by the window host so headless scene tests never open an audio device.
     pub fn enable_audio(&mut self) {
-        self.audio = ferrix_audio::SceneAudio::new(&self.world, &self.project_root);
+        self.audio_enabled = true;
+        if !self.audio_paused {
+            self.audio = ferrix_audio::SceneAudio::new(&self.world, &self.project_root);
+        }
+    }
+
+    /// Pause live spatial audio playback cleanly (releasing the audio mixer on suspend).
+    pub fn pause_audio(&mut self) {
+        self.audio_paused = true;
+        self.audio = None;
+    }
+
+    /// Resume live spatial audio playback if audio was enabled prior to pause.
+    pub fn resume_audio(&mut self) {
+        self.audio_paused = false;
+        if self.audio_enabled && self.audio.is_none() {
+            self.audio = ferrix_audio::SceneAudio::new(&self.world, &self.project_root);
+        }
+    }
+
+    /// Returns `true` while live scene audio is paused (e.g. during OS suspend).
+    #[must_use]
+    pub const fn is_audio_paused(&self) -> bool {
+        self.audio_paused
+    }
+
+    /// Effective volumetric flashlight / fog in-scattering factor passed to [`SceneRenderer`].
+    ///
+    /// Defaults to `0.0` in studio mode (when the flashlight is off), and scales with flashlight
+    /// battery and fog density in horror / flashlight mode unless explicitly overridden.
+    #[must_use]
+    pub fn volumetric_scattering(&self) -> f32 {
+        if let Some(explicit) = self.volumetric_scattering_override {
+            return explicit;
+        }
+        if self.flashlight_on && self.battery > 0.0 {
+            let base = if self.horror_mood { 0.85 } else { 0.45 };
+            let fog_boost = 0.65 + (self.environment().fog_density * 6.0).min(0.85);
+            let battery_scale = 0.4 + 0.6 * self.battery.clamp(0.0, 1.0);
+            (base * battery_scale * fog_boost).clamp(0.0, 2.0)
+        } else if self.horror_mood {
+            0.15
+        } else {
+            0.0
+        }
+    }
+
+    /// Explicitly override live volumetric flashlight / fog scattering (`0.0..=2.0`).
+    pub fn set_volumetric_scattering(&mut self, scattering: f32) {
+        let clamped = if scattering.is_finite() {
+            scattering.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        self.volumetric_scattering_override = Some(clamped);
     }
 
     fn entity_timeline(&self, entity: Entity) -> TimelineState {
@@ -1830,6 +2045,7 @@ impl LiveScene {
             renderer.invalidate_mesh(&invalidated_path);
         }
         renderer.set_exposure(self.exposure());
+        renderer.set_volumetric_scattering(self.volumetric_scattering());
         self.fill_drawables();
 
         let (eye, look_target, _) = self.pov_camera();
@@ -2924,6 +3140,140 @@ mod tests {
             all.len(),
             triggers.len() + colliders.len() + navmesh.len() + audio.len() + lights.len()
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn play_lifecycle_pauses_resumes_on_suspend_and_drives_controller_focus() {
+        use ferrix_ui::{Dim, Direction, LayoutEngine, LayoutStyle, UiNode, UiTree, Widget};
+
+        let dir = unique_tmp_dir("ferrix-lifecycle-pause");
+        let path = dir.join("main.ron");
+        std::fs::write(&path, MULTI_TIMELINE_SCENE).unwrap();
+        let mut live = LiveScene::load(&path, false).unwrap();
+
+        let mut lc = PlayLifecycle::new();
+        assert_eq!(lc.state(), LifecycleState::Active);
+        assert_eq!(lc.input_mode(), InputMode::KeyboardMouse);
+        assert!(!lc.should_pause_audio());
+        assert!(!lc.should_pause_render());
+        assert!(!lc.should_use_controller_focus());
+
+        // OS Suspend pauses both audio & rendering and flips LiveScene audio pause flag.
+        assert_eq!(lc.on_suspended(), LifecycleState::Suspended);
+        assert!(lc.should_pause_audio());
+        assert!(lc.should_pause_render());
+        assert!(lc.sync_scene_audio(&mut live));
+        assert!(live.is_audio_paused());
+
+        // OS Resume restores Active state and unpauses audio & rendering.
+        assert_eq!(lc.on_resumed(), LifecycleState::Active);
+        assert!(!lc.should_pause_audio());
+        assert!(!lc.should_pause_render());
+        assert!(!lc.sync_scene_audio(&mut live));
+        assert!(!live.is_audio_paused());
+
+        // Window focus loss enters Backgrounded without pausing rendering; optional background audio pause works.
+        let mut bg_lc = PlayLifecycle::new().with_pause_audio_in_background(true);
+        assert_eq!(bg_lc.on_focus_changed(false), LifecycleState::Backgrounded);
+        assert!(bg_lc.should_pause_audio());
+        assert!(!bg_lc.should_pause_render());
+        assert_eq!(bg_lc.on_focus_changed(true), LifecycleState::Active);
+        assert!(!bg_lc.should_pause_audio());
+
+        // Gamepad hot-plug activates controller-first InputMode and navigates FocusManager.
+        assert_eq!(lc.sync_gamepad_count(1), InputMode::Gamepad);
+        assert_eq!(lc.connected_gamepads(), 1);
+        assert!(lc.should_use_controller_focus());
+
+        let tree = UiTree::new(
+            UiNode::new("menu")
+                .with_layout(LayoutStyle {
+                    direction: Direction::Column,
+                    width: Dim::Px(320.0),
+                    height: Dim::Px(240.0),
+                    gap: [0.0, 12.0],
+                    ..LayoutStyle::default()
+                })
+                .with_children(vec![
+                    UiNode::new("resume_btn")
+                        .with_widget(Widget::Button("Resume".into()))
+                        .with_layout(LayoutStyle {
+                            width: Dim::Px(200.0),
+                            height: Dim::Px(40.0),
+                            ..LayoutStyle::default()
+                        }),
+                    UiNode::new("quit_btn")
+                        .with_widget(Widget::Button("Quit".into()))
+                        .with_layout(LayoutStyle {
+                            width: Dim::Px(200.0),
+                            height: Dim::Px(40.0),
+                            ..LayoutStyle::default()
+                        }),
+                ]),
+        );
+        let mut engine = LayoutEngine::new();
+        engine.solve(&tree, 640, 480, 1.0).unwrap();
+        assert_eq!(
+            lc.navigate_focus(engine.nodes(), FocusDirection::Next),
+            Some("resume_btn")
+        );
+        assert_eq!(
+            lc.navigate_focus(engine.nodes(), FocusDirection::Down),
+            Some("quit_btn")
+        );
+        assert_eq!(lc.focus_manager().focused(), Some("quit_btn"));
+
+        // Keyboard input switches back to KeyboardMouse, and disconnecting the last gamepad resets count.
+        lc.on_keyboard_or_mouse_input();
+        assert_eq!(lc.input_mode(), InputMode::KeyboardMouse);
+        lc.on_gamepad_activity();
+        assert_eq!(lc.input_mode(), InputMode::Gamepad);
+        assert_eq!(lc.sync_gamepad_count(0), InputMode::KeyboardMouse);
+        assert_eq!(lc.connected_gamepads(), 0);
+        assert!(!lc.should_use_controller_focus());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn volumetric_scattering_defaults_zero_in_studio_and_scales_in_horror_flashlight_mode() {
+        let dir = unique_tmp_dir("ferrix-volumetric-scatter");
+        let path = dir.join("main.ron");
+        std::fs::write(&path, MULTI_TIMELINE_SCENE).unwrap();
+
+        // Studio mode starts with flashlight off and 0.0 volumetric scattering.
+        let mut studio = LiveScene::load(&path, false).unwrap();
+        assert!(!studio.flashlight_on);
+        assert!(studio.volumetric_scattering().abs() < f32::EPSILON);
+
+        // Toggling flashlight on in studio mode activates subtle scattering.
+        studio.flashlight_on = true;
+        let studio_flash = studio.volumetric_scattering();
+        assert!(studio_flash > 0.2 && studio_flash < 1.0);
+
+        // Horror mode starts with flashlight on and stronger volumetric fog in-scattering.
+        let mut horror = LiveScene::load(&path, true).unwrap();
+        assert!(horror.flashlight_on);
+        let horror_flash = horror.volumetric_scattering();
+        assert!(horror_flash > studio_flash);
+
+        // Depleting battery or turning flashlight off lowers scattering smoothly.
+        horror.battery = 0.25;
+        let low_battery = horror.volumetric_scattering();
+        assert!(low_battery > 0.15 && low_battery < horror_flash);
+        horror.flashlight_on = false;
+        let horror_off = horror.volumetric_scattering();
+        assert!((horror_off - 0.15).abs() < 1e-5);
+
+        // Explicit override clamps cleanly to 0.0..=2.0.
+        horror.set_volumetric_scattering(1.4);
+        assert!((horror.volumetric_scattering() - 1.4).abs() < 1e-5);
+        horror.set_volumetric_scattering(9.0);
+        assert!((horror.volumetric_scattering() - 2.0).abs() < 1e-5);
+        horror.set_volumetric_scattering(f32::NAN);
+        assert!(horror.volumetric_scattering().abs() < f32::EPSILON);
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -17,6 +17,7 @@ ferrix_script.workspace = true
 ferrix_terrain = { workspace = true, features = ["meshlets"] }
 ferrix_ui.workspace = true
 ferrix_scene.workspace = true
+ferrix_storage.workspace = true
 ferrix_core.workspace = true
 ferrix_render.workspace = true
 glam.workspace = true

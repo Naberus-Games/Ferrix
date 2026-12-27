@@ -1,11 +1,13 @@
 use ferrix_cli::{
-    BlenderExecOptions, BlenderExportOptions, CustomExport, ExportPreset, ExportTarget,
-    PackageFormat, PackageOptions, SigningConfig, blender_doctor, cook_project, exec_blender_tool,
-    export_blender_project, install_blender_addon_auto, load_export_presets, package_release,
-    probe_cross_targets, remove_export_preset, upsert_export_preset,
+    AudioSyncOptions, BlenderExecOptions, BlenderExportOptions, CustomExport, DepotPackOptions,
+    ExportPreset, ExportTarget, FindingSeverity, PackageFormat, PackageOptions, SigningConfig,
+    ValidationFinding, ValidationGate, blender_doctor, cook_project, exec_blender_tool,
+    export_blender_project, install_blender_addon_auto, load_export_presets, pack_depot,
+    package_release, probe_cross_targets, remove_export_preset, sync_audio_dialogue,
+    upsert_export_preset, validate_project_strict,
 };
 use ferrix_scene::{markers::TimelineState, schemas::write_all_schemas};
-use ferrix_storage::{CookOptions, DEFAULT_COOK_RECIPE_VERSION};
+use ferrix_storage::{CookOptions, CookTarget, DEFAULT_COOK_RECIPE_VERSION};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -1031,10 +1033,63 @@ fn schema_cmd(mut args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn parse_cook_target(raw: &str) -> Result<CookTarget> {
+    CookTarget::parse(raw).ok_or_else(|| {
+        format!("unknown target {raw:?} (expected windows-rt|linux-rt|macos|steamdeck|ios|android)")
+            .into()
+    })
+}
+
+fn saves_cmd(mut args: Vec<String>) -> Result<()> {
+    let sub = args.first().cloned().ok_or("expected `saves test`")?;
+    if sub != "test" {
+        return Err(format!("unknown saves subcommand {sub:?}; expected `saves test`").into());
+    }
+    args.remove(0);
+    let project_dir = option(&mut args, "--project")?.map(PathBuf::from);
+    let dir_arg = option(&mut args, "--dir")?.map(PathBuf::from);
+    let json_output = take(&mut args, "--json");
+    empty(&args)?;
+
+    let target_dir = match (project_dir, dir_arg) {
+        (_, Some(d)) if d.is_absolute() => d,
+        (Some(proj), Some(d)) => proj.join(d),
+        (None, Some(d)) => d,
+        (Some(proj), None) => proj.join("data").join("saves"),
+        (None, None) => PathBuf::from("data/saves"),
+    };
+
+    let report = ferrix_platform::test_save_fixtures(&target_dir)?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Save fixtures: {}/{} passed (dir={})",
+            report.passed, report.total, report.directory
+        );
+        for item in &report.fixtures {
+            if let Some(err) = &item.error {
+                eprintln!("  FAIL {}: {err}", item.path);
+            }
+        }
+    }
+    if !report.all_passed() {
+        return Err(format!(
+            "save fixture verification failed: {} of {} failed",
+            report.failed, report.total
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn cook_cmd(root: &Path, mut args: Vec<String>) -> Result<()> {
     let clean = take(&mut args, "--clean");
     let json_output = take(&mut args, "--json");
     let no_prune = take(&mut args, "--no-prune");
+    let target = option(&mut args, "--target")?
+        .map(|raw| parse_cook_target(&raw))
+        .transpose()?;
     let recipe_version = option(&mut args, "--recipe-version")?
         .map(|raw| raw.parse::<u32>())
         .transpose()?
@@ -1047,16 +1102,174 @@ fn cook_cmd(root: &Path, mut args: Vec<String>) -> Result<()> {
             recipe_version,
             clean,
             prune: !no_prune,
+            target,
         },
     )?;
     if json_output {
         print!("{}", report.to_json());
     } else {
         let short = &report.manifest_sha256[..report.manifest_sha256.len().min(12)];
+        let target_label = report.target.map_or("host", CookTarget::slug);
         println!(
-            "Cooked {} | cached {} | skipped {} | pruned {} (recipe v{}, manifest sha256={short})",
+            "Cooked {} | cached {} | skipped {} | pruned {} (target={target_label}, recipe v{}, manifest sha256={short})",
             report.cooked, report.cached, report.skipped, report.pruned, report.recipe_version
         );
+    }
+    Ok(())
+}
+
+fn pack_cmd(root: &Path, mut args: Vec<String>) -> Result<()> {
+    let manifest = option(&mut args, "--manifest")?.map(PathBuf::from);
+    let target = option(&mut args, "--target")?
+        .map(|raw| parse_cook_target(&raw))
+        .transpose()?;
+    let out_dir = match option(&mut args, "--out")? {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                env::current_dir()?.join(p)
+            }
+        }
+        None => root.join("dist").join("steam"),
+    };
+    let demo = take(&mut args, "--demo");
+    let json_output = take(&mut args, "--json");
+    empty(&args)?;
+
+    let report = pack_depot(&DepotPackOptions {
+        project_dir: root.to_path_buf(),
+        manifest,
+        target,
+        out_dir,
+        demo,
+    })?;
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Packed {} .pak depot(s) ({} entries, stripped_rt_only={}, demo={}) -> {}",
+            report.paks.len(),
+            report.total_entries,
+            report.stripped_rt_only,
+            report.demo,
+            report.out_dir
+        );
+        for pak in &report.paks {
+            let short = &pak.archive_sha256[..pak.archive_sha256.len().min(12)];
+            println!(
+                "  {}.pak: {} entries, {} B (sha256={short})",
+                pak.pack_id, pak.entry_count, pak.archive_bytes
+            );
+        }
+    }
+    Ok(())
+}
+
+fn audio_sync_cmd(root: &Path, mut args: Vec<String>) -> Result<()> {
+    let scripts_dir = option(&mut args, "--scripts")?.map(PathBuf::from);
+    let out_dir = option(&mut args, "--out")?.map(PathBuf::from);
+    let json_output = take(&mut args, "--json");
+    empty(&args)?;
+
+    let report = sync_audio_dialogue(&AudioSyncOptions {
+        project_dir: root.to_path_buf(),
+        scripts_dir,
+        out_dir,
+    })?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Audio sync: {} script(s), {} line(s), {} mimicry slot(s)",
+            report.scripts_processed, report.total_lines, report.total_mimic_lines
+        );
+        for tbl in &report.tables {
+            println!(
+                "  {} -> {} ({} lines, {:.2}s)",
+                tbl.source_script, tbl.output_path, tbl.line_count, tbl.total_duration_secs
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_cmd(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result<()> {
+    let strict = take(&mut args, "--strict");
+    let demo = take(&mut args, "--demo");
+    let json_output = take(&mut args, "--json");
+    let target = option(&mut args, "--target")?
+        .map(|raw| parse_cook_target(&raw))
+        .transpose()?;
+    empty(&args)?;
+
+    if !strict && !demo && target.is_none() {
+        let mut cmd = tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?;
+        cmd.arg(root);
+        if let Some(s) = scene_arg {
+            cmd.args(["--scene", s]);
+        }
+        cmd.arg("--validate");
+        return run(&mut cmd);
+    }
+
+    let mut report = validate_project_strict(root, scene_arg.map(Path::new), demo, target);
+
+    // Also run the standard scene/HUD/script validator via `ferrix_mcp --validate`.
+    let mut base_cmd = tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?;
+    base_cmd.arg(root);
+    if let Some(s) = scene_arg {
+        base_cmd.args(["--scene", s]);
+    }
+    base_cmd.arg("--validate");
+    let base_out = base_cmd.output()?;
+    if !base_out.status.success() {
+        let stderr = String::from_utf8_lossy(&base_out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&base_out.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("ferrix_mcp --validate exited with {}", base_out.status)
+        };
+        report.push(ValidationFinding {
+            gate: ValidationGate::ReferenceIntegrity,
+            severity: FindingSeverity::Error,
+            path_or_id: scene_arg.unwrap_or("project").to_owned(),
+            message: format!("base validation failed: {detail}"),
+        });
+    }
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Strict check: ok={} (scenes={}, errors={}, warnings={})",
+            report.ok, report.scenes_checked, report.error_count, report.warning_count
+        );
+        for f in &report.findings {
+            let sev = match f.severity {
+                FindingSeverity::Error => "ERROR",
+                FindingSeverity::Warning => "WARN",
+            };
+            eprintln!(
+                "  [{sev}] [{}] {}: {}",
+                f.gate.as_str(),
+                f.path_or_id,
+                f.message
+            );
+        }
+    }
+
+    if !report.ok {
+        return Err(format!(
+            "strict release validation failed with {} error(s)",
+            report.error_count
+        )
+        .into());
     }
     Ok(())
 }
@@ -1445,6 +1658,9 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
     if action == "blender" {
         return blender_cmd(args);
     }
+    if action == "saves" {
+        return saves_cmd(args);
+    }
     if action == "open" {
         let mut preview = args.clone();
         let _ = option(&mut preview, "--project");
@@ -1463,7 +1679,7 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
     };
     if !matches!(
         action.as_str(),
-        "preset" | "plugin" | "cook" | "package" | "release"
+        "preset" | "plugin" | "cook" | "pack" | "audio-sync" | "package" | "release"
     ) && !scene_path.is_file()
     {
         return Err(format!("missing {}", scene_path.display()).into());
@@ -1471,6 +1687,8 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
     match action.as_str() {
         "preset" => preset(&root, args),
         "cook" => cook_cmd(&root, args),
+        "pack" => pack_cmd(&root, args),
+        "audio-sync" => audio_sync_cmd(&root, args),
         "package" | "release" => package_cmd(&root, args),
         "plugin" => plugin_cmd(&root, args),
         "anim" => anim(&root, scene_arg.as_deref(), args),
@@ -1480,16 +1698,7 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
         "rig" => rig_cmd(&root, scene_arg.as_deref(), args),
         "ik" => ik_cmd(&root, scene_arg.as_deref(), args),
         "hud" => hud(&root, args),
-        "check" => {
-            empty(&args)?;
-            let mut cmd = tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?;
-            cmd.arg(&root);
-            if let Some(s) = &scene_arg {
-                cmd.args(["--scene", s]);
-            }
-            cmd.arg("--validate");
-            run(&mut cmd)
-        }
+        "check" => check_cmd(&root, scene_arg.as_deref(), args),
         "scene" => scene(&root, scene_arg.as_deref(), args),
         "prefab" => prefab(&root, scene_arg.as_deref(), args),
         "mesh" => mesh(&root, scene_arg.as_deref(), args),
@@ -2245,5 +2454,72 @@ mod tests {
                 "expected --dev-overlay to be accepted and --bogus-flag rejected, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn phase5_workflow_commands_validate_targets_saves_pack_and_audio_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("phase5_wf");
+        create_project(&proj, "Phase5Wf", ProjectTemplate::Starter, "0.2.0").unwrap();
+        let proj_str = proj.display().to_string();
+
+        // Target-aware cook succeeds and rejects bogus targets.
+        execute(vec![
+            "cook".into(),
+            "--project".into(),
+            proj_str.clone(),
+            "--target".into(),
+            "steamdeck".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(
+            execute(vec![
+                "cook".into(),
+                "--project".into(),
+                proj_str.clone(),
+                "--target".into(),
+                "invalid-target".into(),
+            ])
+            .is_err()
+        );
+
+        // `saves test` runs against the repository's `data/saves` fixtures and rejects unknown subcommands.
+        let repo_saves = checkout_root().unwrap().join("data/saves");
+        execute(vec![
+            "saves".into(),
+            "test".into(),
+            "--dir".into(),
+            repo_saves.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(execute(vec!["saves".into(), "bogus".into()]).is_err());
+
+        // `pack --demo` writes core.pak and ep01.pak cleanly.
+        let pak_out = tmp.path().join("pak_out");
+        execute(vec![
+            "pack".into(),
+            "--project".into(),
+            proj_str.clone(),
+            "--demo".into(),
+            "--target".into(),
+            "windows-rt".into(),
+            "--out".into(),
+            pak_out.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(pak_out.join("core.pak").is_file());
+        assert!(pak_out.join("ep01.pak").is_file());
+
+        // `audio-sync` handles empty dialogue folders cleanly as a no-op.
+        execute(vec![
+            "audio-sync".into(),
+            "--project".into(),
+            proj_str,
+            "--json".into(),
+        ])
+        .unwrap();
     }
 }

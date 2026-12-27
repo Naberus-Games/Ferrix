@@ -8,11 +8,23 @@ use std::{
 };
 use thiserror::Error;
 
-/// Errors returned by asset lock validation, cache I/O, or compression codecs.
+/// Errors returned by asset lock validation, cache I/O, compression codecs, or `.pak` archives.
 #[derive(Debug, Error)]
 pub enum StorageError {
-    #[error("invalid asset path {0:?}: must be relative without '..' or backslashes")]
+    #[error(
+        "invalid asset path {0:?}: must be lowercase ASCII relative path without spaces, '..', or backslashes"
+    )]
     InvalidPath(String),
+    #[error("forbidden asset {0:?} cannot be bundled into distributable archives")]
+    ForbiddenAsset(String),
+    #[error(
+        "spoiler-leak violation: pack {pack_id:?} cannot include {asset_path:?} (tagged {asset_pack:?})"
+    )]
+    SpoilerLeak {
+        pack_id: String,
+        asset_path: String,
+        asset_pack: String,
+    },
     #[error("invalid SHA-256 hex digest {0:?}")]
     InvalidSha256(String),
     #[error("asset {0:?} must declare at least one non-blank scene tag")]
@@ -147,14 +159,40 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn validate_entry(path: &str, entry: &AssetEntry) -> Result<(), StorageError> {
-    if path.is_empty() || path.contains('\\') || path.starts_with('/') {
+/// Validate that `path` is a portable cross-platform relative asset path:
+/// lowercase ASCII only (no `A..=Z`), no whitespace/spaces, no backslashes,
+/// no leading or trailing `/`, no empty `//` segments, no `:` drive prefixes,
+/// and no `.` or `..` traversal components.
+///
+/// # Errors
+/// Returns [`StorageError::InvalidPath`] if any portability invariant is violated.
+pub fn validate_portable_rel_path(path: &str) -> Result<(), StorageError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains("//")
+    {
+        return Err(StorageError::InvalidPath(path.to_owned()));
+    }
+    if !path.bytes().all(|b| {
+        b.is_ascii()
+            && !b.is_ascii_uppercase()
+            && !b.is_ascii_whitespace()
+            && !b.is_ascii_control()
+            && b != b':'
+    }) {
         return Err(StorageError::InvalidPath(path.to_owned()));
     }
     let p = Path::new(path);
     if p.is_absolute() || !p.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(StorageError::InvalidPath(path.to_owned()));
     }
+    Ok(())
+}
+
+fn validate_entry(path: &str, entry: &AssetEntry) -> Result<(), StorageError> {
+    validate_portable_rel_path(path)?;
     if entry.sha256.len() != 64
         || !entry
             .sha256
@@ -167,4 +205,51 @@ fn validate_entry(path: &str, entry: &AssetEntry) -> Result<(), StorageError> {
         return Err(StorageError::EmptyScenes(path.to_owned()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_rel_path_accepts_lowercase_ascii_and_rejects_violations() {
+        for valid in [
+            "assets/hero.glb",
+            "assets/levels/wilson_barn/barn-core_01.glb",
+            "scenes/ep01_barn.ron",
+            "scripts/door_trigger.fx",
+            ".ferrix/sandbox.ron",
+            "audio/ep01/mary_01.opus",
+        ] {
+            assert!(
+                validate_portable_rel_path(valid).is_ok(),
+                "expected valid path {valid:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "/assets/hero.glb",
+            "assets/hero.glb/",
+            "assets//hero.glb",
+            "assets\\hero.glb",
+            "../escape.glb",
+            "assets/../escape.glb",
+            "./assets/hero.glb",
+            "Assets/hero.glb",
+            "assets/Hero.glb",
+            "assets/my hero.glb",
+            "assets/hero\t.glb",
+            "c:/assets/hero.glb",
+            "assets/café.glb",
+        ] {
+            assert!(
+                matches!(
+                    validate_portable_rel_path(invalid),
+                    Err(StorageError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {invalid:?}"
+            );
+        }
+    }
 }

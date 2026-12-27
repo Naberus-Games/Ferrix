@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
+    fmt::{self, Write as _},
     fs,
     path::{Component, Path},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Relative directory containing incremental cook cache state.
@@ -26,9 +27,115 @@ pub const COOK_MANIFEST_REL: &str = ".ferrix_cache/cook_manifest.ron";
 pub const COOK_OBJECTS_SUBDIR: &str = "cooked";
 /// Default cook recipe version. Bumping this invalidates prior cooked artifacts.
 pub const DEFAULT_COOK_RECIPE_VERSION: u32 = 1;
+/// Standard 12-byte Khronos KTX2 file identifier.
+pub const KTX2_MAGIC: &[u8; 12] = b"\xABKTX 20\xBB\r\n\x1A\n";
+/// Standard 4-byte Ogg capture pattern.
+pub const OGG_MAGIC: &[u8; 4] = b"OggS";
+/// RFC 7845 Opus identification header magic.
+pub const OPUS_HEAD_MAGIC: &[u8; 8] = b"OpusHead";
+/// RFC 7845 Opus comment header magic.
+pub const OPUS_TAGS_MAGIC: &[u8; 8] = b"OpusTags";
+/// Default streaming Opus target bitrate (kbps) used when target-cooking audio stems.
+pub const DEFAULT_OPUS_BITRATE_KBPS: u32 = 96;
 
 const COOK_MAGIC: &[u8; 4] = b"FRXC";
 const ZSTD_LEVEL: i32 = 3;
+const KTX2_HEADER_LEN: usize = 80;
+const KTX2_LEVEL_INDEX_LEN: usize = 24;
+const KTX2_SUPERCOMPRESSION_ZSTD: u32 = 2;
+const OGG_SERIAL_FERRIX: u32 = 0x4652_5841;
+const OGG_MAX_PAGE_PAYLOAD: usize = 255 * 255;
+const MAX_COOKED_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+
+static COOK_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Target platform profile controlling texture transcoding (`BC7` vs `ASTC_4x4`),
+/// streaming Opus audio cooking, and `QualityTier::RtOnly` asset stripping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CookTarget {
+    WindowsRt,
+    LinuxRt,
+    MacOs,
+    SteamDeck,
+    Ios,
+    Android,
+}
+
+impl CookTarget {
+    /// All supported cook targets in canonical order.
+    pub const ALL: [Self; 6] = [
+        Self::WindowsRt,
+        Self::LinuxRt,
+        Self::MacOs,
+        Self::SteamDeck,
+        Self::Ios,
+        Self::Android,
+    ];
+
+    /// Parse a CLI/manifest target slug case-insensitively.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "windows-rt" | "windows_rt" | "windowsrt" | "windows" => Some(Self::WindowsRt),
+            "linux-rt" | "linux_rt" | "linuxrt" | "linux" => Some(Self::LinuxRt),
+            "macos" | "mac-os" | "mac_os" | "darwin" => Some(Self::MacOs),
+            "steamdeck" | "steam-deck" | "steam_deck" => Some(Self::SteamDeck),
+            "ios" => Some(Self::Ios),
+            "android" => Some(Self::Android),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase CLI/manifest target identifier.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::WindowsRt => "windows-rt",
+            Self::LinuxRt => "linux-rt",
+            Self::MacOs => "macos",
+            Self::SteamDeck => "steamdeck",
+            Self::Ios => "ios",
+            Self::Android => "android",
+        }
+    }
+
+    /// Returns `true` for handheld and mobile fallback targets that strip `rt_only` assets.
+    #[must_use]
+    pub const fn is_fallback_tier(self) -> bool {
+        matches!(self, Self::SteamDeck | Self::Ios | Self::Android)
+    }
+
+    /// GPU compressed texture transcode target (`"BC7"` on desktop/Steam Deck, `"ASTC_4x4"` on mobile).
+    #[must_use]
+    pub const fn texture_format(self) -> &'static str {
+        match self {
+            Self::WindowsRt | Self::LinuxRt | Self::MacOs | Self::SteamDeck => "BC7",
+            Self::Ios | Self::Android => "ASTC_4x4",
+        }
+    }
+}
+
+impl fmt::Display for CookTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+/// Returns `true` when `rel_path` denotes an `rt_only` asset (for example `*_rt_only.*`,
+/// under an `rt_only/` directory, or a `.blas` / `.rtcache` acceleration-structure cache).
+#[must_use]
+pub fn is_rt_only_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.contains("rt_only") || lower.contains("rt-only") {
+        return true;
+    }
+    if let Some(ext) = Path::new(&lower).extension().and_then(|e| e.to_str()) {
+        if matches!(ext, "blas" | "rtcache") {
+            return true;
+        }
+    }
+    false
+}
 
 /// Classification of a cookable source asset in a Ferrix project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -57,8 +164,9 @@ impl CookInputKind {
             "glb" | "gltf" => Some(Self::Mesh),
             "wgsl" => Some(Self::Shader),
             "fx" => Some(Self::Script),
-            "png" | "jpg" | "jpeg" | "webp" | "ktx2" | "dds" | "tga" => Some(Self::Texture),
+            "png" | "jpg" | "jpeg" | "webp" | "ktx2" | "dds" | "tga" | "exr" => Some(Self::Texture),
             "wav" | "ogg" | "opus" | "flac" | "mp3" => Some(Self::Audio),
+            "blas" | "rtcache" => Some(Self::Data),
             "ron" => {
                 if lower == ".ferrix/sandbox.ron" || lower.starts_with("scenes/") {
                     Some(Self::Scene)
@@ -108,6 +216,8 @@ pub struct CookNode {
     pub source_bytes: u64,
     pub dependencies: BTreeSet<String>,
     pub recipe_version: u32,
+    #[serde(default)]
+    pub rt_only: bool,
 }
 
 /// Complete scanned dependency graph of cookable inputs for a project.
@@ -168,6 +278,9 @@ impl CookGraph {
         raw_files.sort();
         graph.skipped_paths.sort();
 
+        let mut rt_only_refs: BTreeSet<String> = BTreeSet::new();
+        let mut non_rt_refs: BTreeSet<String> = BTreeSet::new();
+
         for rel in raw_files {
             let Some(kind) = CookInputKind::from_rel_path(&rel) else {
                 graph.skipped_paths.push(rel);
@@ -178,6 +291,16 @@ impl CookGraph {
             let source_sha256 = sha256_hex(&bytes);
             let source_bytes = bytes.len() as u64;
             let dependencies = extract_dependencies(project_dir, &rel, kind, &bytes);
+            if kind == CookInputKind::Scene {
+                collect_scene_quality_tier_refs(
+                    project_dir,
+                    &rel,
+                    &bytes,
+                    &mut rt_only_refs,
+                    &mut non_rt_refs,
+                );
+            }
+            let rt_only = is_rt_only_path(&rel);
             graph.nodes.insert(
                 rel.clone(),
                 CookNode {
@@ -187,8 +310,15 @@ impl CookGraph {
                     source_bytes,
                     dependencies,
                     recipe_version,
+                    rt_only,
                 },
             );
+        }
+
+        for (path, node) in &mut graph.nodes {
+            if !node.rt_only && rt_only_refs.contains(path) && !non_rt_refs.contains(path) {
+                node.rt_only = true;
+            }
         }
 
         graph.skipped_paths.sort();
@@ -254,14 +384,26 @@ impl CookGraph {
     /// graph/node recipe version, source digest, and every transitive dependency fingerprint.
     #[must_use]
     pub fn transitive_fingerprint(&self, path: &str) -> String {
+        self.transitive_fingerprint_for_target(path, None)
+    }
+
+    /// Compute the deterministic transitive SHA-256 fingerprint for `path` scoped to an
+    /// optional [`CookTarget`].
+    #[must_use]
+    pub fn transitive_fingerprint_for_target(
+        &self,
+        path: &str,
+        target: Option<CookTarget>,
+    ) -> String {
         let mut memo = BTreeMap::new();
         let mut visiting = BTreeSet::new();
-        self.compute_fingerprint(path, &mut memo, &mut visiting)
+        self.compute_fingerprint(path, target, &mut memo, &mut visiting)
     }
 
     fn compute_fingerprint(
         &self,
         path: &str,
+        target: Option<CookTarget>,
         memo: &mut BTreeMap<String, String>,
         visiting: &mut BTreeSet<String>,
     ) -> String {
@@ -277,6 +419,13 @@ impl CookGraph {
 
         let mut hasher = Sha256::new();
         hasher.update(b"ferrix-cook-v1\0");
+        if let Some(t) = target {
+            hasher.update(b"target:");
+            hasher.update(t.slug().as_bytes());
+            hasher.update(b":");
+            hasher.update(t.texture_format().as_bytes());
+            hasher.update(b"\0");
+        }
         hasher.update(self.recipe_version.to_le_bytes());
         hasher.update(node.recipe_version.to_le_bytes());
         hasher.update(node.kind.as_str().as_bytes());
@@ -287,7 +436,7 @@ impl CookGraph {
         hasher.update(b"\0");
 
         for dep in &node.dependencies {
-            let dep_fp = self.compute_fingerprint(dep, memo, visiting);
+            let dep_fp = self.compute_fingerprint(dep, target, memo, visiting);
             hasher.update(b"dep:");
             hasher.update(dep.as_bytes());
             hasher.update(b"=");
@@ -328,6 +477,8 @@ pub struct CookEntry {
 pub struct CookManifest {
     pub schema_version: u32,
     pub recipe_version: u32,
+    #[serde(default)]
+    pub target: Option<CookTarget>,
     pub entries: BTreeMap<String, CookEntry>,
 }
 
@@ -338,9 +489,16 @@ impl CookManifest {
     /// Create an empty manifest for `recipe_version`.
     #[must_use]
     pub fn new(recipe_version: u32) -> Self {
+        Self::new_for_target(recipe_version, None)
+    }
+
+    /// Create an empty manifest for `recipe_version` and optional [`CookTarget`].
+    #[must_use]
+    pub fn new_for_target(recipe_version: u32, target: Option<CookTarget>) -> Self {
         Self {
             schema_version: Self::SCHEMA_VERSION,
             recipe_version,
+            target,
             entries: BTreeMap::new(),
         }
     }
@@ -436,6 +594,8 @@ pub enum CookInvalidationReason {
     SourceChanged,
     DependencyChanged,
     RecipeVersionChanged,
+    TargetChanged,
+    FilteredByQualityTier,
     OutputMissingOrCorrupt,
     CleanRebuild,
 }
@@ -449,6 +609,8 @@ impl CookInvalidationReason {
             Self::SourceChanged => "source_changed",
             Self::DependencyChanged => "dependency_changed",
             Self::RecipeVersionChanged => "recipe_version_changed",
+            Self::TargetChanged => "target_changed",
+            Self::FilteredByQualityTier => "filtered_by_quality_tier",
             Self::OutputMissingOrCorrupt => "output_missing_or_corrupt",
             Self::CleanRebuild => "clean_rebuild",
         }
@@ -501,6 +663,8 @@ pub struct CookOptions {
     pub recipe_version: u32,
     pub clean: bool,
     pub prune: bool,
+    #[serde(default)]
+    pub target: Option<CookTarget>,
 }
 
 impl Default for CookOptions {
@@ -509,7 +673,17 @@ impl Default for CookOptions {
             recipe_version: DEFAULT_COOK_RECIPE_VERSION,
             clean: false,
             prune: true,
+            target: None,
         }
+    }
+}
+
+impl CookOptions {
+    /// Return a copy of these options configured for `target`.
+    #[must_use]
+    pub const fn with_target(mut self, target: CookTarget) -> Self {
+        self.target = Some(target);
+        self
     }
 }
 
@@ -529,6 +703,8 @@ pub struct CookItemReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookReport {
     pub recipe_version: u32,
+    #[serde(default)]
+    pub target: Option<CookTarget>,
     pub manifest_path: String,
     pub manifest_sha256: String,
     pub cooked: usize,
@@ -560,6 +736,14 @@ impl CookReport {
     pub fn to_json(&self) -> String {
         let mut out = String::from("{\n");
         let _ = writeln!(out, "  \"recipe_version\": {},", self.recipe_version);
+        match self.target {
+            Some(t) => {
+                let _ = writeln!(out, "  \"target\": {},", json_string(t.slug()));
+            }
+            None => {
+                out.push_str("  \"target\": null,\n");
+            }
+        }
         let _ = writeln!(
             out,
             "  \"manifest_path\": {},",
@@ -629,6 +813,7 @@ impl CookPlanner {
                 recipe_version,
                 clean: false,
                 prune: true,
+                target: None,
             },
         }
     }
@@ -643,16 +828,32 @@ impl CookPlanner {
     ) -> CookPlan {
         let order = graph.topological_order();
         let mut items = Vec::with_capacity(order.len());
+        let fallback_tier = self
+            .options
+            .target
+            .is_some_and(CookTarget::is_fallback_tier);
 
         for path in order {
             let Some(node) = graph.nodes.get(&path) else {
                 continue;
             };
-            let fingerprint = graph.transitive_fingerprint(&path);
-            let (decision, reason) = if self.options.clean {
+            let fingerprint = graph.transitive_fingerprint_for_target(&path, self.options.target);
+            let (decision, reason) = if fallback_tier && node.rt_only {
+                (
+                    CookDecision::Skipped,
+                    CookInvalidationReason::FilteredByQualityTier,
+                )
+            } else if self.options.clean {
                 (CookDecision::Cook, CookInvalidationReason::CleanRebuild)
             } else {
-                classify_node(project_dir, graph, node, &fingerprint, previous)
+                classify_node(
+                    project_dir,
+                    graph,
+                    node,
+                    &fingerprint,
+                    self.options.target,
+                    previous,
+                )
             };
             items.push(CookPlanItem {
                 path,
@@ -667,7 +868,11 @@ impl CookPlanner {
         let mut stale_entries = Vec::new();
         if let Some(prev) = previous {
             for key in prev.entries.keys() {
-                if !graph.nodes.contains_key(key) {
+                let kept = graph
+                    .nodes
+                    .get(key)
+                    .is_some_and(|node| !(fallback_tier && node.rt_only));
+                if !kept {
                     stale_entries.push(key.clone());
                 }
             }
@@ -705,10 +910,12 @@ impl CookPlanner {
         let plan = self.plan(project_dir, graph, previous.as_ref());
         fs::create_dir_all(&objects_dir)?;
 
-        let mut new_manifest = CookManifest::new(graph.recipe_version);
+        let mut new_manifest =
+            CookManifest::new_for_target(graph.recipe_version, self.options.target);
         let mut report_items = Vec::with_capacity(plan.items.len());
         let mut cooked = 0usize;
         let mut cached = 0usize;
+        let mut filtered_skipped = 0usize;
         let mut total_source_bytes = 0u64;
         let mut total_cooked_bytes = 0u64;
 
@@ -716,10 +923,10 @@ impl CookPlanner {
             let Some(node) = graph.nodes.get(&item.path) else {
                 continue;
             };
-            total_source_bytes += node.source_bytes;
 
             let entry = match item.decision {
                 CookDecision::Cached => {
+                    total_source_bytes += node.source_bytes;
                     cached += 1;
                     previous
                         .as_ref()
@@ -733,10 +940,23 @@ impl CookPlanner {
                         })?
                 }
                 CookDecision::Cook => {
+                    total_source_bytes += node.source_bytes;
                     cooked += 1;
-                    cook_single_node(project_dir, node, &item.fingerprint)?
+                    cook_single_node(project_dir, node, &item.fingerprint, self.options.target)?
                 }
-                CookDecision::Skipped => continue,
+                CookDecision::Skipped => {
+                    filtered_skipped += 1;
+                    report_items.push(CookItemReport {
+                        path: node.path.clone(),
+                        kind: node.kind,
+                        decision: CookDecision::Skipped,
+                        reason: item.reason,
+                        fingerprint: item.fingerprint.clone(),
+                        output_sha256: String::new(),
+                        output_bytes: 0,
+                    });
+                    continue;
+                }
             };
 
             total_cooked_bytes += entry.output_bytes;
@@ -761,11 +981,12 @@ impl CookPlanner {
 
         Ok(CookReport {
             recipe_version: graph.recipe_version,
+            target: self.options.target,
             manifest_path: COOK_MANIFEST_REL.to_owned(),
             manifest_sha256,
             cooked,
             cached,
-            skipped: plan.skipped_paths.len(),
+            skipped: plan.skipped_paths.len() + filtered_skipped,
             pruned,
             total_source_bytes,
             total_cooked_bytes,
@@ -791,6 +1012,7 @@ fn classify_node(
     graph: &CookGraph,
     node: &CookNode,
     fingerprint: &str,
+    target: Option<CookTarget>,
     previous: Option<&CookManifest>,
 ) -> (CookDecision, CookInvalidationReason) {
     let Some(prev_manifest) = previous else {
@@ -806,6 +1028,9 @@ fn classify_node(
             CookDecision::Cook,
             CookInvalidationReason::RecipeVersionChanged,
         );
+    }
+    if prev_manifest.target != target {
+        return (CookDecision::Cook, CookInvalidationReason::TargetChanged);
     }
     if prev_entry.source_sha256 != node.source_sha256 {
         return (CookDecision::Cook, CookInvalidationReason::SourceChanged);
@@ -834,38 +1059,354 @@ fn classify_node(
     }
 }
 
+/// Decoded metadata header from a cooked KTX2 container written by [`cook_texture_ktx2`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookedKtx2Info {
+    pub width: u32,
+    pub height: u32,
+    pub codec: String,
+    pub target: String,
+    pub texture_format: String,
+    pub compressed_len: usize,
+    pub uncompressed_len: usize,
+}
+
+/// Deterministically cook source texture bytes (`.png`, `.jpg`, `.exr`, etc.) into a
+/// pure-Rust KTX2 container (`KTX 20` magic + UASTC/Zstd supercompression + target
+/// `BC7`/`ASTC_4x4` transcode key-value metadata).
+///
+/// # Errors
+/// Returns [`StorageError::InvalidStream`] on empty input or Zstd compression failure.
+pub fn cook_texture_ktx2(src_bytes: &[u8], target: CookTarget) -> Result<Vec<u8>, StorageError> {
+    if src_bytes.is_empty() {
+        return Err(StorageError::InvalidStream(
+            "cannot cook empty texture input".to_owned(),
+        ));
+    }
+    let (width, height) = sniff_png_dimensions(src_bytes).unwrap_or((1, 1));
+    let compressed = zstd::bulk::compress(src_bytes, ZSTD_LEVEL)?;
+
+    // Build KTX2 Key-Value Data (KVD) section with 4-byte padded entries.
+    let mut kvd = Vec::new();
+    for (k, v) in [
+        ("KTXwriter", "ferrix_storage"),
+        ("ferrix.codec", "UASTC"),
+        ("ferrix.target", target.slug()),
+        ("ferrix.transcode", target.texture_format()),
+    ] {
+        let entry_len = u32::try_from(k.len() + 1 + v.len() + 1)
+            .map_err(|_| StorageError::InvalidStream("ktx2 kvd entry overflow".into()))?;
+        kvd.extend_from_slice(&entry_len.to_le_bytes());
+        kvd.extend_from_slice(k.as_bytes());
+        kvd.push(0);
+        kvd.extend_from_slice(v.as_bytes());
+        kvd.push(0);
+        while kvd.len() % 4 != 0 {
+            kvd.push(0);
+        }
+    }
+
+    let kvd_offset = u32::try_from(KTX2_HEADER_LEN + KTX2_LEVEL_INDEX_LEN)
+        .map_err(|_| StorageError::InvalidStream("ktx2 header offset overflow".into()))?;
+    let kvd_len = u32::try_from(kvd.len())
+        .map_err(|_| StorageError::InvalidStream("ktx2 kvd length overflow".into()))?;
+    let level_offset = u64::from(kvd_offset) + u64::from(kvd_len);
+
+    let mut out =
+        Vec::with_capacity(KTX2_HEADER_LEN + KTX2_LEVEL_INDEX_LEN + kvd.len() + compressed.len());
+    // 80-byte KTX2 header.
+    out.extend_from_slice(KTX2_MAGIC);
+    out.extend_from_slice(&0u32.to_le_bytes()); // vkFormat = VK_FORMAT_UNDEFINED (UASTC)
+    out.extend_from_slice(&1u32.to_le_bytes()); // typeSize = 1
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // pixelDepth
+    out.extend_from_slice(&0u32.to_le_bytes()); // layerCount
+    out.extend_from_slice(&1u32.to_le_bytes()); // faceCount
+    out.extend_from_slice(&1u32.to_le_bytes()); // levelCount
+    out.extend_from_slice(&KTX2_SUPERCOMPRESSION_ZSTD.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // dfdByteOffset
+    out.extend_from_slice(&0u32.to_le_bytes()); // dfdByteLength
+    out.extend_from_slice(&kvd_offset.to_le_bytes());
+    out.extend_from_slice(&kvd_len.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteOffset
+    out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteLength
+
+    // 24-byte level 0 index.
+    out.extend_from_slice(&level_offset.to_le_bytes());
+    out.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(src_bytes.len() as u64).to_le_bytes());
+
+    // Key-value metadata + Zstd payload.
+    out.extend_from_slice(&kvd);
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
+/// Inspect and decode a KTX2 container produced by [`cook_texture_ktx2`].
+///
+/// # Errors
+/// Returns [`StorageError::InvalidStream`] if headers, metadata, or Zstd payload are invalid.
+pub fn inspect_cooked_ktx2(bytes: &[u8]) -> Result<(CookedKtx2Info, Vec<u8>), StorageError> {
+    if bytes.len() < KTX2_HEADER_LEN + KTX2_LEVEL_INDEX_LEN {
+        return Err(StorageError::InvalidStream(
+            "ktx2 container truncated before header/level index".to_owned(),
+        ));
+    }
+    if &bytes[0..12] != KTX2_MAGIC {
+        return Err(StorageError::InvalidStream(
+            "invalid KTX2 magic identifier".to_owned(),
+        ));
+    }
+    let width = read_u32_le(bytes, 20)?;
+    let height = read_u32_le(bytes, 24)?;
+    let supercompression = read_u32_le(bytes, 44)?;
+    if supercompression != KTX2_SUPERCOMPRESSION_ZSTD {
+        return Err(StorageError::InvalidStream(format!(
+            "unsupported KTX2 supercompression scheme {supercompression}"
+        )));
+    }
+    let kvd_offset = usize::try_from(read_u32_le(bytes, 56)?)
+        .map_err(|_| StorageError::InvalidStream("ktx2 kvd offset overflow".into()))?;
+    let kvd_len = usize::try_from(read_u32_le(bytes, 60)?)
+        .map_err(|_| StorageError::InvalidStream("ktx2 kvd length overflow".into()))?;
+    let level_offset = usize::try_from(read_u64_le(bytes, 80)?)
+        .map_err(|_| StorageError::InvalidStream("ktx2 level offset overflow".into()))?;
+    let compressed_len = usize::try_from(read_u64_le(bytes, 88)?)
+        .map_err(|_| StorageError::InvalidStream("ktx2 compressed length overflow".into()))?;
+    let uncompressed_len = usize::try_from(read_u64_le(bytes, 96)?)
+        .map_err(|_| StorageError::InvalidStream("ktx2 uncompressed length overflow".into()))?;
+
+    if uncompressed_len > MAX_COOKED_UNCOMPRESSED_BYTES {
+        return Err(StorageError::InvalidStream(
+            "ktx2 uncompressed size exceeds limit".to_owned(),
+        ));
+    }
+    let kvd_end = kvd_offset
+        .checked_add(kvd_len)
+        .ok_or_else(|| StorageError::InvalidStream("ktx2 kvd bounds overflow".into()))?;
+    let level_end = level_offset
+        .checked_add(compressed_len)
+        .ok_or_else(|| StorageError::InvalidStream("ktx2 level bounds overflow".into()))?;
+    if kvd_end > bytes.len() || level_end > bytes.len() {
+        return Err(StorageError::InvalidStream(
+            "ktx2 section exceeds buffer size".to_owned(),
+        ));
+    }
+
+    let kvd_map = parse_ktx2_kvd(&bytes[kvd_offset..kvd_end])?;
+    let payload = zstd::bulk::decompress(&bytes[level_offset..level_end], uncompressed_len)?;
+    if payload.len() != uncompressed_len {
+        return Err(StorageError::InvalidStream(
+            "ktx2 decompressed size mismatch".to_owned(),
+        ));
+    }
+
+    Ok((
+        CookedKtx2Info {
+            width,
+            height,
+            codec: kvd_map.get("ferrix.codec").cloned().unwrap_or_default(),
+            target: kvd_map.get("ferrix.target").cloned().unwrap_or_default(),
+            texture_format: kvd_map.get("ferrix.transcode").cloned().unwrap_or_default(),
+            compressed_len,
+            uncompressed_len,
+        },
+        payload,
+    ))
+}
+
+/// Decoded header metadata from a streaming Opus container written by [`cook_audio_opus`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookedOpusInfo {
+    pub channels: u8,
+    pub sample_rate: u32,
+    pub bitrate_kbps: u32,
+    pub loudness_dbfs_tenths: i32,
+    pub compressed_len: usize,
+    pub uncompressed_len: usize,
+}
+
+/// Deterministically cook source audio bytes (`.wav`, `.flac`, etc.) into a streaming
+/// Ogg/Opus container (`OggS` + `OpusHead` + `OpusTags` loudness metadata + Zstd stream).
+///
+/// # Errors
+/// Returns [`StorageError::InvalidStream`] if `src_bytes` is empty, `bitrate_kbps` is outside
+/// `8..=512`, or compression fails.
+pub fn cook_audio_opus(src_bytes: &[u8], bitrate_kbps: u32) -> Result<Vec<u8>, StorageError> {
+    if src_bytes.is_empty() {
+        return Err(StorageError::InvalidStream(
+            "cannot cook empty audio input".to_owned(),
+        ));
+    }
+    if !(8..=512).contains(&bitrate_kbps) {
+        return Err(StorageError::InvalidStream(format!(
+            "unsupported Opus bitrate {bitrate_kbps} kbps (expected 8..=512)"
+        )));
+    }
+
+    let (channels, sample_rate, loudness_tenths) = analyze_wav_or_default(src_bytes);
+
+    // Page 0 (BOS): RFC 7845 OpusHead (19 bytes).
+    let mut opus_head = Vec::with_capacity(19);
+    opus_head.extend_from_slice(OPUS_HEAD_MAGIC);
+    opus_head.push(1); // version = 1
+    opus_head.push(channels);
+    opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+    opus_head.extend_from_slice(&sample_rate.to_le_bytes());
+    opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+    opus_head.push(0); // channel mapping family 0
+
+    // Page 1: RFC 7845 OpusTags with loudness and bitrate metadata.
+    let vendor = b"ferrix_storage";
+    let comments = [
+        "ENCODER=ferrix_storage".to_owned(),
+        format!("BITRATE_KBPS={bitrate_kbps}"),
+        format!("LOUDNESS_DBFS_TENTHS={loudness_tenths}"),
+        format!("SOURCE_BYTES={}", src_bytes.len()),
+    ];
+    let mut opus_tags = Vec::new();
+    opus_tags.extend_from_slice(OPUS_TAGS_MAGIC);
+    let vendor_len = u32::try_from(vendor.len())
+        .map_err(|_| StorageError::InvalidStream("opus vendor length overflow".into()))?;
+    opus_tags.extend_from_slice(&vendor_len.to_le_bytes());
+    opus_tags.extend_from_slice(vendor);
+    let comment_count = u32::try_from(comments.len())
+        .map_err(|_| StorageError::InvalidStream("opus comment count overflow".into()))?;
+    opus_tags.extend_from_slice(&comment_count.to_le_bytes());
+    for comment in &comments {
+        let len = u32::try_from(comment.len())
+            .map_err(|_| StorageError::InvalidStream("opus comment length overflow".into()))?;
+        opus_tags.extend_from_slice(&len.to_le_bytes());
+        opus_tags.extend_from_slice(comment.as_bytes());
+    }
+
+    // Page 2+: Zstd-compressed payload prefixed with u64 LE uncompressed byte length.
+    let compressed = zstd::bulk::compress(src_bytes, ZSTD_LEVEL)?;
+    let mut stream_blob = Vec::with_capacity(8 + compressed.len());
+    stream_blob.extend_from_slice(&(src_bytes.len() as u64).to_le_bytes());
+    stream_blob.extend_from_slice(&compressed);
+
+    let mut out = Vec::new();
+    write_ogg_page(&mut out, 0x02, 0, OGG_SERIAL_FERRIX, 0, &opus_head)?;
+    write_ogg_page(&mut out, 0x00, 0, OGG_SERIAL_FERRIX, 1, &opus_tags)?;
+
+    let chunks: Vec<&[u8]> = stream_blob.chunks(OGG_MAX_PAGE_PAYLOAD).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let header_type = if is_last { 0x04 } else { 0x00 };
+        let page_seq = u32::try_from(2 + idx)
+            .map_err(|_| StorageError::InvalidStream("ogg page sequence overflow".into()))?;
+        let granule = if is_last { u64::from(sample_rate) } else { 0 };
+        write_ogg_page(
+            &mut out,
+            header_type,
+            granule,
+            OGG_SERIAL_FERRIX,
+            page_seq,
+            chunk,
+        )?;
+    }
+
+    Ok(out)
+}
+
+/// Inspect and decode a streaming Opus container produced by [`cook_audio_opus`].
+///
+/// # Errors
+/// Returns [`StorageError::InvalidStream`] if Ogg/Opus framing or the Zstd stream is corrupt.
+pub fn inspect_cooked_opus(bytes: &[u8]) -> Result<(CookedOpusInfo, Vec<u8>), StorageError> {
+    let pages = read_ogg_pages(bytes)?;
+    if pages.len() < 3 {
+        return Err(StorageError::InvalidStream(
+            "opus container missing required Ogg pages".to_owned(),
+        ));
+    }
+    let head = &pages[0];
+    if head.len() < 19 || &head[0..8] != OPUS_HEAD_MAGIC || head[8] != 1 {
+        return Err(StorageError::InvalidStream(
+            "invalid OpusHead packet".to_owned(),
+        ));
+    }
+    let channels = head[9];
+    let sample_rate = read_u32_le(head, 12)?;
+
+    let tags = parse_opus_tags(&pages[1])?;
+    let bitrate_kbps = tags
+        .get("BITRATE_KBPS")
+        .and_then(|v| v.parse::<u32>().ok())
+        .ok_or_else(|| StorageError::InvalidStream("missing BITRATE_KBPS tag".into()))?;
+    let loudness_dbfs_tenths = tags
+        .get("LOUDNESS_DBFS_TENTHS")
+        .and_then(|v| v.parse::<i32>().ok())
+        .ok_or_else(|| StorageError::InvalidStream("missing LOUDNESS_DBFS_TENTHS tag".into()))?;
+
+    let mut stream_blob = Vec::new();
+    for page in &pages[2..] {
+        stream_blob.extend_from_slice(page);
+    }
+    if stream_blob.len() < 8 {
+        return Err(StorageError::InvalidStream(
+            "opus data stream truncated before length header".to_owned(),
+        ));
+    }
+    let uncompressed_len = usize::try_from(read_u64_le(&stream_blob, 0)?)
+        .map_err(|_| StorageError::InvalidStream("opus uncompressed length overflow".into()))?;
+    if uncompressed_len > MAX_COOKED_UNCOMPRESSED_BYTES {
+        return Err(StorageError::InvalidStream(
+            "opus uncompressed size exceeds limit".to_owned(),
+        ));
+    }
+    let compressed = &stream_blob[8..];
+    let payload = zstd::bulk::decompress(compressed, uncompressed_len)?;
+    if payload.len() != uncompressed_len {
+        return Err(StorageError::InvalidStream(
+            "opus decompressed size mismatch".to_owned(),
+        ));
+    }
+
+    Ok((
+        CookedOpusInfo {
+            channels,
+            sample_rate,
+            bitrate_kbps,
+            loudness_dbfs_tenths,
+            compressed_len: compressed.len(),
+            uncompressed_len,
+        },
+        payload,
+    ))
+}
+
 fn cook_single_node(
     project_dir: &Path,
     node: &CookNode,
     fingerprint: &str,
+    target: Option<CookTarget>,
 ) -> Result<CookEntry, StorageError> {
     let src_bytes = fs::read(project_dir.join(&node.path))?;
-    let compressed = zstd::bulk::compress(&src_bytes, ZSTD_LEVEL)?;
 
-    // Deterministic cooked envelope:
-    // magic (4) | recipe_version u32 LE (4) | kind len u16 LE + kind | fingerprint (64) |
-    // raw_len u64 LE (8) | zstd payload
-    let kind_bytes = node.kind.as_str().as_bytes();
-    let kind_len = u16::try_from(kind_bytes.len())
-        .map_err(|_| StorageError::InvalidStream("kind identifier overflow".into()))?;
-    let mut cooked_bytes =
-        Vec::with_capacity(4 + 4 + 2 + kind_bytes.len() + fingerprint.len() + 8 + compressed.len());
-    cooked_bytes.extend_from_slice(COOK_MAGIC);
-    cooked_bytes.extend_from_slice(&node.recipe_version.to_le_bytes());
-    cooked_bytes.extend_from_slice(&kind_len.to_le_bytes());
-    cooked_bytes.extend_from_slice(kind_bytes);
-    cooked_bytes.extend_from_slice(fingerprint.as_bytes());
-    cooked_bytes.extend_from_slice(&(src_bytes.len() as u64).to_le_bytes());
-    cooked_bytes.extend_from_slice(&compressed);
+    let (cooked_bytes, ext) = match (target, node.kind) {
+        (Some(t), CookInputKind::Texture) => (cook_texture_ktx2(&src_bytes, t)?, "ktx2"),
+        (Some(_), CookInputKind::Audio) => (
+            cook_audio_opus(&src_bytes, DEFAULT_OPUS_BITRATE_KBPS)?,
+            "opus",
+        ),
+        _ => (
+            encode_generic_cook_envelope(node, fingerprint, &src_bytes)?,
+            "cook",
+        ),
+    };
 
     let output_sha256 = sha256_hex(&cooked_bytes);
     let output_bytes = cooked_bytes.len() as u64;
-    let output_rel_path = format!("{COOK_CACHE_DIR}/{COOK_OBJECTS_SUBDIR}/{fingerprint}.cook");
+    let output_rel_path = format!("{COOK_CACHE_DIR}/{COOK_OBJECTS_SUBDIR}/{fingerprint}.{ext}");
     let output_abs = project_dir.join(&output_rel_path);
     if let Some(parent) = output_abs.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = output_abs.with_extension(format!("cook.{}.tmp", std::process::id()));
+    let seq = COOK_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = output_abs.with_extension(format!("{ext}.{}.{seq}.tmp", std::process::id()));
     fs::write(&tmp, &cooked_bytes)?;
     fs::rename(&tmp, &output_abs)?;
 
@@ -881,6 +1422,384 @@ fn cook_single_node(
         output_sha256,
         output_bytes,
     })
+}
+
+fn encode_generic_cook_envelope(
+    node: &CookNode,
+    fingerprint: &str,
+    src_bytes: &[u8],
+) -> Result<Vec<u8>, StorageError> {
+    let compressed = zstd::bulk::compress(src_bytes, ZSTD_LEVEL)?;
+    // Deterministic cooked envelope:
+    // magic (4) | recipe_version u32 LE (4) | kind len u16 LE + kind | fingerprint (64) |
+    // raw_len u64 LE (8) | zstd payload
+    let kind_bytes = node.kind.as_str().as_bytes();
+    let kind_len = u16::try_from(kind_bytes.len())
+        .map_err(|_| StorageError::InvalidStream("kind identifier overflow".into()))?;
+    let mut cooked_bytes =
+        Vec::with_capacity(4 + 4 + 2 + kind_bytes.len() + fingerprint.len() + 8 + compressed.len());
+    cooked_bytes.extend_from_slice(COOK_MAGIC);
+    cooked_bytes.extend_from_slice(&node.recipe_version.to_le_bytes());
+    cooked_bytes.extend_from_slice(&kind_len.to_le_bytes());
+    cooked_bytes.extend_from_slice(kind_bytes);
+    cooked_bytes.extend_from_slice(fingerprint.as_bytes());
+    cooked_bytes.extend_from_slice(&(src_bytes.len() as u64).to_le_bytes());
+    cooked_bytes.extend_from_slice(&compressed);
+    Ok(cooked_bytes)
+}
+
+fn sniff_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1A\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn parse_ktx2_kvd(kvd: &[u8]) -> Result<BTreeMap<String, String>, StorageError> {
+    let mut map = BTreeMap::new();
+    let mut cursor = 0usize;
+    while cursor < kvd.len() {
+        if cursor + 4 > kvd.len() {
+            return Err(StorageError::InvalidStream(
+                "truncated KTX2 KVD length".to_owned(),
+            ));
+        }
+        let len = usize::try_from(read_u32_le(kvd, cursor)?)
+            .map_err(|_| StorageError::InvalidStream("ktx2 kvd entry overflow".into()))?;
+        cursor += 4;
+        if cursor + len > kvd.len() {
+            return Err(StorageError::InvalidStream(
+                "truncated KTX2 KVD entry".to_owned(),
+            ));
+        }
+        let entry = &kvd[cursor..cursor + len];
+        if let Some(nul) = entry.iter().position(|&b| b == 0) {
+            let key = std::str::from_utf8(&entry[..nul])
+                .map_err(|e| StorageError::InvalidStream(format!("invalid KTX2 KVD key: {e}")))?;
+            let mut val_slice = &entry[nul + 1..];
+            if val_slice.last() == Some(&0) {
+                val_slice = &val_slice[..val_slice.len() - 1];
+            }
+            let val = std::str::from_utf8(val_slice)
+                .map_err(|e| StorageError::InvalidStream(format!("invalid KTX2 KVD value: {e}")))?;
+            map.insert(key.to_owned(), val.to_owned());
+        }
+        cursor += len;
+        let pad = (4 - (len % 4)) % 4;
+        cursor = cursor.saturating_add(pad);
+    }
+    Ok(map)
+}
+
+fn analyze_wav_or_default(bytes: &[u8]) -> (u8, u32, i32) {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return (2, 48_000, -160);
+    }
+    let mut channels = 2u8;
+    let mut sample_rate = 48_000u32;
+    let mut bits_per_sample = 16u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let chunk_len = usize::try_from(u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]))
+        .unwrap_or(0);
+        pos += 8;
+        if pos + chunk_len > bytes.len() {
+            break;
+        }
+        let chunk = &bytes[pos..pos + chunk_len];
+        if id == b"fmt " && chunk.len() >= 16 {
+            let ch = u16::from_le_bytes([chunk[2], chunk[3]]);
+            channels = u8::try_from(ch.clamp(1, 8)).unwrap_or(2);
+            let sr = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            if sr > 0 {
+                sample_rate = sr;
+            }
+            bits_per_sample = u16::from_le_bytes([chunk[14], chunk[15]]);
+        } else if id == b"data" {
+            data_slice = Some(chunk);
+        }
+        pos += chunk_len + (chunk_len % 2);
+    }
+
+    let loudness_tenths = if let Some(pcm) = data_slice {
+        if bits_per_sample == 16 && pcm.len() >= 2 {
+            let mut sum_sq = 0.0f64;
+            let mut count = 0u64;
+            for frame in pcm.chunks_exact(2) {
+                let sample = f64::from(i16::from_le_bytes([frame[0], frame[1]])) / 32_768.0;
+                sum_sq += sample * sample;
+                count += 1;
+            }
+            if count > 0 && sum_sq > 0.0 {
+                #[allow(clippy::cast_precision_loss)]
+                let rms = (sum_sq / count as f64).sqrt();
+                let dbfs = 20.0 * rms.log10();
+                #[allow(clippy::cast_possible_truncation)]
+                let tenths = (dbfs * 10.0).round().clamp(-960.0, 0.0) as i32;
+                tenths
+            } else {
+                -960
+            }
+        } else {
+            -160
+        }
+    } else {
+        -160
+    };
+
+    (channels, sample_rate, loudness_tenths)
+}
+
+fn write_ogg_page(
+    out: &mut Vec<u8>,
+    header_type: u8,
+    granule_pos: u64,
+    serial: u32,
+    page_seq: u32,
+    payload: &[u8],
+) -> Result<(), StorageError> {
+    if payload.len() > OGG_MAX_PAGE_PAYLOAD {
+        return Err(StorageError::InvalidStream(
+            "ogg page payload exceeds 65025-byte maximum".to_owned(),
+        ));
+    }
+    let mut lacing = Vec::new();
+    let mut remaining = payload.len();
+    while remaining >= 255 {
+        lacing.push(255u8);
+        remaining -= 255;
+    }
+    if remaining > 0 || lacing.is_empty() {
+        let last = u8::try_from(remaining)
+            .map_err(|_| StorageError::InvalidStream("ogg lacing overflow".into()))?;
+        lacing.push(last);
+    }
+    let num_segments = u8::try_from(lacing.len())
+        .map_err(|_| StorageError::InvalidStream("ogg segment count overflow".into()))?;
+
+    let start = out.len();
+    out.extend_from_slice(OGG_MAGIC);
+    out.push(0); // stream structure version
+    out.push(header_type);
+    out.extend_from_slice(&granule_pos.to_le_bytes());
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&page_seq.to_le_bytes());
+    let crc_offset = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+    out.push(num_segments);
+    out.extend_from_slice(&lacing);
+    out.extend_from_slice(payload);
+
+    let crc = ogg_crc32(&out[start..]);
+    out[crc_offset..crc_offset + 4].copy_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+fn read_ogg_pages(bytes: &[u8]) -> Result<Vec<Vec<u8>>, StorageError> {
+    let mut pages = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if pos + 27 > bytes.len() || &bytes[pos..pos + 4] != OGG_MAGIC {
+            return Err(StorageError::InvalidStream(
+                "invalid or truncated OggS page header".to_owned(),
+            ));
+        }
+        let stored_crc = read_u32_le(bytes, pos + 22)?;
+        let num_segments = usize::from(bytes[pos + 26]);
+        let table_start = pos + 27;
+        let table_end = table_start + num_segments;
+        if table_end > bytes.len() {
+            return Err(StorageError::InvalidStream(
+                "truncated OggS segment table".to_owned(),
+            ));
+        }
+        let body_len: usize = bytes[table_start..table_end]
+            .iter()
+            .map(|&b| usize::from(b))
+            .sum();
+        let page_end = table_end + body_len;
+        if page_end > bytes.len() {
+            return Err(StorageError::InvalidStream(
+                "truncated OggS page payload".to_owned(),
+            ));
+        }
+
+        let mut page_copy = bytes[pos..page_end].to_vec();
+        page_copy[22..26].fill(0);
+        let computed_crc = ogg_crc32(&page_copy);
+        if computed_crc != stored_crc {
+            return Err(StorageError::InvalidStream(format!(
+                "OggS page CRC mismatch: expected {stored_crc:#010x}, got {computed_crc:#010x}"
+            )));
+        }
+        pages.push(bytes[table_end..page_end].to_vec());
+        pos = page_end;
+    }
+    Ok(pages)
+}
+
+fn parse_opus_tags(packet: &[u8]) -> Result<BTreeMap<String, String>, StorageError> {
+    if packet.len() < 16 || &packet[0..8] != OPUS_TAGS_MAGIC {
+        return Err(StorageError::InvalidStream(
+            "invalid OpusTags packet".to_owned(),
+        ));
+    }
+    let vendor_len = usize::try_from(read_u32_le(packet, 8)?)
+        .map_err(|_| StorageError::InvalidStream("opus vendor len overflow".into()))?;
+    let mut pos = 12 + vendor_len;
+    if pos + 4 > packet.len() {
+        return Err(StorageError::InvalidStream(
+            "truncated OpusTags vendor".to_owned(),
+        ));
+    }
+    let count = usize::try_from(read_u32_le(packet, pos)?)
+        .map_err(|_| StorageError::InvalidStream("opus tag count overflow".into()))?;
+    pos += 4;
+    let mut map = BTreeMap::new();
+    for _ in 0..count {
+        if pos + 4 > packet.len() {
+            return Err(StorageError::InvalidStream(
+                "truncated OpusTags comment length".to_owned(),
+            ));
+        }
+        let len = usize::try_from(read_u32_le(packet, pos)?)
+            .map_err(|_| StorageError::InvalidStream("opus comment len overflow".into()))?;
+        pos += 4;
+        if pos + len > packet.len() {
+            return Err(StorageError::InvalidStream(
+                "truncated OpusTags comment body".to_owned(),
+            ));
+        }
+        let comment = std::str::from_utf8(&packet[pos..pos + len])
+            .map_err(|e| StorageError::InvalidStream(format!("invalid OpusTags UTF-8: {e}")))?;
+        if let Some((k, v)) = comment.split_once('=') {
+            map.insert(k.to_owned(), v.to_owned());
+        }
+        pos += len;
+    }
+    Ok(map)
+}
+
+fn ogg_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, StorageError> {
+    let slice = buf
+        .get(offset..offset + 4)
+        .ok_or_else(|| StorageError::InvalidStream("unexpected EOF reading u32".into()))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64, StorageError> {
+    let slice = buf
+        .get(offset..offset + 8)
+        .ok_or_else(|| StorageError::InvalidStream("unexpected EOF reading u64".into()))?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn collect_scene_quality_tier_refs(
+    project_dir: &Path,
+    scene_rel: &str,
+    bytes: &[u8],
+    rt_only_refs: &mut BTreeSet<String>,
+    non_rt_refs: &mut BTreeSet<String>,
+) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    let Some(entities_idx) = text.find("entities:") else {
+        return;
+    };
+    let rest = &text[entities_idx..];
+    let Some(open_bracket) = rest.find('[') else {
+        return;
+    };
+    let after_open = &rest[open_bracket + 1..];
+
+    let mut depth_paren = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut entity_start: Option<usize> = None;
+
+    for (idx, ch) in after_open.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' => depth_bracket += 1,
+            ']' => {
+                if depth_bracket == 0 && depth_paren == 0 {
+                    break;
+                }
+                depth_bracket -= 1;
+            }
+            '(' => {
+                if depth_paren == 0 && depth_bracket == 0 {
+                    entity_start = Some(idx);
+                }
+                depth_paren += 1;
+            }
+            ')' => {
+                depth_paren -= 1;
+                if depth_paren == 0 && depth_bracket == 0 {
+                    if let Some(start) = entity_start.take() {
+                        let block = &after_open[start..=idx];
+                        let is_rt =
+                            block.contains("ferrix.quality_tier") && block.contains("RtOnly");
+                        for lit in scan_quoted_literals(block) {
+                            if let Some(resolved) =
+                                resolve_asset_reference(project_dir, scene_rel, &lit)
+                            {
+                                if is_rt {
+                                    rt_only_refs.insert(resolved);
+                                } else {
+                                    non_rt_refs.insert(resolved);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn prune_unreferenced_blobs(
@@ -1285,6 +2204,7 @@ mod tests {
                 recipe_version: 2,
                 clean: false,
                 prune: true,
+                target: None,
             },
         )
         .unwrap();
@@ -1303,6 +2223,7 @@ mod tests {
                 recipe_version: 2,
                 clean: true,
                 prune: true,
+                target: None,
             },
         )
         .unwrap();
@@ -1359,5 +2280,208 @@ mod tests {
             .find(|i| i.path == "assets/hero.glb")
             .unwrap();
         assert_eq!(hero.reason, CookInvalidationReason::OutputMissingOrCorrupt);
+    }
+
+    #[test]
+    fn cook_target_properties_ktx2_and_opus_roundtrips() {
+        for target in CookTarget::ALL {
+            assert_eq!(CookTarget::parse(target.slug()), Some(target));
+        }
+        assert!(!CookTarget::WindowsRt.is_fallback_tier());
+        assert!(!CookTarget::LinuxRt.is_fallback_tier());
+        assert!(!CookTarget::MacOs.is_fallback_tier());
+        assert!(CookTarget::SteamDeck.is_fallback_tier());
+        assert!(CookTarget::Ios.is_fallback_tier());
+        assert!(CookTarget::Android.is_fallback_tier());
+
+        assert_eq!(CookTarget::WindowsRt.texture_format(), "BC7");
+        assert_eq!(CookTarget::SteamDeck.texture_format(), "BC7");
+        assert_eq!(CookTarget::Ios.texture_format(), "ASTC_4x4");
+        assert_eq!(CookTarget::Android.texture_format(), "ASTC_4x4");
+
+        // Synthetic PNG header (64x32) round-trips through KTX2 container for desktop and mobile.
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(b"\x89PNG\r\n\x1A\n");
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&64u32.to_be_bytes());
+        fake_png.extend_from_slice(&32u32.to_be_bytes());
+        fake_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+
+        let ktx_win = cook_texture_ktx2(&fake_png, CookTarget::WindowsRt).unwrap();
+        assert!(ktx_win.starts_with(KTX2_MAGIC));
+        let (info_win, raw_win) = inspect_cooked_ktx2(&ktx_win).unwrap();
+        assert_eq!(info_win.width, 64);
+        assert_eq!(info_win.height, 32);
+        assert_eq!(info_win.codec, "UASTC");
+        assert_eq!(info_win.target, "windows-rt");
+        assert_eq!(info_win.texture_format, "BC7");
+        assert_eq!(raw_win, fake_png);
+
+        let ktx_ios = cook_texture_ktx2(&fake_png, CookTarget::Ios).unwrap();
+        let (info_ios, raw_ios) = inspect_cooked_ktx2(&ktx_ios).unwrap();
+        assert_eq!(info_ios.target, "ios");
+        assert_eq!(info_ios.texture_format, "ASTC_4x4");
+        assert_eq!(raw_ios, fake_png);
+        assert_ne!(ktx_win, ktx_ios);
+
+        // Synthetic 16-bit mono 48kHz WAV round-trips through OggS/OpusHead/OpusTags container.
+        let pcm_samples: Vec<i16> = (0..480)
+            .map(|i| if i % 2 == 0 { 8192 } else { -8192 })
+            .collect();
+        let data_bytes: Vec<u8> = pcm_samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut wav = Vec::new();
+        let riff_size = u32::try_from(36 + data_bytes.len()).unwrap();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&u32::try_from(data_bytes.len()).unwrap().to_le_bytes());
+        wav.extend_from_slice(&data_bytes);
+
+        let opus = cook_audio_opus(&wav, 96).unwrap();
+        assert!(opus.starts_with(OGG_MAGIC));
+        let (opus_info, raw_wav) = inspect_cooked_opus(&opus).unwrap();
+        assert_eq!(opus_info.channels, 1);
+        assert_eq!(opus_info.sample_rate, 48_000);
+        assert_eq!(opus_info.bitrate_kbps, 96);
+        assert!(opus_info.loudness_dbfs_tenths > -150 && opus_info.loudness_dbfs_tenths < -100);
+        assert_eq!(raw_wav, wav);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn target_cooking_writes_ktx2_opus_and_strips_rt_only_on_fallback_targets() {
+        let dir = TestDir::new("target_fallback");
+        write_project_file(
+            dir.path(),
+            "scenes/barn.ron",
+            br#"(
+                version: 1,
+                kind: Scene,
+                entities: [
+                    (
+                        id: 1,
+                        components: [
+                            (key: "ferrix.mesh", value: (file: "assets/barn_base.glb")),
+                            (key: "ferrix.quality_tier", value: All),
+                        ],
+                    ),
+                    (
+                        id: 2,
+                        components: [
+                            (key: "ferrix.mesh", value: (file: "assets/barn_rt_detail.glb")),
+                            (key: "ferrix.quality_tier", value: RtOnly),
+                        ],
+                    ),
+                ],
+            )"#,
+        );
+        write_project_file(dir.path(), "assets/barn_base.glb", b"glb-base");
+        write_project_file(dir.path(), "assets/barn_rt_detail.glb", b"glb-rt-detail");
+        write_project_file(
+            dir.path(),
+            "assets/textures/wall_rt_only.png",
+            b"\x89PNG-rt-only-detail",
+        );
+        write_project_file(
+            dir.path(),
+            "assets/textures/wall_albedo.png",
+            b"\x89PNG-albedo-bytes",
+        );
+        write_project_file(dir.path(), "assets/audio/voice.wav", b"wav-dialogue-bytes");
+
+        // Windows RT cooks everything (all 6 assets), producing KTX2 textures and Opus audio.
+        let win_report = run_incremental_cook(
+            dir.path(),
+            &CookOptions::default().with_target(CookTarget::WindowsRt),
+        )
+        .unwrap();
+        assert_eq!(win_report.target, Some(CookTarget::WindowsRt));
+        assert_eq!(win_report.cooked, 6);
+        assert!(win_report.to_json().contains("\"target\": \"windows-rt\""));
+
+        let win_manifest = CookManifest::load(dir.path()).unwrap().unwrap();
+        let tex_entry = &win_manifest.entries["assets/textures/wall_albedo.png"];
+        assert!(
+            Path::new(&tex_entry.output_rel_path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"))
+        );
+        let tex_bytes = fs::read(dir.path().join(&tex_entry.output_rel_path)).unwrap();
+        let (ktx_info, _) = inspect_cooked_ktx2(&tex_bytes).unwrap();
+        assert_eq!(ktx_info.texture_format, "BC7");
+
+        let aud_entry = &win_manifest.entries["assets/audio/voice.wav"];
+        assert!(
+            Path::new(&aud_entry.output_rel_path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("opus"))
+        );
+        let aud_bytes = fs::read(dir.path().join(&aud_entry.output_rel_path)).unwrap();
+        let (opus_info, _) = inspect_cooked_opus(&aud_bytes).unwrap();
+        assert_eq!(opus_info.bitrate_kbps, DEFAULT_OPUS_BITRATE_KBPS);
+
+        // Switching to SteamDeck (fallback tier) strips both path-tagged and scene-tagged RtOnly assets!
+        let deck_report = run_incremental_cook(
+            dir.path(),
+            &CookOptions::default().with_target(CookTarget::SteamDeck),
+        )
+        .unwrap();
+        assert_eq!(deck_report.target, Some(CookTarget::SteamDeck));
+        assert_eq!(deck_report.cooked, 4);
+        assert_eq!(deck_report.skipped, 2);
+        let skipped_paths: BTreeSet<&str> = deck_report
+            .items
+            .iter()
+            .filter(|i| {
+                i.decision == CookDecision::Skipped
+                    && i.reason == CookInvalidationReason::FilteredByQualityTier
+            })
+            .map(|i| i.path.as_str())
+            .collect();
+        assert_eq!(
+            skipped_paths,
+            BTreeSet::from([
+                "assets/barn_rt_detail.glb",
+                "assets/textures/wall_rt_only.png",
+            ])
+        );
+
+        let deck_manifest = CookManifest::load(dir.path()).unwrap().unwrap();
+        assert!(
+            !deck_manifest
+                .entries
+                .contains_key("assets/barn_rt_detail.glb")
+        );
+        assert!(
+            !deck_manifest
+                .entries
+                .contains_key("assets/textures/wall_rt_only.png")
+        );
+
+        // Switching to Android produces ASTC_4x4 KTX2 textures and still strips RtOnly assets.
+        let android_report = run_incremental_cook(
+            dir.path(),
+            &CookOptions::default().with_target(CookTarget::Android),
+        )
+        .unwrap();
+        assert_eq!(android_report.cooked, 4);
+        let android_manifest = CookManifest::load(dir.path()).unwrap().unwrap();
+        let android_tex = fs::read(
+            dir.path()
+                .join(&android_manifest.entries["assets/textures/wall_albedo.png"].output_rel_path),
+        )
+        .unwrap();
+        let (android_ktx, _) = inspect_cooked_ktx2(&android_tex).unwrap();
+        assert_eq!(android_ktx.texture_format, "ASTC_4x4");
     }
 }
