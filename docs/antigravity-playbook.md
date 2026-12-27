@@ -26,8 +26,8 @@
   - [x] `.agents/skills/ferrix-engine/SKILL.md`
   - [x] `.agents/skills/ferrix-blender/SKILL.md`
   - [x] `.agents/skills/ferrix-pack/SKILL.md`
-- [ ] Build and install standalone Ferrix CLI & MCP binaries (`cargo build --release --locked -p ferrix_hub --bin ferrix` -> after Phase 1: `-p ferrix_cli -p ferrix_mcp -p horror_kit`, then `ferrix install --dir ~/.local/bin`).
-- [ ] Register `ferrix` in Antigravity's MCP configuration (`Customizations > MCP` or CLI config) and verify tool discovery with `ferrix doctor`.
+- [x] Build and install standalone Ferrix CLI & MCP binaries (`cargo build --release --locked -p ferrix_hub --bin ferrix` -> after Phase 1: `-p ferrix_cli -p ferrix_mcp -p horror_kit`, then `ferrix install --dir ~/.local/bin`).
+- [x] Register `ferrix` in Antigravity's MCP configuration (`Customizations > MCP` or CLI config) and verify tool discovery with `ferrix doctor`.
 - [x] Run Kickoff 1 (`/plan` Phase 1 GPUI Editor/Hub removal) in an isolated Git branch and review the checklist in `/artifact`.
 
 ## 3. Antigravity MCP Configuration (`mcp_config.json`)
