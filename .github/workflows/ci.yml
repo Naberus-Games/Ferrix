@@ -29,6 +29,8 @@ jobs:
       - run: rustup component add clippy rustfmt --toolchain stable
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p ferrix_ui -p horror_kit --all-targets --features dev-overlay --locked -- -D warnings
+      - run: cargo test -p ferrix_ui -p horror_kit --features dev-overlay --locked
       - run: cargo clippy -p cube --features blend --all-targets --locked -- -D warnings
       - run: cargo test -p cube --features blend --locked
       - run: python3 -B tools/test_bundle_assets.py
@@ -40,6 +42,7 @@ jobs:
           ! cargo tree -p ferrix_ui --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
           ! cargo tree -p ferrix_storage --locked | grep -iE 'gpui|wgpu|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
           ! cargo tree -p horror_kit --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
+          ! cargo tree -p horror_kit --features dev-overlay --locked | grep -iE 'gpui|egui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
   blender-tools:
     runs-on: ubuntu-24.04
     steps:

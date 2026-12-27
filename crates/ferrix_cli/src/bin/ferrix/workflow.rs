@@ -4,6 +4,7 @@ use ferrix_cli::{
     export_blender_project, install_blender_addon_auto, load_export_presets, package_release,
     probe_cross_targets, remove_export_preset, upsert_export_preset,
 };
+use ferrix_scene::{markers::TimelineState, schemas::write_all_schemas};
 use ferrix_storage::{CookOptions, DEFAULT_COOK_RECIPE_VERSION};
 use serde_json::{Value, json};
 use std::{
@@ -1007,6 +1008,29 @@ fn doctor(mut args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn schema_cmd(mut args: Vec<String>) -> Result<()> {
+    let out_dir = PathBuf::from(option(&mut args, "--out")?.unwrap_or_else(|| "schemas".into()));
+    empty(&args)?;
+    let written = write_all_schemas(&out_dir)?;
+    let files: Vec<String> = written
+        .iter()
+        .map(|p| {
+            p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "out_dir": out_dir.display().to_string(),
+            "files": files,
+        }))?
+    );
+    Ok(())
+}
+
 fn cook_cmd(root: &Path, mut args: Vec<String>) -> Result<()> {
     let clean = take(&mut args, "--clean");
     let json_output = take(&mut args, "--json");
@@ -1412,6 +1436,9 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
     if action == "doctor" {
         return doctor(args);
     }
+    if action == "schema" {
+        return schema_cmd(args);
+    }
     if action == "install" {
         return install(args);
     }
@@ -1508,27 +1535,149 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
             let view = args.first().cloned();
             validate_open_view(view.as_deref())?;
             args.remove(0);
-            play_scene(&scene_path, &args)
+            play_scene(&root, &scene_path, args)
         }
-        "play" => play_scene(&scene_path, &args),
+        "play" => play_scene(&root, &scene_path, args),
         "build" => build_project(&root, args),
         _ => Err("unknown workflow".into()),
     }
 }
 
-fn play_scene(scene_path: &Path, args: &[String]) -> Result<()> {
-    if !args.iter().all(|a| {
-        matches!(
-            a.as_str(),
-            "--mute" | "--smoke-test" | "--upscale" | "--horror" | "--uncapped" | "--bench-frames"
-        )
-    }) {
-        return Err("unknown play option".into());
+#[derive(Debug, PartialEq, Eq)]
+struct PlayInvocation {
+    dev_overlay: bool,
+    forwarded_args: Vec<String>,
+}
+
+const fn timeline_cli_value(state: TimelineState) -> &'static str {
+    match state {
+        TimelineState::All => "all",
+        TimelineState::Past => "past",
+        TimelineState::Present => "present",
+        TimelineState::Ash => "ash",
+        TimelineState::DoubleExposure => "double_exposure",
     }
-    run(tool_cmd("horror_kit", "horror_kit", &[])?
-        .arg("--scene")
+}
+
+fn resolve_flags_path(root: &Path, raw: &str) -> Result<PathBuf> {
+    if raw.trim().is_empty() {
+        return Err("empty value for --flags".into());
+    }
+    let candidate = PathBuf::from(raw);
+    if candidate.is_absolute() {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        return Err(format!("missing --flags file {}", candidate.display()).into());
+    }
+    let in_project = root.join(&candidate);
+    if in_project.is_file() {
+        return Ok(in_project);
+    }
+    let in_cwd = env::current_dir()?.join(&candidate);
+    if in_cwd.is_file() {
+        return Ok(in_cwd);
+    }
+    Err(format!(
+        "missing --flags file {raw:?} (checked {} and {})",
+        in_project.display(),
+        in_cwd.display()
+    )
+    .into())
+}
+
+fn parse_play_args(root: &Path, mut args: Vec<String>) -> Result<PlayInvocation> {
+    let state_arg = option(&mut args, "--state")?;
+    let spawn_arg = option(&mut args, "--spawn")?;
+    let flags_arg = option(&mut args, "--flags")?;
+    let capture_out_arg = option(&mut args, "--capture-out")?;
+    let dev_overlay = take(&mut args, "--dev-overlay");
+
+    let mut forwarded_args = Vec::new();
+    if let Some(raw_state) = state_arg {
+        let parsed = TimelineState::parse(&raw_state).ok_or_else(|| {
+            format!("invalid --state {raw_state:?} (expected all|past|present|ash|double_exposure)")
+        })?;
+        forwarded_args.push("--state".into());
+        forwarded_args.push(timeline_cli_value(parsed).into());
+    }
+    if let Some(spawn_id) = spawn_arg {
+        if spawn_id.trim().is_empty() {
+            return Err("empty value for --spawn".into());
+        }
+        forwarded_args.push("--spawn".into());
+        forwarded_args.push(spawn_id);
+    }
+    if let Some(raw_flags) = flags_arg {
+        let resolved = resolve_flags_path(root, &raw_flags)?;
+        forwarded_args.push("--flags".into());
+        forwarded_args.push(resolved.display().to_string());
+    }
+    if let Some(raw_capture) = capture_out_arg {
+        if raw_capture.trim().is_empty() {
+            return Err("empty value for --capture-out".into());
+        }
+        let path = PathBuf::from(&raw_capture);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            env::current_dir()?.join(path)
+        };
+        forwarded_args.push("--capture-out".into());
+        forwarded_args.push(resolved.display().to_string());
+    }
+    if dev_overlay {
+        forwarded_args.push("--dev-overlay".into());
+    }
+
+    for flag_arg in args {
+        if matches!(
+            flag_arg.as_str(),
+            "--mute" | "--smoke-test" | "--upscale" | "--horror" | "--uncapped" | "--bench-frames"
+        ) {
+            forwarded_args.push(flag_arg);
+        } else {
+            return Err(format!("unknown play option: {flag_arg}").into());
+        }
+    }
+
+    Ok(PlayInvocation {
+        dev_overlay,
+        forwarded_args,
+    })
+}
+
+fn play_tool_cmd(dev_overlay: bool) -> Result<Command> {
+    if !dev_overlay {
+        return tool_cmd("horror_kit", "horror_kit", &[]);
+    }
+    if let Some(bin) = env::var_os("FERRIX_DEV_OVERLAY_BIN") {
+        let candidate = PathBuf::from(bin);
+        if candidate.is_file() {
+            return Ok(Command::new(candidate));
+        }
+    }
+    if checkout_root().is_some() {
+        let mut cmd = cargo_in_checkout("run", "horror_kit")?;
+        cmd.args(["--features", "dev-overlay", "--"]);
+        return Ok(cmd);
+    }
+    if let Some(bin) = find_standalone_binary("horror_kit") {
+        return Ok(Command::new(bin));
+    }
+    Err(
+        "`--dev-overlay` requires a source checkout (`cargo run -p horror_kit --features dev-overlay`) or `FERRIX_DEV_OVERLAY_BIN` pointing to a dev-overlay-enabled `horror_kit` binary"
+            .into(),
+    )
+}
+
+fn play_scene(root: &Path, scene_path: &Path, args: Vec<String>) -> Result<()> {
+    let invocation = parse_play_args(root, args)?;
+    let mut cmd = play_tool_cmd(invocation.dev_overlay)?;
+    cmd.arg("--scene")
         .arg(scene_path)
-        .args(args))
+        .args(&invocation.forwarded_args);
+    run(&mut cmd)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1933,5 +2082,168 @@ mod tests {
             ]
         );
         assert!(build_mcp_args(&proj, None, vec!["--unknown-flag".into()]).is_err());
+    }
+
+    #[test]
+    fn schema_command_writes_all_six_draft_2020_12_schemas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("schemas");
+        execute(vec![
+            "schema".into(),
+            "--out".into(),
+            out_dir.display().to_string(),
+        ])
+        .unwrap();
+
+        for file in ferrix_scene::schemas::SCHEMA_FILES {
+            let path = out_dir.join(file);
+            assert!(path.is_file(), "expected schema file {}", path.display());
+            let raw = fs::read_to_string(&path).unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed.get("$schema").and_then(Value::as_str),
+                Some(ferrix_scene::schemas::JSON_SCHEMA_DRAFT_2020_12),
+                "schema {file} must advertise Draft 2020-12"
+            );
+            assert!(
+                parsed.get("properties").is_some_and(Value::is_object),
+                "schema {file} must define top-level properties"
+            );
+        }
+
+        // Missing value for `--out` and unexpected extra args must fail.
+        assert!(execute(vec!["schema".into(), "--out".into()]).is_err());
+        assert!(execute(vec!["schema".into(), "--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn play_args_parse_and_dev_overlay_command_wiring() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("phase3_play_parse");
+        create_project(&proj, "Phase3Play", ProjectTemplate::Starter, "0.2.0").unwrap();
+        let flags_rel = "data/saves/test_ep02.ron";
+        let flags_abs = proj.join(flags_rel);
+        fs::create_dir_all(flags_abs.parent().unwrap()).unwrap();
+        fs::write(&flags_abs, "(version: 1, slot: \"test_ep02\")\n").unwrap();
+
+        let capture_abs = tmp.path().join("overlay_capture.png");
+        let parsed = parse_play_args(
+            &proj,
+            vec![
+                "--state".into(),
+                "DoubleExposure".into(),
+                "--spawn".into(),
+                "barn_door".into(),
+                "--flags".into(),
+                flags_rel.into(),
+                "--dev-overlay".into(),
+                "--capture-out".into(),
+                capture_abs.display().to_string(),
+                "--mute".into(),
+                "--upscale".into(),
+                "--smoke-test".into(),
+            ],
+        )
+        .unwrap();
+        assert!(parsed.dev_overlay);
+        assert_eq!(
+            parsed.forwarded_args,
+            vec![
+                "--state".to_owned(),
+                "double_exposure".to_owned(),
+                "--spawn".to_owned(),
+                "barn_door".to_owned(),
+                "--flags".to_owned(),
+                flags_abs.display().to_string(),
+                "--capture-out".to_owned(),
+                capture_abs.display().to_string(),
+                "--dev-overlay".to_owned(),
+                "--mute".to_owned(),
+                "--upscale".to_owned(),
+                "--smoke-test".to_owned(),
+            ]
+        );
+
+        for (raw, expected) in [
+            ("all", "all"),
+            ("past", "past"),
+            ("present", "present"),
+            ("ash", "ash"),
+            ("double_exposure", "double_exposure"),
+            ("bleed", "double_exposure"),
+        ] {
+            let inv = parse_play_args(&proj, vec!["--state".into(), raw.into()]).unwrap();
+            assert!(!inv.dev_overlay);
+            assert_eq!(
+                inv.forwarded_args,
+                vec!["--state".to_owned(), expected.to_owned()]
+            );
+        }
+
+        // In a workspace checkout, `--dev-overlay` builds a cargo command with `--features dev-overlay`.
+        if env::var_os("FERRIX_DEV_OVERLAY_BIN").is_none() {
+            let cmd = play_tool_cmd(true).unwrap();
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "--features" && w[1] == "dev-overlay"),
+                "expected `--features dev-overlay` in {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn play_and_open_scene_reject_invalid_phase3_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("phase3_play_reject");
+        create_project(&proj, "Phase3Reject", ProjectTemplate::Starter, "0.2.0").unwrap();
+        let proj_str = proj.display().to_string();
+
+        for prefix in [
+            vec!["play".to_owned(), "--project".to_owned(), proj_str.clone()],
+            vec![
+                "open".to_owned(),
+                "scene".to_owned(),
+                "--project".to_owned(),
+                proj_str.clone(),
+            ],
+        ] {
+            let mut bad_state = prefix.clone();
+            bad_state.extend(["--state".into(), "bogus".into()]);
+            let err = execute(bad_state).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid --state"),
+                "expected invalid --state error, got: {err}"
+            );
+
+            for flag_name in ["--state", "--spawn", "--flags", "--capture-out"] {
+                let mut missing_val = prefix.clone();
+                missing_val.push(flag_name.into());
+                let err = execute(missing_val).unwrap_err().to_string();
+                assert!(
+                    err.contains(&format!("missing value for {flag_name}")),
+                    "expected missing value for {flag_name}, got: {err}"
+                );
+            }
+
+            let mut missing_flags = prefix.clone();
+            missing_flags.extend(["--flags".into(), "data/saves/does_not_exist.ron".into()]);
+            let err = execute(missing_flags).unwrap_err().to_string();
+            assert!(
+                err.contains("missing --flags file"),
+                "expected missing --flags file error, got: {err}"
+            );
+
+            let mut dev_with_unknown = prefix.clone();
+            dev_with_unknown.extend(["--dev-overlay".into(), "--bogus-flag".into()]);
+            let err = execute(dev_with_unknown).unwrap_err().to_string();
+            assert!(
+                err.contains("unknown play option: --bogus-flag"),
+                "expected --dev-overlay to be accepted and --bogus-flag rejected, got: {err}"
+            );
+        }
     }
 }

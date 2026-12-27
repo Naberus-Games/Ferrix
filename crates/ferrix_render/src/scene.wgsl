@@ -320,6 +320,7 @@ fn fs_main(v: Varyings) -> @location(0) vec4f {
     let fogged = mix(lit, fog_col, fog_factor);
 
     // ACES filmic tone mapping for realistic highlight roll-off.
-    let mapped = aces_tonemap(fogged * 1.15);
+    let exposure = select(frame.spot_outer_pad.y, 1.0, frame.spot_outer_pad.y <= 0.0);
+    let mapped = aces_tonemap(fogged * 1.15 * exposure);
     return vec4f(mapped, 1.0);
 }

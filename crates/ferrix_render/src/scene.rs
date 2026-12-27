@@ -22,6 +22,40 @@ pub fn load_rgba8_texture(path: &std::path::Path) -> Result<(Vec<u8>, u32, u32),
     Ok((img.into_raw(), w, h))
 }
 
+/// Encode tightly packed RGBA8 pixels to a PNG file on disk (creating parent directories).
+///
+/// # Errors
+/// Returns an error if the buffer dimensions do not match or writing the PNG fails.
+pub fn save_rgba8_png(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create output directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let buffer = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| {
+        format!(
+            "invalid RGBA8 buffer size {} for {}x{}",
+            rgba.len(),
+            width,
+            height
+        )
+    })?;
+    buffer
+        .save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| format!("failed to save PNG {}: {e}", path.display()))
+}
+
 /// Extract an optional `// Texture: <path>` directive emitted by `MaterialGraph::compile_wgsl`.
 #[must_use]
 pub fn extract_material_texture_path(wgsl: &str) -> Option<&str> {
@@ -232,6 +266,64 @@ fn compose_material_shader_with_base(base_wgsl: &str, eval_src: &str) -> String 
 /// Maximum dynamic point lights evaluated per frame.
 pub const MAX_SCENE_LIGHTS: usize = 8;
 
+/// Default linear exposure multiplier applied before ACES tone-mapping.
+pub const DEFAULT_EXPOSURE: f32 = 1.0;
+
+/// One world-space colored line segment rendered in the scene debug wireframe pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DebugLine {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub color: [f32; 4],
+}
+
+const DEBUG_LINE_WGSL: &str = r"
+struct DebugFrameUniforms {
+    view_projection: mat4x4f,
+}
+
+@group(0) @binding(0) var<uniform> frame: DebugFrameUniforms;
+
+struct DebugLineIn {
+    @location(0) position: vec3f,
+    @location(1) color: vec4f,
+}
+
+struct DebugLineOut {
+    @builtin(position) clip: vec4f,
+    @location(0) color: vec4f,
+}
+
+@vertex
+fn vs_debug_line(v: DebugLineIn) -> DebugLineOut {
+    var clip = frame.view_projection * vec4f(v.position, 1.0);
+    if clip.w > 0.0 && clip.z > 0.0 {
+        clip.z = clip.z * 0.9995;
+    }
+    return DebugLineOut(clip, v.color);
+}
+
+@fragment
+fn fs_debug_line(v: DebugLineOut) -> @location(0) vec4f {
+    return v.color;
+}
+";
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DebugLineVertex {
+    position: [f32; 3],
+    color: [f32; 4],
+}
+
+fn clamp_exposure(exposure: f32) -> f32 {
+    if exposure.is_finite() {
+        exposure.clamp(0.05, 8.0)
+    } else {
+        DEFAULT_EXPOSURE
+    }
+}
+
 /// Built-in procedural primitive shapes for editor and runtime scenes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PrimitiveShape {
@@ -417,6 +509,11 @@ pub struct SceneRenderer {
     shadows: shadows::Shadows,
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
+    debug_line_pipeline: wgpu::RenderPipeline,
+    debug_line_buffers: [Option<wgpu::Buffer>; FRAME_SLOTS],
+    debug_line_capacities: [usize; FRAME_SLOTS],
+    debug_line_vertices: Vec<DebugLineVertex>,
+    exposure: f32,
     custom_pipeline: Option<CompiledMaterial>,
     material_slots: HashMap<String, CompiledMaterial>,
     material_preview_selected_only: bool,
@@ -580,6 +677,59 @@ impl SceneRenderer {
             cache: None,
         });
 
+        let debug_line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene_debug_lines.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(DEBUG_LINE_WGSL.into()),
+        });
+        let debug_line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Scene debug line layout"),
+            bind_group_layouts: &[Some(&frame_layout)],
+            immediate_size: 0,
+        });
+        let debug_line_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<DebugLineVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+        };
+        let debug_line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Ferrix scene debug lines"),
+            layout: Some(&debug_line_layout),
+            vertex: wgpu::VertexState {
+                module: &debug_line_shader,
+                entry_point: Some("vs_debug_line"),
+                buffers: &[Some(debug_line_vertex_layout)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &debug_line_shader,
+                entry_point: Some("fs_debug_line"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: SAMPLES,
+                ..Default::default()
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+
         let frame_buffers: [_; FRAME_SLOTS] = std::array::from_fn(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Scene frame uniforms"),
@@ -688,6 +838,11 @@ impl SceneRenderer {
             shadows,
             pipeline_layout,
             pipeline,
+            debug_line_pipeline,
+            debug_line_buffers: [None, None, None],
+            debug_line_capacities: [0; FRAME_SLOTS],
+            debug_line_vertices: Vec::new(),
+            exposure: DEFAULT_EXPOSURE,
             custom_pipeline: None,
             material_slots: HashMap::new(),
             material_preview_selected_only: false,
@@ -711,6 +866,42 @@ impl SceneRenderer {
                 wgpu::StoreOp::Discard
             },
         }
+    }
+
+    /// Configure the linear exposure multiplier applied before ACES tone-mapping (default `1.0`).
+    pub fn set_exposure(&mut self, exposure: f32) {
+        self.exposure = clamp_exposure(exposure);
+    }
+
+    /// Active linear exposure multiplier (defaults to [`DEFAULT_EXPOSURE`], i.e. `1.0`).
+    #[must_use]
+    pub const fn exposure(&self) -> f32 {
+        self.exposure
+    }
+
+    /// Replace the world-space debug wireframe line segments rendered at the end of the scene pass.
+    ///
+    /// Passing an empty slice skips the debug line draw completely. Reuses internal CPU and GPU
+    /// buffers to avoid per-frame allocations in steady state.
+    pub fn set_debug_lines(&mut self, lines: &[DebugLine]) {
+        self.debug_line_vertices.clear();
+        self.debug_line_vertices
+            .reserve(lines.len().saturating_mul(2));
+        for line in lines {
+            self.debug_line_vertices.push(DebugLineVertex {
+                position: line.start,
+                color: line.color,
+            });
+            self.debug_line_vertices.push(DebugLineVertex {
+                position: line.end,
+                color: line.color,
+            });
+        }
+    }
+
+    /// Invalidate a cached `.glb` mesh asset so it reloads asynchronously from disk on the next frame.
+    pub fn invalidate_mesh(&mut self, path: &std::path::Path) -> bool {
+        self.assets.invalidate(path)
     }
 
     /// Number of GPU-culled `draw_indexed_indirect` meshlet draws scheduled in the last frame.
@@ -1067,14 +1258,14 @@ impl SceneRenderer {
                         sp.inner_cos,
                     ],
                     [sp.color[0], sp.color[1], sp.color[2], sp.intensity],
-                    [sp.outer_cos, 0.0, 0.0, 0.0],
+                    [sp.outer_cos, self.exposure, 0.0, 0.0],
                 )
             } else {
                 (
                     [0.0; 4],
                     [0.0, 0.0, -1.0, 1.0],
                     [0.0; 4],
-                    [1.0, 0.0, 0.0, 0.0],
+                    [1.0, self.exposure, 0.0, 0.0],
                 )
             };
         #[allow(clippy::cast_possible_truncation)]
@@ -1199,6 +1390,25 @@ impl SceneRenderer {
             b: f64::from(env.fog_color[2]),
             a: 1.0,
         };
+        if !self.debug_line_vertices.is_empty() {
+            let needed = self.debug_line_vertices.len();
+            if self.debug_line_capacities[slot] < needed || self.debug_line_buffers[slot].is_none()
+            {
+                let cap = needed.next_power_of_two().max(64);
+                let byte_size = (cap * std::mem::size_of::<DebugLineVertex>()) as u64;
+                self.debug_line_buffers[slot] =
+                    Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Scene debug lines"),
+                        size: byte_size,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                self.debug_line_capacities[slot] = cap;
+            }
+            if let Some(buf) = &self.debug_line_buffers[slot] {
+                queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.debug_line_vertices));
+            }
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Ferrix lit scene"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1242,6 +1452,16 @@ impl SceneRenderer {
             draw_idx += 1;
         }
         self.draw(&mut pass, objects, slot, draw_idx, None);
+        if !self.debug_line_vertices.is_empty() {
+            if let Some(buf) = &self.debug_line_buffers[slot] {
+                pass.set_pipeline(&self.debug_line_pipeline);
+                pass.set_bind_group(0, &self.frame_groups[slot], &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                #[allow(clippy::cast_possible_truncation)]
+                let vert_count = self.debug_line_vertices.len() as u32;
+                pass.draw(0..vert_count, 0..1);
+            }
+        }
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -1616,6 +1836,25 @@ mod tests {
         validator.validate(&module).unwrap_or_else(|e| {
             panic!("WGSL validation failed:\n{}", e.emit_to_string(source));
         });
+    }
+
+    #[test]
+    fn debug_line_shader_and_scene_exposure_validate_with_naga() {
+        validate_wgsl_naga(DEBUG_LINE_WGSL);
+        validate_wgsl_naga(include_str!("scene.wgsl"));
+        assert!((DEFAULT_EXPOSURE - 1.0).abs() < f32::EPSILON);
+        assert!((clamp_exposure(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!((clamp_exposure(f32::NAN) - 1.0).abs() < f32::EPSILON);
+        assert!((clamp_exposure(0.0) - 0.05).abs() < f32::EPSILON);
+        assert!((clamp_exposure(12.0) - 8.0).abs() < f32::EPSILON);
+        let line = DebugLine {
+            start: [0.0, 0.0, 0.0],
+            end: [1.0, 2.0, 3.0],
+            color: [0.15, 0.88, 1.0, 1.0],
+        };
+        assert_eq!(line.start, [0.0, 0.0, 0.0]);
+        assert_eq!(line.end, [1.0, 2.0, 3.0]);
+        assert_eq!(std::mem::size_of::<DebugLineVertex>(), 28);
     }
 
     #[test]

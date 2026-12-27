@@ -63,6 +63,7 @@ image = { version = "0.25", default-features = false }
 pollster = "0.4"
 rhai = { version = "1.27", features = ["f32_float"] }
 ron = "0.12"
+schemars = "1.2.2"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 taffy = { version = "0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox"] }

@@ -112,7 +112,7 @@ impl Assets {
     pub fn update(&mut self, objects: &[super::SceneObject]) -> bool {
         let mut changed = false;
         for (path, result) in self.results.try_iter() {
-            self.pending -= 1;
+            self.pending = self.pending.saturating_sub(1);
             match result {
                 Ok(parts) => {
                     self.models.insert(path, Some(parts));
@@ -130,6 +130,18 @@ impl Assets {
             }
         }
         changed
+    }
+    pub fn invalidate(&mut self, path: &Path) -> bool {
+        let mut removed = false;
+        self.models.retain(|key, _| {
+            if key.as_path() == path {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        removed
     }
     pub fn get(&self, path: &Key) -> Option<&[Part]> {
         self.models.get(path)?.as_deref()

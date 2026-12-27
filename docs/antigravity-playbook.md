@@ -57,7 +57,7 @@ Run these phases sequentially in Antigravity so each PR stays small, reviewable 
   ```text
   /plan Read @docs/blender-addon-spec.md (Sections 2, 3, and 4). Replace the Node.js tools/blender/server.mjs sidecar with a native Rust TCP + headless bridge in ferrix_mcp and ferrix_cli, replace single-mesh tools/export_glb.py with the multi-collection PBR + .ron scene exporter preserving stable SceneIds and .overrides.ron, and pass headless Blender smoke tests.
   ```
-- [ ] **Kickoff 3 (Engine Phase 3 — Multi-Timeline Schema & `ferrix_ui` `dev-overlay`):**
+- [x] **Kickoff 3 (Engine Phase 3 — Multi-Timeline Schema & `ferrix_ui` `dev-overlay`):**
   ```text
   /plan Read @docs/engine-roadmap.md (Section 4: Phase 3). Extend ferrix_scene with TimelineState, PackId, QualityTier, LightClass, markers, .overrides.ron layering, and ferrix schema export, then implement the #[cfg(feature = "dev-overlay")] runtime debug overlay in ferrix_ui and horror_kit with live hot-reload and PNG render proof.
   ```

@@ -58,8 +58,14 @@ directly without Cargo overhead (check with `ferrix doctor`, or override via
 creation, inspection, edits, validation, presets, Play Mode, and host builds
 run directly from the CLI and MCP server.
 
-- Inspect `ferrix --help` and `ferrix tools` for commands and JSON schemas.
+- Inspect `ferrix --help` and `ferrix tools` for commands and JSON schemas,
+  and run `ferrix schema --out schemas/` to export JSON Schema 2020-12 files
+  (`scene.schema.json`, `overrides.schema.json`, `hud.schema.json`,
+  `material.schema.json`, `save.schema.json`, `manifest.schema.json`) directly
+  from `ferrix_scene` Rust types.
   Run `ferrix scene query --project DIR` before editing. Use stable IDs.
+  Keep Blender-owned `scenes/<level>.ron` clean by layering live engine tuning
+  in deterministic `scenes/<level>.overrides.ron` sidecars keyed by `SceneId`.
   For a quick move use `ferrix scene move ID X Y Z --project DIR` to review
   the local translation and diff. Add `--save` to persist an intended edit.
   Query again to verify. Avoid overlapping writers.
@@ -70,9 +76,12 @@ run directly from the CLI and MCP server.
   save last. Each new process starts at revision zero. A dry run expires on
   exit. The visible preview reads disk and cannot see an unsaved MCP world.
 - To interactively preview or play a scene with live disk reload, run
-  `ferrix play --project DIR [--scene PATH] [--mute] [--upscale]` or
-  `ferrix open scene --project DIR [--scene PATH]` (which launches Play Mode;
+  `ferrix play --project DIR [--scene PATH] [--state all|past|present|ash|double_exposure] [--spawn ID] [--flags FILE.ron] [--dev-overlay] [--capture-out FILE.png] [--mute] [--upscale]`
+  or `ferrix open scene --project DIR [--scene PATH]` (which launches Play Mode;
   legacy GPUI views `open editor|ui|code|assets|timeline` were retired in Phase 1).
+  The runtime debug overlay (`ferrix_ui::dev_overlay` / `horror_kit` `--dev-overlay`)
+  is strictly feature-gated behind `#[cfg(feature = "dev-overlay")]` (zero `gpui`
+  or `egui` dependencies) and completely stripped from default and release builds.
   For static visual checks use `ferrix scene render --project DIR --out FILE.png [--focus ID]`;
   for headless 120 Hz gameplay assertions use `ferrix play-test --project DIR`;
   and for interactive 3D spatial/level authoring use Blender 5.0 (`tools/blender`)
@@ -114,7 +123,7 @@ run directly from the CLI and MCP server.
 | --- | --- | --- |
 | [Godot command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) | Standalone installable CLI (`ferrix install` / `ferrix doctor --targets`), reusable `.ferrix/export.ron` presets, deterministic release packaging (`ferrix package`/`release` generating Homebrew/winget/Debian manifests, dry-run signing plans, and cross-target matrix probes), project creation, multi-scene `--scene` entry points, scene/prefab/mesh/HUD transactions, script syntax and HUD checks, headless 120 Hz `play-test` assertions, host builds and windowed Play Mode | Signed live release distribution channels (Homebrew tap, winget PR, APT repo) and real cross-compiled target artifacts |
 | [Unreal BuildCookRun](https://dev.epicgames.com/documentation/en-us/unreal-engine/build-operations-cooking-packaging-deploying-and-running-projects-in-unreal-engine) | Asset locks, sparse sync, meshlet cooking, content-addressed incremental dependency cook cache (`ferrix_storage::cook_cache`, `ferrix cook` + integrated into `export_project`), host runtime compilation and deterministic package manifests | Target SDK builds, live signing/notarization, deployment and on-device test reports. Mobile bundle layouts alone do not verify mobile execution |
-| Automated authoring | Shared `ferrix_scene` CLI and MCP schema (including `ferrix.timeline`/`pack`/`quality_tier`/`light_class`/marker codecs), pure-Rust `ferrix mcp --with-blender` (live TCP + headless Blender 5.0 batch fallback), `ferrix blender doctor\|install\|exec\|export` with incremental `.blend` -> multi-collection `.glb` + `.ron` cooking & `AssetLock` registration, full-scene PBR + GLB + HUD offscreen capture (`ferrix scene render`), headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, digital sculpting + dyntopo + Surface Nets voxel remesh (`sculpt_mesh`), skeletal rigging + heat-diffusion auto-weight + weight painting (`rig_mesh`), Two-Bone/FABRIK IK + Bézier sequencer + animated skinned `.glb` baking (`ik_animate`), keyframe animation curve editing (`anim_edit`), reusable Bézier easing presets (`ferrix_anim::curves`), multi-texture & tangent-space normal-map PBR material graphs (`ferrix_bmesh::material`, `SceneRenderer` TBN perturbation, `material_create`), multi-object `.ron` `ferrix.material` slot binding, and sandboxed Wasm plugin execution (`plugin_run`) | Live multi-texture hot-reload from disk asset edits in `SceneRenderer`, feature-gated `ferrix_ui` `dev-overlay`, and Blender 5.0 N-Sidebar panels + 25+ expanded authoring tools (Phases 3–4) |
+| Automated authoring | Shared `ferrix_scene` CLI and MCP schema (including `schemars::JsonSchema` `ferrix.timeline`/`pack`/`quality_tier`/`light_class`/marker codecs, deterministic `.overrides.ron` sidecar layering, and `ferrix schema --out schemas/` JSON Schema 2020-12 export), feature-gated `ferrix_ui` / `horror_kit` `dev-overlay` (`ferrix play --state\|--spawn\|--flags\|--dev-overlay`, stripped from release builds), pure-Rust `ferrix mcp --with-blender` (live TCP + headless Blender 5.0 batch fallback), `ferrix blender doctor\|install\|exec\|export` with incremental `.blend` -> multi-collection `.glb` + `.ron` cooking & `AssetLock` registration, full-scene PBR + GLB + HUD offscreen capture (`ferrix scene render`), headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, digital sculpting + dyntopo + Surface Nets voxel remesh (`sculpt_mesh`), skeletal rigging + heat-diffusion auto-weight + weight painting (`rig_mesh`), Two-Bone/FABRIK IK + Bézier sequencer + animated skinned `.glb` baking (`ik_animate`), keyframe animation curve editing (`anim_edit`), reusable Bézier easing presets (`ferrix_anim::curves`), multi-texture & tangent-space normal-map PBR material graphs (`ferrix_bmesh::material`, `SceneRenderer` TBN perturbation, `material_create`), multi-object `.ron` `ferrix.material` slot binding, and sandboxed Wasm plugin execution (`plugin_run`) | Live multi-texture hot-reload from disk asset edits in `SceneRenderer`, and Blender 5.0 N-Sidebar panels + 25+ expanded authoring tools (Phases 3–4) |
 | Runtime coverage | PBR, shadows, physics, audio, navigation, animation, scripts, input, HUD with localization (`ferrix_ui::l10n`) & WCAG 2.1 accessibility/high-contrast/UI-scale/keyboard-focus (`ferrix_ui::a11y`), procedural heightfield terrain (`ferrix_terrain`) + streaming terrain GPU paging (`TerrainPager` + `TerrainGpuPager`), headless `ferrix_net` multiplayer replication (`ferrix.net` scene codec, delta snapshots, spatial interest, prediction/rollback, deterministic loopback), cross-platform upscaler adapter layer (`ferrix_render::upscale::backends`: MetalFX/DLSS/FSR/portable probing & fallback chains, Halton jitter, quality presets), opt-in macOS MetalFX spatial/temporal upscaling (`cube --features metalfx --metalfx`), and recorded Apple M5 Pro Metal release benchmark evidence (`docs/benchmarks.md`, `tools/bench_evidence.py`) | Real network socket/QUIC/relay transport, live Windows/Linux DLSS & FSR hardware runs and benchmarks, and cross-platform/mobile thermal performance evidence |
 
 Distinguish the sandbox's 60 Hz velocity step and cube-only PNG from the
@@ -379,6 +388,23 @@ and update this table when the implementation and tests land.
     `cube --probe-upscalers --upscaler --quality --size --json`, `tools/bench_evidence.py`)
     and recorded Apple M5 Pro (macOS 27.4 Metal) release GPU benchmark evidence in
     `docs/benchmarks.md` (Windows/Linux DLSS & FSR paths remain runtime-probed/untested on macOS).
+- Phase 3 (Multi-Timeline Schema, Sidecar Overrides & `dev-overlay`):
+  - `ferrix_scene::{markers, overrides, schemas}` derives `schemars::JsonSchema`
+    across multi-timeline/pack/marker components (`TimelineState`, `PackId`,
+    `QualityTier`, `LightClass`, `TriggerVolume`, `AudioEmitter`/`AudioMarker`,
+    `CollisionProxy`, `SpawnPoint`, `NavMarker`), layers deterministic
+    `scenes/<level>.overrides.ron` sidecars keyed by stable `SceneId` without
+    mutating Blender-owned `.ron` scenes, and emits all 6 JSON Schema 2020-12
+    files via `ferrix schema --out schemas/`.
+  - `ferrix_ui::dev_overlay` + `horror_kit` (`#[cfg(feature = "dev-overlay")]`)
+    provide a thin `taffy` + MSDF debug overlay (zero `gpui`/`egui` deps,
+    completely stripped from default and `--no-default-features` release builds)
+    with live asset hot-reload (`.glb`, `.mat.ron`/`.wgsl`, `.ron`/`.overrides.ron`,
+    `.fx`, `.ogg`/`.opus`/`.wav`), freecam + Drop Player Here, spawn-point &
+    `TimelineState` switching, toggleable spatial wireframes (`DebugLine` pass
+    in `SceneRenderer` with cyan `ColdLight` vs. amber `FlameAsh` markers), and
+    one-click atomic save to `.overrides.ron`. Launch via
+    `ferrix play --project DIR --scene PATH --state past --spawn ID --flags FILE.ron --dev-overlay`.
 
 Keep `ferrix_core` genre-independent and usable headlessly. Keep rendering,
 editor dependencies, platform UI and game logic outside the core. The active

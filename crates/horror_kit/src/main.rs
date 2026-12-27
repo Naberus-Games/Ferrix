@@ -1,9 +1,12 @@
 //! Standalone `horror_kit` vertical-slice executable (zero editor, `gpui`, or MCP symbols).
 use ferrix_render::{
-    scene::SceneRenderer,
+    scene::{SceneRenderer, save_rgba8_png},
     upscale::{self, UpscalerBackend, UpscalerConfig, UpscalerInputs},
 };
+use ferrix_scene::markers::TimelineState;
 use ferrix_ui::{Pointer, UiAction};
+#[cfg(feature = "dev-overlay")]
+use horror_kit::dev_overlay::DevOverlayHost;
 use horror_kit::{
     corridor::CorridorRenderer,
     hud::HorrorHud,
@@ -23,6 +26,7 @@ use winit::{
 
 const BENCH_WARMUP: u64 = 120;
 const BENCH_FRAMES: u32 = 600;
+const CAPTURE_FRAME: u64 = 16;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +34,20 @@ enum MouseMode {
     Free,
     Captured,
     Dragging,
+}
+
+#[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
+struct LaunchConfig {
+    uncapped: bool,
+    upscale: bool,
+    scene_path: Option<PathBuf>,
+    horror_mood: bool,
+    timeline: TimelineState,
+    spawn_id: Option<String>,
+    flags_path: Option<PathBuf>,
+    dev_overlay: bool,
+    capture_out: Option<PathBuf>,
 }
 
 struct SliceApp {
@@ -45,6 +63,9 @@ struct SliceApp {
     corridor_audio: Option<ferrix_audio::SceneAudio>,
     scaler: Option<Box<dyn UpscalerBackend>>,
     hud: HorrorHud,
+    #[cfg(feature = "dev-overlay")]
+    dev_overlay: Option<DevOverlayHost>,
+    capture_out: Option<PathBuf>,
     sim: HorrorWorld,
     gamepad: ferrix_input::GamepadHost,
     gamepad_mapping: ferrix_input::GamepadMapping,
@@ -59,14 +80,11 @@ struct SliceApp {
 }
 
 impl SliceApp {
-    async fn new(
-        events: &ActiveEventLoop,
-        uncapped: bool,
-        use_upscale: bool,
-        scene_path: Option<PathBuf>,
-        horror_mood: bool,
-    ) -> Result<Self> {
-        let title = if scene_path.is_some() {
+    #[allow(clippy::too_many_lines)]
+    async fn new(events: &ActiveEventLoop, launch: &LaunchConfig) -> Result<Self> {
+        let title = if launch.dev_overlay {
+            "Ferrix — Play Mode [Dev Overlay]"
+        } else if launch.scene_path.is_some() {
             "Ferrix — Play Mode"
         } else {
             "Ferrix — Horror Vertical Slice"
@@ -98,7 +116,7 @@ impl SliceApp {
                 )
             })
             .ok_or("missing sRGB surface format")?;
-        config.present_mode = if uncapped {
+        config.present_mode = if launch.uncapped {
             wgpu::PresentMode::AutoNoVsync
         } else {
             wgpu::PresentMode::AutoVsync
@@ -106,7 +124,7 @@ impl SliceApp {
         surface.configure(&device, &config);
 
         let output = [config.width, config.height];
-        let scaler = if use_upscale {
+        let scaler = if launch.upscale {
             let s = upscale::select(
                 &device,
                 UpscalerConfig::quality(output, config.format),
@@ -124,18 +142,43 @@ impl SliceApp {
         };
         let [w, h] = scaler.as_ref().map_or(output, |s| s.config().input);
         let corridor = CorridorRenderer::new(&device, config.format, w, h);
-        let hud_path = scene_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(|d| d.join("hud.ron"));
-        let (scene_renderer, live_scene) = if let Some(path) = scene_path {
-            let live = LiveScene::load(&path, horror_mood)?;
+        let (scene_renderer, live_scene) = if let Some(path) = &launch.scene_path {
+            let mut live = LiveScene::load(path, launch.horror_mood)?;
+            live.set_timeline(launch.timeline);
+            if let Some(spawn_id) = &launch.spawn_id {
+                if !live.spawn_by_id(spawn_id) {
+                    eprintln!("Warning: spawn point {spawn_id:?} not found in scene");
+                }
+            }
+            if let Some(flags_path) = &launch.flags_path {
+                live.load_flags(flags_path)?;
+            }
             let sr = SceneRenderer::new(&device, &queue, config.format, w, h);
             (Some(sr), Some(live))
         } else {
             (None, None)
         };
+        let hud_path = live_scene
+            .as_ref()
+            .map(|live| live.project_root().join(".ferrix/hud.ron"))
+            .or_else(|| {
+                launch
+                    .scene_path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(|d| d.join("hud.ron"))
+            });
         let hud = HorrorHud::with_custom_path(&device, config.format, hud_path);
+
+        #[cfg(feature = "dev-overlay")]
+        let dev_overlay = if launch.dev_overlay {
+            live_scene
+                .as_ref()
+                .map(|live| DevOverlayHost::new(&device, config.format, live))
+        } else {
+            None
+        };
+
         Ok(Self {
             window,
             instance,
@@ -148,6 +191,9 @@ impl SliceApp {
             live_scene,
             scaler,
             hud,
+            #[cfg(feature = "dev-overlay")]
+            dev_overlay,
+            capture_out: launch.capture_out.clone(),
             sim: HorrorWorld::new(),
             gamepad: ferrix_input::GamepadHost::new(),
             gamepad_mapping: ferrix_input::GamepadMapping::default(),
@@ -164,14 +210,15 @@ impl SliceApp {
     }
 
     fn left_button(&mut self, state: ElementState) {
-        if self.mouse == MouseMode::Free
-            && self.hud_input(if state == ElementState::Pressed {
+        if self.mouse == MouseMode::Free {
+            let ptr = if state == ElementState::Pressed {
                 Pointer::Down
             } else {
                 Pointer::Up
-            })
-        {
-            return;
+            };
+            if self.overlay_input(ptr) || self.hud_input(ptr) {
+                return;
+            }
         }
         if state == ElementState::Pressed {
             if self.mouse != MouseMode::Captured {
@@ -183,6 +230,20 @@ impl SliceApp {
         }
     }
 
+    #[cfg(feature = "dev-overlay")]
+    fn overlay_input(&mut self, event: Pointer) -> bool {
+        if let (Some(dev), Some(live)) = (&mut self.dev_overlay, &mut self.live_scene) {
+            return dev.pointer(event, live);
+        }
+        false
+    }
+
+    #[cfg(not(feature = "dev-overlay"))]
+    #[allow(clippy::unused_self)]
+    fn overlay_input(&mut self, _event: Pointer) -> bool {
+        false
+    }
+
     fn hud_input(&mut self, event: Pointer) -> bool {
         let (consumed, action) = self.hud.pointer(event);
         if let Some(UiAction::Click("flashlight")) = action {
@@ -192,6 +253,7 @@ impl SliceApp {
     }
 
     fn set_mouse_capture(&mut self, captured: bool) {
+        let _ = self.overlay_input(Pointer::Cancel);
         self.hud_input(Pointer::Cancel);
         self.last_cursor = None;
         if captured {
@@ -220,9 +282,19 @@ impl SliceApp {
                     self.set_mouse_capture(false);
                     return false;
                 }
-                return !self.hud_input(Pointer::Cancel);
+                return !self.overlay_input(Pointer::Cancel) && !self.hud_input(Pointer::Cancel);
             }
             if !repeat {
+                #[cfg(feature = "dev-overlay")]
+                if matches!(code, KeyCode::F1 | KeyCode::Backquote) {
+                    if let Some(dev) = &mut self.dev_overlay {
+                        dev.toggle_visible();
+                        if dev.is_visible() && self.mouse == MouseMode::Captured {
+                            self.set_mouse_capture(false);
+                        }
+                        return false;
+                    }
+                }
                 match code {
                     KeyCode::KeyF => self.pending_toggle_flash = true,
                     KeyCode::KeyE => self.pending_interact = true,
@@ -275,7 +347,7 @@ impl SliceApp {
         Ok(())
     }
 
-    fn sample_input(&mut self, automated: bool) -> (InputState, bool) {
+    fn sample_input(&mut self, automated: bool) -> (InputState, bool, f32) {
         if automated {
             return (
                 InputState {
@@ -284,6 +356,7 @@ impl SliceApp {
                     ..InputState::default()
                 },
                 false,
+                0.0,
             );
         }
         let [look_mult, vertical_sign] = self.hud.look();
@@ -314,17 +387,176 @@ impl SliceApp {
         };
         let jump =
             self.keys.contains(&KeyCode::Space) || pad.is_held(ferrix_input::GamepadAction::Jump);
+        let freecam_vert = axis(KeyCode::KeyE, KeyCode::KeyQ)
+            - f32::from(u8::from(self.keys.contains(&KeyCode::ControlLeft)));
         self.pending_toggle_flash = false;
         self.pending_interact = false;
-        (input, jump)
+        (input, jump, freecam_vert.clamp(-1.0, 1.0))
+    }
+
+    fn encode_frame_into(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        snap: horror_kit::sim::FrameSnapshot,
+    ) -> Result<()> {
+        let color = self.scaler.as_ref().map_or(target, |s| s.color());
+        let [rw, rh] = self
+            .scaler
+            .as_ref()
+            .map_or([self.config.width, self.config.height], |s| {
+                s.config().input
+            });
+        if let (Some(live), Some(sr)) = (&mut self.live_scene, &mut self.scene_renderer) {
+            #[cfg(feature = "dev-overlay")]
+            if let Some(dev) = &self.dev_overlay {
+                let lines = live.build_debug_wireframes(dev.wireframes());
+                sr.set_debug_lines(&lines);
+            } else {
+                sr.set_debug_lines(&[]);
+            }
+            live.encode(sr, encoder, &self.queue, color, rw, rh);
+        } else {
+            self.corridor.encode(encoder, &self.queue, color, snap);
+        }
+        if let Some(s) = &mut self.scaler {
+            s.evaluate(
+                encoder,
+                UpscalerInputs {
+                    output: target,
+                    temporal: None,
+                },
+            )?;
+        }
+        let scale = self.window.scale_factor();
+        // Composite crisp `ferrix_ui` HUD post-upscale at native display resolution.
+        self.hud.encode(
+            (&self.device, &self.queue),
+            encoder,
+            target,
+            [self.config.width, self.config.height],
+            scale,
+            snap,
+        );
+        #[cfg(feature = "dev-overlay")]
+        if let Some(dev) = &mut self.dev_overlay {
+            dev.encode(
+                (&self.device, &self.queue),
+                encoder,
+                target,
+                [self.config.width, self.config.height],
+                scale,
+            );
+        }
+        Ok(())
+    }
+
+    fn capture_png_frame(
+        &mut self,
+        out_path: &std::path::Path,
+        snap: horror_kit::sim::FrameSnapshot,
+    ) -> Result<()> {
+        let width = self.config.width.max(1);
+        let height = self.config.height.max(1);
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("horror_kit capture target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("horror_kit capture encoder"),
+            });
+        self.encode_frame_into(&mut encoder, &view, snap)?;
+
+        let unpadded_bpr = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("horror_kit capture readback"),
+            size: u64::from(padded_bpr) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            tex.size(),
+        );
+        let submission = self.queue.submit([encoder.finish()]);
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: submission,
+            timeout: None,
+        })?;
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })?;
+        rx.recv()??;
+        let mapped = slice.get_mapped_range()?;
+        let is_bgra = matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm
+        );
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_bpr as usize;
+            let row_slice = &mapped[start..start + unpadded_bpr as usize];
+            if is_bgra {
+                for px in row_slice.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            } else {
+                rgba.extend_from_slice(row_slice);
+            }
+        }
+        drop(mapped);
+        readback.unmap();
+        save_rgba8_png(out_path, width, height, &rgba)?;
+        println!(
+            "Captured {}x{} frame to {}",
+            width,
+            height,
+            out_path.display()
+        );
+        Ok(())
     }
 
     fn redraw(&mut self, automated: bool) -> Result<()> {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_frame);
         self.last_frame = now;
-        let (input, jump) = self.sample_input(automated);
-        let mut snap = if let Some(live) = &mut self.live_scene {
+        #[cfg(feature = "dev-overlay")]
+        if let Some(dev) = &mut self.dev_overlay {
+            dev.record_frame_ms(dt.as_secs_f32() * 1000.0);
+        }
+        let (input, jump, freecam_vert) = self.sample_input(automated);
+        let snap = if let Some(live) = &mut self.live_scene {
+            live.set_freecam_vertical(freecam_vert);
             live.advance(
                 dt,
                 input.forward,
@@ -335,6 +567,10 @@ impl SliceApp {
                 input.sprint,
                 input.toggle_flashlight,
             );
+            #[cfg(feature = "dev-overlay")]
+            if let Some(dev) = &mut self.dev_overlay {
+                dev.sync_from_scene(live);
+            }
             let mut s = self.sim.snapshot();
             s.battery = live.battery;
             s.stamina = live.stamina;
@@ -350,7 +586,12 @@ impl SliceApp {
             }
             snapshot
         };
-        let _ = &mut snap;
+
+        if self.frames == CAPTURE_FRAME {
+            if let Some(out_path) = self.capture_out.take() {
+                self.capture_png_frame(&out_path, snap)?;
+            }
+        }
 
         let (frame, suboptimal) = match self.surface.get_current_texture() {
             Frame::Success(frame) => (frame, false),
@@ -370,36 +611,7 @@ impl SliceApp {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let color = self.scaler.as_ref().map_or(&view, |s| s.color());
-        let [rw, rh] = self
-            .scaler
-            .as_ref()
-            .map_or([self.config.width, self.config.height], |s| {
-                s.config().input
-            });
-        if let (Some(live), Some(sr)) = (&mut self.live_scene, &mut self.scene_renderer) {
-            live.encode(sr, &mut encoder, &self.queue, color, rw, rh);
-        } else {
-            self.corridor.encode(&mut encoder, &self.queue, color, snap);
-        }
-        if let Some(s) = &mut self.scaler {
-            s.evaluate(
-                &mut encoder,
-                UpscalerInputs {
-                    output: &view,
-                    temporal: None,
-                },
-            )?;
-        }
-        // Composite crisp `ferrix_ui` HUD post-upscale at native display resolution.
-        self.hud.encode(
-            (&self.device, &self.queue),
-            &mut encoder,
-            &view,
-            [self.config.width, self.config.height],
-            self.window.scale_factor(),
-            snap,
-        );
+        self.encode_frame_into(&mut encoder, &view, snap)?;
         self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         self.queue.present(frame);
@@ -422,14 +634,12 @@ enum AudioMode {
     Device,
     Muted,
 }
+
 struct Host {
     app: Option<SliceApp>,
     error: Option<Box<dyn Error>>,
     mode: RunMode,
-    uncapped: bool,
-    upscale: bool,
-    scene_path: Option<PathBuf>,
-    horror_mood: bool,
+    launch: LaunchConfig,
     audio: AudioMode,
     bench_prev: Option<Instant>,
     bench_samples: Vec<f64>,
@@ -440,13 +650,7 @@ impl ApplicationHandler for Host {
         if self.app.is_some() {
             return;
         }
-        match pollster::block_on(SliceApp::new(
-            events,
-            self.uncapped,
-            self.upscale,
-            self.scene_path.clone(),
-            self.horror_mood,
-        )) {
+        match pollster::block_on(SliceApp::new(events, &self.launch)) {
             Ok(mut app) => {
                 if matches!(self.audio, AudioMode::Device) {
                     if let Some(live) = &mut app.live_scene {
@@ -495,7 +699,10 @@ impl ApplicationHandler for Host {
             WindowEvent::CursorMoved { position, .. } if self.mode == RunMode::Interactive => {
                 if app.mouse == MouseMode::Free {
                     #[allow(clippy::cast_possible_truncation)]
-                    app.hud_input(Pointer::Move(position.x as f32, position.y as f32));
+                    let move_evt = Pointer::Move(position.x as f32, position.y as f32);
+                    if !app.overlay_input(move_evt) {
+                        app.hud_input(move_evt);
+                    }
                 }
                 if app.mouse == MouseMode::Dragging {
                     if let Some((lx, ly)) = app.last_cursor {
@@ -572,21 +779,45 @@ impl ApplicationHandler for Host {
     }
 }
 
+fn flag_value(args: &[String], flag: &str) -> Result<Option<String>> {
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            return Ok(Some(val.clone()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
-    let mode = if args.iter().any(|a| a == "--smoke-test") {
-        RunMode::Smoke
-    } else if args.iter().any(|a| a == "--bench-frames") {
-        RunMode::Bench
-    } else {
-        RunMode::Interactive
+    let dev_overlay = args.iter().any(|a| a == "--dev-overlay");
+    #[cfg(not(feature = "dev-overlay"))]
+    if dev_overlay {
+        return Err(
+            "horror_kit was compiled without the `dev-overlay` feature; rebuild with `--features dev-overlay`"
+                .into(),
+        );
+    }
+
+    let timeline = match flag_value(&args, "--state")? {
+        Some(raw) => TimelineState::parse(&raw).ok_or_else(|| {
+            format!(
+                "invalid --state {raw:?}; expected one of: all, past, present, ash, double_exposure"
+            )
+        })?,
+        None => TimelineState::All,
     };
-    let scene_path = args
-        .windows(2)
-        .find(|w| w[0] == "--scene")
-        .map(|w| PathBuf::from(&w[1]))
+    let spawn_id = flag_value(&args, "--spawn")?;
+    let flags_path = flag_value(&args, "--flags")?.map(PathBuf::from);
+    let capture_out = flag_value(&args, "--capture-out")?.map(PathBuf::from);
+
+    let scene_path = flag_value(&args, "--scene")?
+        .map(PathBuf::from)
         .or_else(|| {
             let exe = std::env::current_exe().ok()?;
             let dir = exe.parent()?;
@@ -602,15 +833,32 @@ fn main() -> Result<()> {
             let legacy = data.join(".ferrix/sandbox.ron");
             legacy.is_file().then_some(legacy)
         });
-    let horror_mood = args.iter().any(|a| a == "--horror");
+
+    let mode = if args.iter().any(|a| a == "--smoke-test") {
+        RunMode::Smoke
+    } else if args.iter().any(|a| a == "--bench-frames") {
+        RunMode::Bench
+    } else {
+        RunMode::Interactive
+    };
+
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
     let mut host = Host {
         app: None,
         error: None,
         mode,
-        uncapped: args.iter().any(|a| a == "--uncapped"),
-        upscale: args.iter().any(|a| a == "--upscale"),
-        scene_path,
-        horror_mood,
+        launch: LaunchConfig {
+            uncapped: args.iter().any(|a| a == "--uncapped"),
+            upscale: args.iter().any(|a| a == "--upscale"),
+            scene_path,
+            horror_mood: args.iter().any(|a| a == "--horror"),
+            timeline,
+            spawn_id,
+            flags_path,
+            dev_overlay,
+            capture_out,
+        },
         audio: if args.iter().any(|a| a == "--mute") {
             AudioMode::Muted
         } else {

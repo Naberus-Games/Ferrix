@@ -172,3 +172,143 @@ fn blender_addon_install_copies_python_package() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_schema_command_emits_all_six_draft_2020_12_files() {
+    let root = temp_dir("schema");
+    let out_dir = root.join("schemas");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ferrix"))
+        .args(["schema", "--out"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ferrix schema failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        report.get("out_dir").and_then(serde_json::Value::as_str),
+        Some(out_dir.to_string_lossy().as_ref())
+    );
+    let reported_files: Vec<&str> = report
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reported_files,
+        ferrix_scene::schemas::SCHEMA_FILES.as_slice()
+    );
+
+    for file in ferrix_scene::schemas::SCHEMA_FILES {
+        let path = out_dir.join(file);
+        assert!(
+            path.is_file(),
+            "missing generated schema {}",
+            path.display()
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            doc.get("$schema").and_then(serde_json::Value::as_str),
+            Some(ferrix_scene::schemas::JSON_SCHEMA_DRAFT_2020_12)
+        );
+        assert!(
+            doc.get("properties")
+                .is_some_and(serde_json::Value::is_object)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_play_and_open_scene_validate_phase3_flags() {
+    let root = temp_dir("play_flags");
+    let proj_dir = root.join("play_proj");
+    create_project(&proj_dir, "PlayFlags", ProjectTemplate::Starter, "0.2.0").unwrap();
+    let proj_arg = proj_dir.to_string_lossy().into_owned();
+
+    // `--help` advertises `ferrix schema` and the upgraded `ferrix play` / `open scene` flags.
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_ferrix"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    for needle in [
+        "ferrix schema",
+        "--state all|past|present|ash|double_exposure",
+        "--spawn ID",
+        "--flags PATH.ron",
+        "--dev-overlay",
+        "--capture-out FILE.png",
+    ] {
+        assert!(
+            help_text.contains(needle),
+            "expected {needle:?} in --help output:\n{help_text}"
+        );
+    }
+
+    let run_ferrix = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ferrix"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    for prefix in [
+        vec!["play", "--project", proj_arg.as_str()],
+        vec!["open", "scene", "--project", proj_arg.as_str()],
+    ] {
+        let mut args = prefix.clone();
+        args.extend(["--state", "bogus"]);
+        let out = run_ferrix(&args);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid --state"),
+            "expected invalid --state in stderr: {stderr}"
+        );
+
+        for flag_name in ["--state", "--spawn", "--flags"] {
+            let mut missing = prefix.clone();
+            missing.push(flag_name);
+            let out = run_ferrix(&missing);
+            assert!(!out.status.success());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!("missing value for {flag_name}")),
+                "expected missing value for {flag_name} in stderr: {stderr}"
+            );
+        }
+
+        let mut missing_flags = prefix.clone();
+        missing_flags.extend(["--flags", "data/saves/missing.ron"]);
+        let out = run_ferrix(&missing_flags);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("missing --flags file"),
+            "expected missing --flags file in stderr: {stderr}"
+        );
+
+        let mut dev_flag = prefix.clone();
+        dev_flag.extend(["--state", "past", "--dev-overlay", "--not-a-play-flag"]);
+        let out = run_ferrix(&dev_flag);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unknown play option: --not-a-play-flag"),
+            "expected --state past & --dev-overlay accepted before unknown flag, got: {stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

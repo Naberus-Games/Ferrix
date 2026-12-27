@@ -51,22 +51,22 @@ Auditing `Naberus-Games/Ferrix` confirms that the headless runtime, CLI, determi
 
 ## 4. Phase 3 Checklist — Multi-Timeline Scene Schema, Sidecar Overrides & `dev-overlay`
 
-- [ ] Extend `crates/ferrix_scene` with serializable, `schemars::JsonSchema`-derived components:
-  - [ ] `TimelineState` (`All`, `Past`, `Present`, `Ash`, `DoubleExposure`)
-  - [ ] `PackId` (`core`, `ep01`, `ep02`, `ep03`, `ep04`, `ep05`, `ep06`)
-  - [ ] `QualityTier` (`All`, `RtOnly`, `FallbackBaked`)
-  - [ ] `LightClass` (`ColdLight` for LED/fluorescent/halogen/chemical beacons vs. `FlameAsh` for fire/kerosene/embers)
-  - [ ] `TriggerVolume` (`id`, `bounds`, `timeline`, `once`, `script_hook`)
-  - [ ] `AudioEmitter` (`id`, `cue_id`, `mimic_slot`, `inner_radius`, `outer_radius`, `occlusion_weight`, `timeline`)
-  - [ ] `CollisionProxy` (`Box`, `Capsule`, `ConvexHull`, `TriMesh`) and `SpawnPoint` (`id`, `timeline`, `yaw`)
-- [ ] Implement deterministic `.overrides.ron` layering in `ferrix_scene`: base `scenes/<level>.ron` stays owned by the Blender exporter while `scenes/<level>.overrides.ron` stores live engine tuning keyed by stable `SceneId`.
-- [ ] Add `ferrix schema --out schemas/` to emit JSON Schema 2020-12 files (`scene.schema.json`, `overrides.schema.json`, `hud.schema.json`, `material.schema.json`, `save.schema.json`, `manifest.schema.json`) directly from Rust types.
-- [ ] Build a thin, feature-gated runtime debug overlay (`#[cfg(feature = "dev-overlay")]`) inside `horror_kit` / `ferrix_ui` using existing `taffy` + MSDF widgets (zero `gpui` or `egui` dependency, stripped completely from release builds):
-  - [ ] Live file-watcher (`mtime` / `notify`) hot-reloading `.glb` meshes, `.mat.ron`/`.wgsl` shaders, `.ron` scenes/overrides, `.fx` scripts, and `.ogg`/`.opus` audio without restarting.
-  - [ ] Navigation bar: Freecam toggle, **Drop Player Here**, spawn-point teleporter, and instant `TimelineState` switcher (`Past` / `Present` / `Ash` / `DoubleExposure`) + FPS / 1% low / GPU pass timing readout.
-  - [ ] Spatial debug wireframes: toggleable trigger boxes, collision proxies, NavMesh triangles, spatial audio attenuation spheres, and color-coded `ColdLight` (cyan) vs. `FlameAsh` (amber) light radius markers.
-  - [ ] Live environment & selected-entity sliders (volumetric fog, exposure, spotlight cone/falloff, audio emitter radius) with a one-click **Save to `.overrides.ron`** button.
-- [ ] Upgrade `ferrix play` CLI flags: `ferrix play --project DIR --scene scenes/wilson_barn.ron --state past --spawn barn_door --flags data/saves/test_ep02.ron --dev-overlay`.
+- [x] Extend `crates/ferrix_scene` with serializable, `schemars::JsonSchema`-derived components:
+  - [x] `TimelineState` (`All`, `Past`, `Present`, `Ash`, `DoubleExposure`)
+  - [x] `PackId` (`core`, `ep01`, `ep02`, `ep03`, `ep04`, `ep05`, `ep06`)
+  - [x] `QualityTier` (`All`, `RtOnly`, `FallbackBaked`)
+  - [x] `LightClass` (`ColdLight` for LED/fluorescent/halogen/chemical beacons vs. `FlameAsh` for fire/kerosene/embers)
+  - [x] `TriggerVolume` (`id`, `bounds`, `timeline`, `once`, `script_hook`)
+  - [x] `AudioEmitter` (`id`, `cue_id`, `mimic_slot`, `inner_radius`, `outer_radius`, `occlusion_weight`, `timeline`)
+  - [x] `CollisionProxy` (`Box`, `Capsule`, `ConvexHull`, `TriMesh`) and `SpawnPoint` (`id`, `timeline`, `yaw`)
+- [x] Implement deterministic `.overrides.ron` layering in `ferrix_scene`: base `scenes/<level>.ron` stays owned by the Blender exporter while `scenes/<level>.overrides.ron` stores live engine tuning keyed by stable `SceneId`.
+- [x] Add `ferrix schema --out schemas/` to emit JSON Schema 2020-12 files (`scene.schema.json`, `overrides.schema.json`, `hud.schema.json`, `material.schema.json`, `save.schema.json`, `manifest.schema.json`) directly from Rust types.
+- [x] Build a thin, feature-gated runtime debug overlay (`#[cfg(feature = "dev-overlay")]`) inside `horror_kit` / `ferrix_ui` using existing `taffy` + MSDF widgets (zero `gpui` or `egui` dependency, stripped completely from release builds):
+  - [x] Live file-watcher (`mtime` / `notify`) hot-reloading `.glb` meshes, `.mat.ron`/`.wgsl` shaders, `.ron` scenes/overrides, `.fx` scripts, and `.ogg`/`.opus` audio without restarting.
+  - [x] Navigation bar: Freecam toggle, **Drop Player Here**, spawn-point teleporter, and instant `TimelineState` switcher (`Past` / `Present` / `Ash` / `DoubleExposure`) + FPS / 1% low / GPU pass timing readout.
+  - [x] Spatial debug wireframes: toggleable trigger boxes, collision proxies, NavMesh triangles, spatial audio attenuation spheres, and color-coded `ColdLight` (cyan) vs. `FlameAsh` (amber) light radius markers.
+  - [x] Live environment & selected-entity sliders (volumetric fog, exposure, spotlight cone/falloff, audio emitter radius) with a one-click **Save to `.overrides.ron`** button.
+- [x] Upgrade `ferrix play` CLI flags: `ferrix play --project DIR --scene scenes/wilson_barn.ron --state past --spawn barn_door --flags data/saves/test_ep02.ron --dev-overlay`.
 
 ## 5. Phase 4 Checklist — `SceneRenderer` Scaling, Unified VisBuffer/GI & Target Cooking
 

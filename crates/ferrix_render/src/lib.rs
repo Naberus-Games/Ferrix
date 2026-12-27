@@ -11,6 +11,8 @@ pub mod upscale;
 pub mod visibility;
 pub mod vtex;
 
+pub use scene::DebugLine;
+
 macro_rules! scene_shader {
     ($file:literal) => {
         wgpu::ShaderModuleDescriptor {
