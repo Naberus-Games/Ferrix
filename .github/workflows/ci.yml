@@ -43,6 +43,7 @@ jobs:
           ! cargo tree -p ferrix_ui --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
           ! cargo tree -p ferrix_storage --locked | grep -iE 'gpui|wgpu|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
           ! cargo tree -p ferrix_platform --locked | grep -iE 'gpui|wgpu|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
+          ! cargo tree -p ferrix_platform_steam --locked | grep -iE 'gpui|wgpu|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
           ! cargo tree -p horror_kit --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
           ! cargo tree -p horror_kit --features dev-overlay --locked | grep -iE 'gpui|egui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
   blender-tools:

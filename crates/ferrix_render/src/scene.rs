@@ -2,6 +2,7 @@
 mod assets;
 mod meshlet_cull;
 mod shadows;
+mod visbuffer;
 use crate::{DEPTH, FRAME_SLOTS, MAX_SCENE_ENTITIES, SAMPLES};
 pub use assets::{GlbAssetSummary, GlbPartInfo, MeshAsset, inspect_glb_bytes};
 use bytemuck::{Pod, Zeroable};
@@ -11,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
+pub use visbuffer::VisBufferStats;
 use wgpu::{Device, TextureFormat, TextureView, util::DeviceExt as _};
 
 /// Decode an image file (`.png`, `.jpg`, etc.) into tightly packed RGBA8 pixels for
@@ -915,6 +917,9 @@ pub struct SceneRenderer {
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
     debug_line_pipeline: wgpu::RenderPipeline,
+    visbuffer_debug_line_pipeline: wgpu::RenderPipeline,
+    visbuffer: Option<visbuffer::SceneVisBuffer>,
+    was_visbuffer_last_frame: bool,
     debug_line_buffers: [Option<wgpu::Buffer>; FRAME_SLOTS],
     debug_line_capacities: [usize; FRAME_SLOTS],
     debug_line_vertices: Vec<DebugLineVertex>,
@@ -1106,7 +1111,7 @@ impl SceneRenderer {
             vertex: wgpu::VertexState {
                 module: &debug_line_shader,
                 entry_point: Some("vs_debug_line"),
-                buffers: &[Some(debug_line_vertex_layout)],
+                buffers: &[Some(debug_line_vertex_layout.clone())],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -1138,6 +1143,46 @@ impl SceneRenderer {
             multiview_mask: None,
             cache: None,
         });
+
+        let visbuffer_debug_line_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Ferrix scene visbuffer debug lines"),
+                layout: Some(&debug_line_layout),
+                vertex: wgpu::VertexState {
+                    module: &debug_line_shader,
+                    entry_point: Some("vs_debug_line"),
+                    buffers: &[Some(debug_line_vertex_layout)],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &debug_line_shader,
+                    entry_point: Some("fs_debug_line"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::LineList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let visbuffer = visbuffer::SceneVisBuffer::new(
+            device, queue, format, width, height, &vertices, &indices, &meshes,
+        );
 
         let frame_buffers: [_; FRAME_SLOTS] = std::array::from_fn(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -1249,6 +1294,9 @@ impl SceneRenderer {
             pipeline_layout,
             pipeline,
             debug_line_pipeline,
+            visbuffer_debug_line_pipeline,
+            visbuffer,
+            was_visbuffer_last_frame: false,
             debug_line_buffers: [None, None, None],
             debug_line_capacities: [0; FRAME_SLOTS],
             debug_line_vertices: Vec::new(),
@@ -1313,6 +1361,22 @@ impl SceneRenderer {
     #[must_use]
     pub const fn supports_hardware_ray_query(&self) -> bool {
         self.hardware_ray_query
+    }
+
+    /// Returns `true` when [`SceneRenderMode::RtOnly`] is active and the multi-instance
+    /// 64-bit `Rg32Uint` Visibility Buffer + `ReSTIR` GI pipeline is supported on this device.
+    #[must_use]
+    pub const fn visbuffer_active(&self) -> bool {
+        matches!(self.render_mode, SceneRenderMode::RtOnly) && self.visbuffer.is_some()
+    }
+
+    /// Returns last-frame multi-instance Visibility Buffer statistics (active instances,
+    /// cooked meshlets, triangles, and whether hardware `wgpu_ray_query` is active).
+    #[must_use]
+    pub fn visbuffer_stats(&self) -> VisBufferStats {
+        self.visbuffer
+            .as_ref()
+            .map_or_else(VisBufferStats::default, visbuffer::SceneVisBuffer::stats)
     }
 
     /// Install or clear the baked [`IrradianceProbeGrid`] sampled in
@@ -1802,11 +1866,14 @@ impl SceneRenderer {
         self.assets.pending != 0
     }
 
-    /// Resize MSAA color and depth targets when the viewport dimensions change.
+    /// Resize MSAA color, depth, and VisBuffer/GI targets when the viewport dimensions change.
     pub fn resize(&mut self, device: &Device, width: u32, height: u32) {
         if width > 0 && height > 0 {
             self.targets = Targets::new(device, self.format, width, height);
             self.viewport_height = height;
+            if let Some(vb) = &mut self.visbuffer {
+                vb.resize(device, width, height);
+            }
         }
     }
 
@@ -1827,7 +1894,93 @@ impl SceneRenderer {
         self.slot = (slot + 1) % FRAME_SLOTS;
 
         let objects = &objects[..objects.len().min(MAX_SCENE_ENTITIES)];
-        let changed = self.assets.update(objects)
+        let assets_changed = self.assets.update(objects);
+
+        if self.render_mode == SceneRenderMode::RtOnly {
+            if let Some(vb) = &mut self.visbuffer {
+                if !self.was_visbuffer_last_frame {
+                    vb.reset_history();
+                }
+                self.was_visbuffer_last_frame = true;
+
+                vb.encode(
+                    &self.device,
+                    queue,
+                    encoder,
+                    target,
+                    &self.assets,
+                    objects,
+                    lights,
+                    env,
+                    camera_pos,
+                    view_projection,
+                    self.exposure,
+                    self.volumetric_scattering,
+                );
+
+                if !self.debug_line_vertices.is_empty() {
+                    queue.write_buffer(
+                        &self.frame_buffers[slot],
+                        0,
+                        bytemuck::cast_slice(&view_projection.to_cols_array()),
+                    );
+                    let needed = self.debug_line_vertices.len();
+                    if self.debug_line_capacities[slot] < needed
+                        || self.debug_line_buffers[slot].is_none()
+                    {
+                        let cap = needed.next_power_of_two().max(64);
+                        let byte_size = (cap * std::mem::size_of::<DebugLineVertex>()) as u64;
+                        self.debug_line_buffers[slot] =
+                            Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("Scene debug lines"),
+                                size: byte_size,
+                                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            }));
+                        self.debug_line_capacities[slot] = cap;
+                    }
+                    if let Some(buf) = &self.debug_line_buffers[slot] {
+                        queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.debug_line_vertices));
+                        let mut debug_pass =
+                            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("Scene VisBuffer debug lines"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: target,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: Some(
+                                    wgpu::RenderPassDepthStencilAttachment {
+                                        view: vb.depth_view(),
+                                        depth_ops: Some(wgpu::Operations {
+                                            load: wgpu::LoadOp::Load,
+                                            store: wgpu::StoreOp::Discard,
+                                        }),
+                                        stencil_ops: None,
+                                    },
+                                ),
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                        debug_pass.set_pipeline(&self.visbuffer_debug_line_pipeline);
+                        debug_pass.set_bind_group(0, &self.frame_groups[slot], &[]);
+                        debug_pass.set_vertex_buffer(0, buf.slice(..));
+                        #[allow(clippy::cast_possible_truncation)]
+                        let vert_count = self.debug_line_vertices.len() as u32;
+                        debug_pass.draw(0..vert_count, 0..1);
+                    }
+                }
+                return;
+            }
+        }
+        self.was_visbuffer_last_frame = false;
+
+        let changed = assets_changed
             || self.shadows.casters.len() != objects.len()
             || self.shadows.casters.iter().zip(objects).any(|(old, new)| {
                 old.model != new.model
@@ -3374,5 +3527,405 @@ fn eval_material(uv: vec2<f32>) -> MaterialSample {
         assert_eq!(renderer.poll_material_hot_reload(&device, &queue, &root), 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    #[ignore = "requires a GPU adapter"]
+    fn multi_object_visbuffer_restir_gi_modes_shadows_and_resize_gpu() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let (_, device, queue) =
+            pollster::block_on(crate::adapter::connect(&instance, None)).unwrap();
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = SceneRenderer::new(&device, &queue, format, 128, 128);
+
+        assert_eq!(renderer.render_mode(), SceneRenderMode::Forward);
+        assert!(!renderer.visbuffer_active());
+
+        let grid = IrradianceProbeGrid::uniform(
+            [-12.0, -2.0, -12.0],
+            [12.0, 12.0, 12.0],
+            [2, 2, 2],
+            [0.25, 0.35, 0.50],
+        );
+        renderer.set_irradiance_grid(Some(grid));
+
+        // Sun direction is normalize(-0.4, 0.85, 0.55), so a tall box at (0, 0.9, 0) casts a
+        // crisp shadow toward (+X, -Z) across the sunlit gray floor plane.
+        let objects = [
+            SceneObject {
+                mesh: None,
+                material: None,
+                model: Mat4::from_scale_rotation_translation(
+                    Vec3::new(14.0, 1.0, 14.0),
+                    glam::Quat::IDENTITY,
+                    Vec3::new(0.0, 0.0, 0.0),
+                ),
+                color: [0.78, 0.78, 0.78],
+                roughness: 0.75,
+                emissive: 0.0,
+                shape: PrimitiveShape::Plane,
+                selected: false,
+            },
+            SceneObject {
+                mesh: None,
+                material: None,
+                model: Mat4::from_scale_rotation_translation(
+                    Vec3::new(1.4, 1.8, 1.4),
+                    glam::Quat::IDENTITY,
+                    Vec3::new(0.0, 0.9, 0.0),
+                ),
+                color: [0.85, 0.25, 0.20],
+                roughness: 0.45,
+                emissive: 0.0,
+                shape: PrimitiveShape::Box,
+                selected: false,
+            },
+            SceneObject {
+                mesh: None,
+                material: None,
+                model: Mat4::from_translation(Vec3::new(-2.4, 0.6, 0.2)),
+                color: [0.20, 0.55, 0.85],
+                roughness: 0.35,
+                emissive: 0.0,
+                shape: PrimitiveShape::Sphere,
+                selected: false,
+            },
+            SceneObject {
+                mesh: None,
+                material: None,
+                model: Mat4::from_translation(Vec3::new(2.6, 0.5, 1.2)),
+                color: [0.25, 0.78, 0.35],
+                roughness: 0.50,
+                emissive: 0.0,
+                shape: PrimitiveShape::Cylinder,
+                selected: false,
+            },
+        ];
+        let lights = [SceneLight {
+            position: [-1.5, 2.2, 2.0],
+            range: 10.0,
+            color: [1.0, 0.92, 0.80],
+            intensity: 2.2,
+        }];
+        let env = SceneEnvironment {
+            fog_color: [0.01, 0.015, 0.03],
+            fog_density: 0.012,
+            ambient_color: [0.16, 0.19, 0.24],
+            sun_intensity: 1.4,
+            show_grid: false,
+            spotlight: None,
+        };
+
+        let render_and_read =
+            |renderer: &mut SceneRenderer, width: u32, height: u32, frames: usize| -> Vec<u8> {
+                let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("visbuffer mode test target"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let eye = Vec3::new(3.2, 4.6, 4.2);
+                let aspect = width as f32 / height as f32;
+                let view =
+                    glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0.4, 0.4, -0.4), Vec3::Y);
+                let proj = glam::camera::rh::proj::directx::perspective(
+                    50.0_f32.to_radians(),
+                    aspect,
+                    0.1,
+                    60.0,
+                );
+                let vp = proj * view;
+
+                let mut last_sub = None;
+                for _ in 0..frames {
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                    renderer.encode(
+                        &mut encoder,
+                        &queue,
+                        &target_view,
+                        &objects,
+                        &lights,
+                        env,
+                        eye,
+                        vp,
+                    );
+                    last_sub = queue.submit([encoder.finish()]);
+                }
+                if last_sub.is_some() {
+                    device
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: last_sub,
+                            timeout: None,
+                        })
+                        .unwrap();
+                }
+
+                let bytes_per_row = (width * 4).div_ceil(256) * 256;
+                let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("visbuffer mode readback"),
+                    size: u64::from(bytes_per_row) * u64::from(height),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut copy_enc =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                copy_enc.copy_texture_to_buffer(
+                    target_tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(bytes_per_row),
+                            rows_per_image: Some(height),
+                        },
+                    },
+                    target_tex.size(),
+                );
+                let sub = queue.submit([copy_enc.finish()]);
+                device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: sub,
+                        timeout: None,
+                    })
+                    .unwrap();
+
+                let slice = readback.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+                device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    })
+                    .unwrap();
+                rx.recv().unwrap().unwrap();
+                let mapped = slice.get_mapped_range().unwrap();
+                let mut out = Vec::with_capacity((width * height * 4) as usize);
+                for y in 0..height as usize {
+                    let row = y * bytes_per_row as usize;
+                    out.extend_from_slice(&mapped[row..row + (width * 4) as usize]);
+                }
+                drop(mapped);
+                readback.unmap();
+                out
+            };
+
+        let luma_stats = |rgba: &[u8]| -> (usize, u8, u8) {
+            let mut lit_pixels = 0usize;
+            let mut min_lit = 255u8;
+            let mut max_lit = 0u8;
+            for px in rgba.chunks_exact(4) {
+                let luma =
+                    ((u16::from(px[0]) * 54 + u16::from(px[1]) * 183 + u16::from(px[2]) * 19) >> 8)
+                        as u8;
+                if luma > 25 {
+                    lit_pixels += 1;
+                    min_lit = min_lit.min(luma);
+                    max_lit = max_lit.max(luma);
+                }
+            }
+            (lit_pixels, min_lit, max_lit)
+        };
+
+        // 1. Forward mode baseline.
+        renderer.set_render_mode(SceneRenderMode::Forward);
+        assert!(!renderer.visbuffer_active());
+        let fwd_px = render_and_read(&mut renderer, 128, 128, 1);
+        let (fwd_lit, _, fwd_max) = luma_stats(&fwd_px);
+        assert!(
+            fwd_lit > 2000 && fwd_max > 80,
+            "Forward mode produced insufficient lit pixels: count={fwd_lit}, max={fwd_max}"
+        );
+
+        // 2. FallbackBaked mode baseline.
+        renderer.set_render_mode(SceneRenderMode::FallbackBaked);
+        assert!(!renderer.visbuffer_active());
+        let baked_px = render_and_read(&mut renderer, 128, 128, 1);
+        let (baked_lit, _, baked_max) = luma_stats(&baked_px);
+        assert!(
+            baked_lit > 2000 && baked_max > 80,
+            "FallbackBaked mode produced insufficient lit pixels: count={baked_lit}, max={baked_max}"
+        );
+
+        // 3. RtOnly multi-instance VisBuffer + ReSTIR GI mode (multi-frame + debug lines).
+        renderer.set_render_mode(SceneRenderMode::RtOnly);
+        assert!(renderer.visbuffer_active());
+        renderer.set_debug_lines(&[DebugLine {
+            start: [-3.0, 0.1, 0.0],
+            end: [3.0, 0.1, 0.0],
+            color: [0.1, 0.9, 1.0, 1.0],
+        }]);
+        let rt_px = render_and_read(&mut renderer, 128, 128, 3);
+        let stats = renderer.visbuffer_stats();
+        assert_eq!(stats.instances, 4);
+        assert!(stats.meshlets >= 4);
+        assert!(stats.triangles > 50);
+        assert_eq!(
+            stats.hardware_ray_query,
+            renderer.supports_hardware_ray_query()
+        );
+
+        let (rt_lit, _, rt_max) = luma_stats(&rt_px);
+        assert!(
+            rt_lit > 2000 && rt_max > 80,
+            "RtOnly VisBuffer+ReSTIR mode produced insufficient lit pixels: count={rt_lit}, max={rt_max}"
+        );
+
+        // Verify distinct lit vs shadowed regions on the floor plane behind the center occluder.
+        let eye_ref = Vec3::new(3.2, 4.6, 4.2);
+        let vp_ref =
+            glam::camera::rh::proj::directx::perspective(50.0_f32.to_radians(), 1.0, 0.1, 60.0)
+                * glam::camera::rh::view::look_at_mat4(eye_ref, Vec3::new(0.4, 0.4, -0.4), Vec3::Y);
+        let sample_world_luma = |world: Vec3| -> u8 {
+            let clip = vp_ref * world.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let px_x = (((ndc.x * 0.5 + 0.5) * 128.0).clamp(0.0, 127.0)) as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let px_y = (((-ndc.y * 0.5 + 0.5) * 128.0).clamp(0.0, 127.0)) as usize;
+            let off = (px_y * 128 + px_x) * 4;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                ((u16::from(rt_px[off]) * 54
+                    + u16::from(rt_px[off + 1]) * 183
+                    + u16::from(rt_px[off + 2]) * 19)
+                    >> 8) as u8
+            }
+        };
+        let sunlit_luma = sample_world_luma(Vec3::new(-0.8, 0.0, 2.2));
+        let shadow_luma = sample_world_luma(Vec3::new(0.85, 0.0, -1.05));
+        assert!(
+            sunlit_luma > shadow_luma.saturating_add(30),
+            "expected sunlit floor ({sunlit_luma}) to be substantially brighter than ray-shadowed floor ({shadow_luma}) in RtOnly mode"
+        );
+
+        let mut bright_floor = 0usize;
+        let mut shaded_floor = 0usize;
+        for y in 16..118usize {
+            for x in 10..118usize {
+                let off = (y * 128 + x) * 4;
+                let r = rt_px[off];
+                let g = rt_px[off + 1];
+                let b = rt_px[off + 2];
+                let spread = r.max(g).max(b) - r.min(g).min(b);
+                if spread <= 28 {
+                    let avg = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
+                    if avg >= 135 {
+                        bright_floor += 1;
+                    } else if (20..115).contains(&avg) {
+                        shaded_floor += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            bright_floor > 250 && shaded_floor > 40,
+            "expected distinct sunlit ({bright_floor}) and ray-shadowed ({shaded_floor}) floor pixels in RtOnly mode"
+        );
+
+        // Read back the raw 64-bit Rg32Uint visibility ID texture and confirm multi-instance
+        // crate::visibility::decode round-trip directly on GPU-rasterized texels.
+        {
+            let ids_tex = renderer.visbuffer.as_ref().unwrap().ids_texture();
+            let row_bytes = (128 * 8u32).div_ceil(256) * 256;
+            let id_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("visbuffer ids readback"),
+                size: u64::from(row_bytes) * 128,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_texture_to_buffer(
+                ids_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &id_buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row_bytes),
+                        rows_per_image: Some(128),
+                    },
+                },
+                ids_tex.size(),
+            );
+            let sub = queue.submit([enc.finish()]);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: sub,
+                    timeout: None,
+                })
+                .unwrap();
+            let slice = id_buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
+            rx.recv().unwrap().unwrap();
+            let raw = slice.get_mapped_range().unwrap();
+            let mut seen_instances = std::collections::BTreeSet::new();
+            let mut bg_count = 0usize;
+            for y in 0..128usize {
+                let row = y * row_bytes as usize;
+                for x in 0..128usize {
+                    let off = row + x * 8;
+                    let lo = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+                    let hi = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+                    match crate::visibility::decode([lo, hi]) {
+                        Some((inst_id, _, local_tri, _)) => {
+                            assert!(local_tri < 255);
+                            seen_instances.insert(inst_id);
+                        }
+                        None => bg_count += 1,
+                    }
+                }
+            }
+            drop(raw);
+            id_buf.unmap();
+            assert!(
+                seen_instances.len() >= 4,
+                "expected all 4 scene instances decoded from Rg32Uint visbuffer, got {seen_instances:?}"
+            );
+            assert!(
+                bg_count > 100,
+                "expected background clear sentinel pixels, got {bg_count}"
+            );
+        }
+
+        // 4. Clean resize recovery (128x128 -> 192x96 -> 128x128) with zero panics.
+        renderer.set_debug_lines(&[]);
+        renderer.resize(&device, 192, 96);
+        let resized_px = render_and_read(&mut renderer, 192, 96, 2);
+        let (resized_lit, _, resized_max) = luma_stats(&resized_px);
+        assert!(
+            resized_lit > 2000 && resized_max > 80,
+            "RtOnly resize 192x96 produced insufficient lit pixels: count={resized_lit}, max={resized_max}"
+        );
+        renderer.resize(&device, 128, 128);
+        let recovered_px = render_and_read(&mut renderer, 128, 128, 2);
+        let (rec_lit, _, rec_max) = luma_stats(&recovered_px);
+        assert!(
+            rec_lit > 2000 && rec_max > 80,
+            "RtOnly resize recovery 128x128 produced insufficient lit pixels: count={rec_lit}, max={rec_max}"
+        );
     }
 }

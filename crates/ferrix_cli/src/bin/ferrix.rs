@@ -29,8 +29,8 @@ fn usage() -> &'static str {
      ferrix sculpt create|stroke|dyntopo|remesh|unwrap|export|info --project DIR --name NAME [--shape cube|sphere|cylinder|plane] [--subdivide N] [--brush clay|flatten|pinch|grab|smooth|crease] [--center X,Y,Z] [--delta X,Y,Z] [--radius R] [--strength S] [--voxel V] [--out assets/NAME.glb] [--spawn ID] [--pos X,Y,Z] [--save]\n  \
      ferrix rig init|add-bone|auto-weight|paint-weight|export-glb|info --project DIR --name NAME [--bone NAME] [--parent IDX] [--head X,Y,Z] [--tail X,Y,Z] [--op add|subtract|replace|smooth] [--center X,Y,Z] [--radius R] [--strength S] [--value V] [--out assets/NAME_rigged.glb] [--spawn ID] [--save]\n  \
      ferrix ik solve-two-bone|solve-fabrik|key-bone|bake-glb|dope-sheet --project DIR [--name NAME] [--clip NAME] [--time T] [--target X,Y,Z] [--root X,Y,Z] [--pole X,Y,Z] [--easing step|linear|ease_in_out|bezier] [--fps N] [--out assets/NAME_anim.glb] [--spawn ID] [--save]\n  \
-     ferrix open scene --project DIR [--scene PATH] [--state all|past|present|ash|double_exposure] [--spawn ID] [--flags PATH.ron] [--dev-overlay] [--capture-out FILE.png] [--mute] [--upscale] [--smoke-test]\n  \
-     ferrix play --project DIR [--scene PATH] [--state all|past|present|ash|double_exposure] [--spawn ID] [--flags PATH.ron] [--dev-overlay] [--capture-out FILE.png] [--mute] [--upscale] [--smoke-test]\n  \
+     ferrix open scene [--project DIR] [--pak FILE.pak]... [--pak-dir DIR] [--scene PATH] [--state all|past|present|ash|double_exposure] [--spawn ID] [--flags PATH.ron] [--dev-overlay] [--capture-out FILE.png] [--mute] [--upscale] [--smoke-test]\n  \
+     ferrix play [--project DIR] [--pak FILE.pak]... [--pak-dir DIR] [--scene PATH] [--state all|past|present|ash|double_exposure] [--spawn ID] [--flags PATH.ron] [--dev-overlay] [--capture-out FILE.png] [--mute] [--upscale] [--smoke-test]\n  \
      ferrix play-test --project DIR [--scene PATH] [--script FILE.json] [--pov FILE.png]\n  \
      ferrix hud query|apply|edit [--save] --project DIR\n  \
      ferrix check --project DIR [--scene PATH] [--strict] [--demo] [--target windows-rt|linux-rt|macos|steamdeck|ios|android] [--json]\n  \

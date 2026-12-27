@@ -48,6 +48,9 @@ struct LaunchConfig {
     uncapped: bool,
     upscale: bool,
     scene_path: Option<PathBuf>,
+    pak_paths: Vec<PathBuf>,
+    pak_dir: Option<PathBuf>,
+    pak_scene_rel: Option<String>,
     horror_mood: bool,
     timeline: TimelineState,
     spawn_id: Option<String>,
@@ -92,9 +95,10 @@ struct SliceApp {
 impl SliceApp {
     #[allow(clippy::too_many_lines)]
     async fn new(events: &ActiveEventLoop, launch: &LaunchConfig) -> Result<Self> {
+        let has_pak_source = !launch.pak_paths.is_empty() || launch.pak_dir.is_some();
         let title = if launch.dev_overlay {
             "Ferrix — Play Mode [Dev Overlay]"
-        } else if launch.scene_path.is_some() {
+        } else if launch.scene_path.is_some() || has_pak_source {
             "Ferrix — Play Mode"
         } else {
             "Ferrix — Horror Vertical Slice"
@@ -152,7 +156,25 @@ impl SliceApp {
         };
         let [w, h] = scaler.as_ref().map_or(output, |s| s.config().input);
         let corridor = CorridorRenderer::new(&device, config.format, w, h);
-        let (scene_renderer, live_scene) = if let Some(path) = &launch.scene_path {
+        let (scene_renderer, live_scene) = if has_pak_source {
+            let mut live = LiveScene::load_from_pak_sources(
+                &launch.pak_paths,
+                launch.pak_dir.as_deref(),
+                launch.pak_scene_rel.as_deref(),
+                launch.horror_mood,
+            )?;
+            live.set_timeline(launch.timeline);
+            if let Some(spawn_id) = &launch.spawn_id {
+                if !live.spawn_by_id(spawn_id) {
+                    eprintln!("Warning: spawn point {spawn_id:?} not found in scene");
+                }
+            }
+            if let Some(flags_path) = &launch.flags_path {
+                live.load_flags(flags_path)?;
+            }
+            let sr = SceneRenderer::new(&device, &queue, config.format, w, h);
+            (Some(sr), Some(live))
+        } else if let Some(path) = &launch.scene_path {
             let mut live = LiveScene::load(path, launch.horror_mood)?;
             live.set_timeline(launch.timeline);
             if let Some(spawn_id) = &launch.spawn_id {
@@ -625,7 +647,9 @@ impl SliceApp {
             dev.record_frame_ms(dt.as_secs_f32() * 1000.0);
         }
         if let (Some(live), Some(sr)) = (&self.live_scene, &mut self.scene_renderer) {
-            if self.last_material_hot_reload.elapsed() >= Duration::from_millis(500) {
+            if live.pak_mount().is_none()
+                && self.last_material_hot_reload.elapsed() >= Duration::from_millis(500)
+            {
                 self.last_material_hot_reload = Instant::now();
                 let _ = sr.poll_material_hot_reload(&self.device, &self.queue, live.project_root());
             }
@@ -897,12 +921,31 @@ fn flag_value(args: &[String], flag: &str) -> Result<Option<String>> {
         if args[i] == flag {
             let val = args
                 .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
                 .ok_or_else(|| format!("missing value for {flag}"))?;
             return Ok(Some(val.clone()));
         }
         i += 1;
     }
     Ok(None)
+}
+
+fn flag_values(args: &[String], flag: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            out.push(val.clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
 }
 
 fn main() -> Result<()> {
@@ -927,10 +970,18 @@ fn main() -> Result<()> {
     let spawn_id = flag_value(&args, "--spawn")?;
     let flags_path = flag_value(&args, "--flags")?.map(PathBuf::from);
     let capture_out = flag_value(&args, "--capture-out")?.map(PathBuf::from);
-
-    let scene_path = flag_value(&args, "--scene")?
+    let pak_paths: Vec<PathBuf> = flag_values(&args, "--pak")?
+        .into_iter()
         .map(PathBuf::from)
-        .or_else(|| {
+        .collect();
+    let pak_dir = flag_value(&args, "--pak-dir")?.map(PathBuf::from);
+    let explicit_scene = flag_value(&args, "--scene")?;
+    let has_pak_source = !pak_paths.is_empty() || pak_dir.is_some();
+
+    let (scene_path, pak_scene_rel) = if has_pak_source {
+        (None, explicit_scene)
+    } else {
+        let resolved = explicit_scene.map(PathBuf::from).or_else(|| {
             let exe = std::env::current_exe().ok()?;
             let dir = exe.parent()?;
             let data = if cfg!(target_os = "macos") {
@@ -945,6 +996,8 @@ fn main() -> Result<()> {
             let legacy = data.join(".ferrix/sandbox.ron");
             legacy.is_file().then_some(legacy)
         });
+        (resolved, None)
+    };
 
     let mode = if args.iter().any(|a| a == "--smoke-test") {
         RunMode::Smoke
@@ -965,6 +1018,9 @@ fn main() -> Result<()> {
             uncapped: args.iter().any(|a| a == "--uncapped"),
             upscale: args.iter().any(|a| a == "--upscale"),
             scene_path,
+            pak_paths,
+            pak_dir,
+            pak_scene_rel,
             horror_mood: args.iter().any(|a| a == "--horror"),
             timeline,
             spawn_id,
@@ -1028,5 +1084,38 @@ mod tests {
             stick_focus_direction([0.1, -0.9]),
             Some(FocusDirection::Down)
         );
+    }
+
+    #[test]
+    fn repeatable_pak_and_pak_dir_flags_parse_cleanly() {
+        let args: Vec<String> = vec![
+            "horror_kit",
+            "--pak",
+            "dist/core.pak",
+            "--pak",
+            "dist/ep01.pak",
+            "--pak-dir",
+            "dist/demo",
+            "--scene",
+            "scenes/main.ron",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            flag_values(&args, "--pak").unwrap(),
+            vec!["dist/core.pak", "dist/ep01.pak"]
+        );
+        assert_eq!(
+            flag_value(&args, "--pak-dir").unwrap().as_deref(),
+            Some("dist/demo")
+        );
+        assert_eq!(
+            flag_value(&args, "--scene").unwrap().as_deref(),
+            Some("scenes/main.ron")
+        );
+
+        let missing: Vec<String> = vec!["horror_kit".into(), "--pak".into(), "--mute".into()];
+        assert!(flag_values(&missing, "--pak").is_err());
     }
 }

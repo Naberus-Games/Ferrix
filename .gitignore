@@ -43,3 +43,6 @@ Desktop.ini
 .env.*
 *.pem
 *.key
+
+# Local game projects (version-controlled separately, e.g. Diversion)
+/games/

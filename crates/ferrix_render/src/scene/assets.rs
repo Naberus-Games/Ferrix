@@ -267,6 +267,7 @@ pub(super) struct Part {
     pub count: u32,
     pub material: wgpu::BindGroup,
     pub meshlets: Option<super::meshlet_cull::MeshletPart>,
+    pub vis_mesh: Option<super::visbuffer::CookedVisMesh>,
     #[allow(dead_code)]
     pub info: GlbPartInfo,
 }
@@ -529,6 +530,15 @@ impl Loader {
                         ],
                     )
                 });
+                let pbr_vis = mat.pbr_metallic_roughness();
+                let [vis_r, vis_g, vis_b, _] = pbr_vis.base_color_factor();
+                let vis_mesh = super::visbuffer::CookedVisMesh::cook(
+                    &decoded.vertices,
+                    &decoded.indices,
+                    [vis_r, vis_g, vis_b],
+                    pbr_vis.roughness_factor(),
+                    pbr_vis.metallic_factor(),
+                );
                 let positions: Vec<[f32; 3]> =
                     decoded.vertices.iter().map(|v| v.position).collect();
                 let meshlets = super::meshlet_cull::MeshletPart::cook(
@@ -568,6 +578,7 @@ impl Loader {
                     count,
                     material: material.clone(),
                     meshlets,
+                    vis_mesh,
                     info,
                 });
             }

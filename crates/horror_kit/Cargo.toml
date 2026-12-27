@@ -21,6 +21,7 @@ ferrix_platform.workspace = true
 ferrix_render.workspace = true
 ferrix_scene.workspace = true
 ferrix_script.workspace = true
+ferrix_storage.workspace = true
 ferrix_terrain.workspace = true
 ferrix_ui.workspace = true
 glam.workspace = true

@@ -29,10 +29,10 @@ Ferrix is built around three core design principles:
 ## Key Capabilities
 
 - **Core & Determinism**: Cache-coherent archetype ECS with 64-bit generational handles, portable SIMD transforms (`glam` + `wide`), double-buffered thread-local scratch arenas, and byte-identical RON scene/prefab round trips.
-- **Rendering & Upscaling**: `wgpu 31` forward MSAA + GGX PBR `SceneRenderer` with dynamic GPU storage buffers (`16,384` instances), `Forward`/`RtOnly`/`FallbackBaked` render modes (`IrradianceProbeGrid` + volumetric flashlight scattering), live multi-texture disk hot-reload, directional/spot/point shadows, CPU/GPU meshlet LOD DAG cooking & 64-bit visibility buffer, ReSTIR GI preview, compute character skinning + 52-channel FACS morphs + portrait SSS/eye/hair shaders, streaming terrain GPU paging, and cross-platform upscaler adapters (portable cubic/linear/temporal, opt-in macOS `MetalFX`, and runtime-probed DLSS/FSR fallback chains).
+- **Rendering & Upscaling**: `wgpu 31` forward MSAA + GGX PBR `SceneRenderer` with dynamic GPU storage buffers (`16,384` instances), `Forward`/`RtOnly`/`FallbackBaked` render modes (including multi-instance 64-bit `Rg32Uint` VisBuffer + temporal/spatial ReSTIR diffuse GI in `SceneRenderMode::RtOnly` with analytic + `wgpu_ray_query` shader variants, `IrradianceProbeGrid`, and volumetric flashlight scattering), live multi-texture disk hot-reload, directional/spot/point shadows, CPU/GPU meshlet LOD DAG cooking & 64-bit visibility buffer, ReSTIR GI preview, compute character skinning + 52-channel FACS morphs + portrait SSS/eye/hair shaders, streaming terrain GPU paging, and cross-platform upscaler adapters (portable cubic/linear/temporal, opt-in macOS `MetalFX`, and runtime-probed DLSS/FSR fallback chains).
 - **In-Engine 3D DCC**: Half-edge B-Rep modeling (`ferrix_bmesh`) with modifiers, conformal UV unwrap, `.usda` interchange, multi-texture + tangent-space normal-map PBR material graphs -> WGSL, GPU/CPU digital sculpting + dynamic topology + Surface Nets voxel remeshing, skeletal rigging + heat-diffusion auto-skinning + weight painting, and Two-Bone/FABRIK IK + Bézier animation baking.
-- **Gameplay Runtime & Platform**: `ferrix_platform` (`SaveStore` shared Demo/Full-Game saves with versioned `v1 -> v2 -> v3` forward migrations, `Storefront` deferred demo achievements & depot entitlements, `AppLifecycle` suspend/resume & gamepad focus), 120 Hz Rapier 3D physics, Kira/CPAL spatial audio + reverb zones, `ferrix_script` Godot-style `.fx` Rhai scripting with LSP, NavMesh A* + string-pulling, `gilrs` gamepad input, `ferrix_ui` post-upscale flexbox + MSDF text HUD with localization (`l10n`) & WCAG 2.1 accessibility (`a11y`), headless `ferrix_net` multiplayer replication (delta snapshots, spatial interest, prediction/rollback), and `wasmtime` sandboxed Wasm plugins.
-- **Asset Pipeline, Episodic Depots & Distribution**: Content-addressed SHA-256 asset deduplication (`assets.lock`), lowercase portable path enforcement, target-aware incremental cook cache (`ferrix cook --target` with KTX2/Opus container cooking and `QualityTier` filtering), seekable Zstd episodic `.pak` depot packing (`ferrix pack --demo`), ElevenLabs voice/mimicry synchronization (`ferrix audio-sync`), strict 3-gate release validation (`ferrix check --strict --demo` and MCP `validate_depot` / `override_patch`), reusable export presets (`ferrix preset` / `ferrix build`), and deterministic Homebrew/winget/Debian release packaging (`ferrix package`).
+- **Gameplay Runtime & Platform**: `ferrix_platform` (`SaveStore` shared Demo/Full-Game saves with versioned `v1 -> v2 -> v3` forward migrations, `Storefront` deferred demo achievements & depot entitlements, `AppLifecycle` suspend/resume & gamepad focus), `ferrix_platform_steam` (`SteamCloudSaveStore`, `SteamStorefront`, Valve `.acf` depot parser, user-scoped `{64BitSteamID}` shared saves, deferred Demo -> Full-Game achievements, optional `steam-sdk` gate), 120 Hz Rapier 3D physics, Kira/CPAL spatial audio + reverb zones, `ferrix_script` Godot-style `.fx` Rhai scripting with LSP, NavMesh A* + string-pulling, `gilrs` gamepad input, `ferrix_ui` post-upscale flexbox + MSDF text HUD with localization (`l10n`) & WCAG 2.1 accessibility (`a11y`), headless `ferrix_net` multiplayer replication (delta snapshots, spatial interest, prediction/rollback), and `wasmtime` sandboxed Wasm plugins.
+- **Asset Pipeline, Episodic Depots & Distribution**: Content-addressed SHA-256 asset deduplication (`assets.lock`), lowercase portable path enforcement, target-aware incremental cook cache (`ferrix cook --target` with KTX2/Opus container cooking + pure-Rust runtime decoders and `QualityTier` filtering), seekable Zstd episodic `.pak` depot packing (`ferrix pack --demo`), runtime `.pak` virtual filesystem mounting (`ferrix_storage::vfs::AssetVfs`, `--pak` / `--pak-dir` in `horror_kit` and `ferrix play`), ElevenLabs voice/mimicry synchronization (`ferrix audio-sync`), strict 3-gate release validation (`ferrix check --strict --demo` and MCP `validate_depot` / `override_patch`), reusable export presets (`ferrix preset` / `ferrix build`), and deterministic Homebrew/winget/Debian release packaging (`ferrix package`).
 
 ---
 
@@ -67,8 +67,9 @@ fx=target/debug/ferrix
 ### 2. Play Mode, Offscreen Render, Play-Testing & MCP
 
 ```sh
-# Launch windowed 120 Hz Play Mode with live disk reload
+# Launch windowed 120 Hz Play Mode with live disk reload (or directly from .pak depots)
 "$fx" play       --project MyGame --mute
+"$fx" play       --pak-dir dist/demo --scene scenes/main.ron --mute
 "$fx" open scene --project MyGame --mute
 
 # Render full PBR + GLB + lighting + HUD offscreen to PNG
@@ -80,6 +81,8 @@ fx=target/debug/ferrix
 # Start the persistent stdio MCP server for AI agents
 "$fx" mcp --project MyGame
 ```
+
+> **Local game repositories (`/games/`)**: `/games/` is ignored in Ferrix's `.gitignore` so game projects built with Ferrix (such as `games/hintless/`) can live alongside the engine checkout while being version-controlled independently (for example, with Diversion `dv`).
 
 ### 3. Run the Standalone Renderer & Showcase
 
@@ -151,7 +154,7 @@ fn main() -> Result<(), SceneError> {
 
 | Layer | Crates |
 | --- | --- |
-| **Core, Scene & Platform** | [`ferrix_core`](crates/ferrix_core), [`ferrix_scene`](crates/ferrix_scene), [`ferrix_storage`](crates/ferrix_storage), [`ferrix_platform`](crates/ferrix_platform) |
+| **Core, Scene & Platform** | [`ferrix_core`](crates/ferrix_core), [`ferrix_scene`](crates/ferrix_scene), [`ferrix_storage`](crates/ferrix_storage), [`ferrix_platform`](crates/ferrix_platform), [`ferrix_platform_steam`](crates/ferrix_platform_steam) |
 | **Rendering & UI** | [`ferrix_render`](crates/ferrix_render), [`ferrix_ui`](crates/ferrix_ui), [`ferrix_terrain`](crates/ferrix_terrain) |
 | **Gameplay Runtime** | [`ferrix_physics`](crates/ferrix_physics), [`ferrix_audio`](crates/ferrix_audio), [`ferrix_anim`](crates/ferrix_anim), [`ferrix_nav`](crates/ferrix_nav), [`ferrix_input`](crates/ferrix_input), [`ferrix_script`](crates/ferrix_script), [`ferrix_net`](crates/ferrix_net), [`ferrix_plugin`](crates/ferrix_plugin), [`horror_kit`](crates/horror_kit) |
 | **In-Engine DCC** | [`ferrix_bmesh`](crates/ferrix_bmesh) |

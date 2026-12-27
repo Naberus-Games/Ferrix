@@ -1,0 +1,23 @@
+[package]
+name = "ferrix_platform_steam"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+steam-sdk = []
+
+[dependencies]
+ferrix_platform.workspace = true
+ron.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
