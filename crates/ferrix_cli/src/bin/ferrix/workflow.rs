@@ -1,7 +1,8 @@
 use ferrix_cli::{
-    CustomExport, ExportPreset, ExportTarget, PackageFormat, PackageOptions, SigningConfig,
-    cook_project, load_export_presets, package_release, probe_cross_targets, remove_export_preset,
-    upsert_export_preset,
+    BlenderExecOptions, BlenderExportOptions, CustomExport, ExportPreset, ExportTarget,
+    PackageFormat, PackageOptions, SigningConfig, blender_doctor, cook_project, exec_blender_tool,
+    export_blender_project, install_blender_addon_auto, load_export_presets, package_release,
+    probe_cross_targets, remove_export_preset, upsert_export_preset,
 };
 use ferrix_storage::{CookOptions, DEFAULT_COOK_RECIPE_VERSION};
 use serde_json::{Value, json};
@@ -24,6 +25,182 @@ fn exe_name(base: &str) -> String {
 fn checkout_root() -> Option<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     root.join("Cargo.toml").is_file().then_some(root)
+}
+
+fn blender_repo_root() -> PathBuf {
+    if let Ok(cwd) = env::current_dir() {
+        if cwd
+            .join("tools/blender/ferrix_blender/__init__.py")
+            .is_file()
+            || cwd.join("tools/export_glb.py").is_file()
+        {
+            return cwd;
+        }
+    }
+    checkout_root().unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn build_mcp_args(
+    root: &Path,
+    scene_arg: Option<&str>,
+    mut args: Vec<String>,
+) -> Result<Vec<String>> {
+    let with_blender = take(&mut args, "--with-blender");
+    let blender_blend = option(&mut args, "--blender-blend")?;
+    let blender_headless = take(&mut args, "--blender-headless");
+    let blender_save = take(&mut args, "--blender-save");
+    empty(&args)?;
+
+    let mut out = vec![root.display().to_string()];
+    if let Some(s) = scene_arg {
+        out.push("--scene".into());
+        out.push(s.to_owned());
+    }
+    if with_blender {
+        out.push("--with-blender".into());
+    }
+    if let Some(blend) = blender_blend {
+        out.push("--blender-blend".into());
+        out.push(blend);
+    }
+    if blender_headless {
+        out.push("--blender-headless".into());
+    }
+    if blender_save {
+        out.push("--blender-save".into());
+    }
+    Ok(out)
+}
+
+fn blender_doctor_cmd(repo_root: &Path, mut args: Vec<String>) -> Result<()> {
+    let json_output = take(&mut args, "--json");
+    let dir = option(&mut args, "--dir")?.map(PathBuf::from);
+    empty(&args)?;
+    let report = blender_doctor(repo_root, dir.as_deref());
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Blender executable: {}",
+            report
+                .executable
+                .as_ref()
+                .map_or_else(|| "not found".to_owned(), |p| p.display().to_string())
+        );
+        println!(
+            "Blender version: {} (5.0+ ok: {})",
+            report.version_string.as_deref().unwrap_or("unknown"),
+            report.version_ok
+        );
+        println!(
+            "Add-ons dir: {}",
+            report
+                .addons_dir
+                .as_ref()
+                .map_or_else(|| "unknown".to_owned(), |p| p.display().to_string())
+        );
+        println!(
+            "Add-on installed: {} | manifest version: {}",
+            report.addon_status.installed_dir.is_some(),
+            report.manifest_version.as_deref().unwrap_or("unknown")
+        );
+        println!(
+            "Live MCP session: active={} (port={:?}, file={})",
+            report.live_session.active,
+            report.live_session.port,
+            report.live_session.session_file.display()
+        );
+    }
+    Ok(())
+}
+
+fn blender_export_cmd(repo_root: &Path, mut args: Vec<String>) -> Result<()> {
+    let project_dir =
+        PathBuf::from(option(&mut args, "--project")?.ok_or("missing --project DIR")?);
+    let blend_file = option(&mut args, "--blend")?.map(PathBuf::from);
+    let scene_name = option(&mut args, "--scene")?;
+    let changed_only = take(&mut args, "--changed");
+    let save_ids = take(&mut args, "--save-ids");
+    let json_output = take(&mut args, "--json");
+    empty(&args)?;
+    let report = export_blender_project(
+        repo_root,
+        &BlenderExportOptions {
+            project_dir,
+            blend_file,
+            scene_name,
+            changed_only,
+            save_ids,
+        },
+    )?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Blender export: {} exported, {} skipped, {} GLB(s) registered in assets.lock",
+            report.exported_count, report.skipped_count, report.registered_glbs
+        );
+        for warning in &report.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+    Ok(())
+}
+
+fn blender_cmd(mut args: Vec<String>) -> Result<()> {
+    let sub = if args.is_empty() {
+        "status".to_owned()
+    } else {
+        args.remove(0)
+    };
+    let repo_root = blender_repo_root();
+    match sub.as_str() {
+        "status" => {
+            let dir = option(&mut args, "--dir")?.map(PathBuf::from);
+            empty(&args)?;
+            let report = blender_doctor(&repo_root, dir.as_deref());
+            println!(
+                "Blender MCP source: {} | ZIP: {} | installed: {}",
+                report.addon_status.source_dir.is_some(),
+                report.addon_status.zip_path.is_some(),
+                report.addon_status.installed_dir.is_some()
+            );
+            Ok(())
+        }
+        "doctor" => blender_doctor_cmd(&repo_root, args),
+        "install" => {
+            let dir = option(&mut args, "--dir")?.map(PathBuf::from);
+            empty(&args)?;
+            let installed = install_blender_addon_auto(&repo_root, dir.as_deref())?;
+            println!("Installed Ferrix Blender add-on to {}", installed.display());
+            Ok(())
+        }
+        "exec" => {
+            let blend_path = option(&mut args, "--blend")?.map(PathBuf::from);
+            let tool = option(&mut args, "--tool")?.ok_or("missing --tool NAME")?;
+            let args_json: Value = match option(&mut args, "--args")? {
+                Some(raw) => serde_json::from_str(&raw)?,
+                None => json!({}),
+            };
+            let headless = take(&mut args, "--headless");
+            let save_blend = take(&mut args, "--save-blend");
+            empty(&args)?;
+            let result = exec_blender_tool(
+                &repo_root,
+                &BlenderExecOptions {
+                    tool,
+                    args: args_json,
+                    blend_path,
+                    headless,
+                    save_blend,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        }
+        "export" => blender_export_cmd(&repo_root, args),
+        _ => Err("expected blender status | doctor | install | exec | export".into()),
+    }
 }
 
 /// Locate a prebuilt standalone companion binary without invoking Cargo.
@@ -1204,18 +1381,48 @@ fn ik_cmd(root: &Path, scene_arg: Option<&str>, mut args: Vec<String>) -> Result
     run_batch(root, scene_arg, &batch)
 }
 
+fn validate_open_view(view: Option<&str>) -> Result<()> {
+    match view {
+        Some("scene") => Ok(()),
+        None => Err(
+            "expected `open scene` (GPUI editor views were removed; use `ferrix play` / `ferrix open scene`, `ferrix scene render`, `ferrix mcp`, or Blender 5.0)"
+                .into(),
+        ),
+        Some(v @ ("editor" | "ui" | "code" | "assets" | "timeline")) => Err(format!(
+            "`ferrix open {v}` was removed with the GPUI editor; use `ferrix play` / `ferrix open scene`, `ferrix scene render`, `ferrix mcp`, or Blender 5.0 instead"
+        )
+        .into()),
+        Some(v) => Err(format!("unknown view {v:?}; expected `scene`").into()),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn execute(mut args: Vec<String>) -> Result<()> {
     let action = args.remove(0);
     if action == "tools" {
+        let with_blender = take(&mut args, "--with-blender");
         empty(&args)?;
-        return run(tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?.args([".", "--tools"]));
+        let mut cmd = tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?;
+        cmd.args([".", "--tools"]);
+        if with_blender {
+            cmd.arg("--with-blender");
+        }
+        return run(&mut cmd);
     }
     if action == "doctor" {
         return doctor(args);
     }
     if action == "install" {
         return install(args);
+    }
+    if action == "blender" {
+        return blender_cmd(args);
+    }
+    if action == "open" {
+        let mut preview = args.clone();
+        let _ = option(&mut preview, "--project");
+        let _ = option(&mut preview, "--scene");
+        validate_open_view(preview.first().map(String::as_str))?;
     }
     let root = PathBuf::from(option(&mut args, "--project")?.ok_or("missing --project")?)
         .canonicalize()?;
@@ -1260,12 +1467,9 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
         "prefab" => prefab(&root, scene_arg.as_deref(), args),
         "mesh" => mesh(&root, scene_arg.as_deref(), args),
         "mcp" => {
-            empty(&args)?;
+            let mcp_args = build_mcp_args(&root, scene_arg.as_deref(), args)?;
             let mut cmd = tool_cmd("ferrix_mcp", "ferrix_mcp", &[])?;
-            cmd.arg(&root);
-            if let Some(s) = &scene_arg {
-                cmd.args(["--scene", s]);
-            }
+            cmd.args(&mcp_args);
             run(&mut cmd)
         }
         "play-test" => {
@@ -1296,22 +1500,15 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
                 }
                 Ok(())
             } else {
+                cmd.stdin(Stdio::null());
                 run(&mut cmd)
             }
         }
         "open" => {
-            let view = args.first().cloned().ok_or(
-                "expected `open scene` (GPUI editor views were removed; use `ferrix play` / `ferrix open scene`, `ferrix scene render`, `ferrix mcp`, or Blender 5.0)",
-            )?;
+            let view = args.first().cloned();
+            validate_open_view(view.as_deref())?;
             args.remove(0);
-            match view.as_str() {
-                "scene" => play_scene(&scene_path, &args),
-                "editor" | "ui" | "code" | "assets" | "timeline" => Err(format!(
-                    "`ferrix open {view}` was removed with the GPUI editor; use `ferrix play` / `ferrix open scene`, `ferrix scene render`, `ferrix mcp`, or Blender 5.0 instead"
-                )
-                .into()),
-                _ => Err(format!("unknown view {view:?}; expected `scene`").into()),
-            }
+            play_scene(&scene_path, &args)
         }
         "play" => play_scene(&scene_path, &args),
         "build" => build_project(&root, args),
@@ -1593,21 +1790,26 @@ mod tests {
         let proj_str = proj.display().to_string();
 
         for removed_view in ["editor", "ui", "code", "assets", "timeline"] {
-            let err = execute(vec![
-                "open".into(),
-                removed_view.into(),
-                "--project".into(),
+            for target_proj in [
                 proj_str.clone(),
-            ])
-            .unwrap_err()
-            .to_string();
-            assert!(
-                err.contains("ferrix play")
-                    && err.contains("ferrix scene render")
-                    && err.contains("ferrix mcp")
-                    && err.contains("Blender 5.0"),
-                "expected migration guidance for `{removed_view}`, got: {err}"
-            );
+                tmp.path().join("nonexistent_proj").display().to_string(),
+            ] {
+                let err = execute(vec![
+                    "open".into(),
+                    removed_view.into(),
+                    "--project".into(),
+                    target_proj,
+                ])
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    err.contains("ferrix play")
+                        && err.contains("ferrix scene render")
+                        && err.contains("ferrix mcp")
+                        && err.contains("Blender 5.0"),
+                    "expected migration guidance for `{removed_view}`, got: {err}"
+                );
+            }
         }
 
         // `open scene` routes into `play_scene`, validating play options without invoking a removed editor.
@@ -1651,5 +1853,85 @@ mod tests {
         assert!(binaries.contains_key("ferrix_mcp"));
         assert!(binaries.contains_key("horror_kit"));
         assert!(!binaries.contains_key("ferrix_editor"));
+    }
+
+    #[test]
+    fn blender_cli_subcommands_and_mcp_with_blender_flags_validate_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let addons = tmp.path().join("addons");
+        let proj = tmp.path().join("empty_proj");
+        create_project(&proj, "BlenderCliTest", ProjectTemplate::Empty, "0.2.0").unwrap();
+
+        execute(vec!["blender".into(), "status".into()]).unwrap();
+        execute(vec![
+            "blender".into(),
+            "doctor".into(),
+            "--json".into(),
+            "--dir".into(),
+            addons.display().to_string(),
+        ])
+        .unwrap();
+        execute(vec![
+            "blender".into(),
+            "install".into(),
+            "--dir".into(),
+            addons.display().to_string(),
+        ])
+        .unwrap();
+        assert!(addons.join("ferrix_blender/__init__.py").is_file());
+
+        // Project with zero .blend files exports cleanly as a no-op.
+        execute(vec![
+            "blender".into(),
+            "export".into(),
+            "--project".into(),
+            proj.display().to_string(),
+            "--changed".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+
+        // Reject invalid blender subcommand and missing --tool / bad JSON --args.
+        assert!(execute(vec!["blender".into(), "bogus".into()]).is_err());
+        assert!(execute(vec!["blender".into(), "exec".into()]).is_err());
+        assert!(
+            execute(vec![
+                "blender".into(),
+                "exec".into(),
+                "--tool".into(),
+                "blender_scene".into(),
+                "--args".into(),
+                "{bad-json".into(),
+            ])
+            .is_err()
+        );
+
+        // `ferrix mcp` forwards `--with-blender` and Blender bridge flags to `ferrix_mcp`.
+        let forwarded = build_mcp_args(
+            &proj,
+            Some("scenes/main.ron"),
+            vec![
+                "--with-blender".into(),
+                "--blender-blend".into(),
+                "art/level.blend".into(),
+                "--blender-headless".into(),
+                "--blender-save".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            forwarded,
+            vec![
+                proj.display().to_string(),
+                "--scene".to_owned(),
+                "scenes/main.ron".to_owned(),
+                "--with-blender".to_owned(),
+                "--blender-blend".to_owned(),
+                "art/level.blend".to_owned(),
+                "--blender-headless".to_owned(),
+                "--blender-save".to_owned(),
+            ]
+        );
+        assert!(build_mcp_args(&proj, None, vec!["--unknown-flag".into()]).is_err());
     }
 }

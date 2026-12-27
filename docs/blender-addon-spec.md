@@ -52,29 +52,29 @@ Every tagged object in Blender stores typed `bpy.props` synced against `schemas/
 
 ## 3. Phase 1 Checklist — Pure-Rust MCP Bridge & Headless CLI (Drop Node.js)
 
-- [ ] Implement a native Rust TCP session client inside `crates/ferrix_mcp` (`src/blender_bridge.rs`) that reads `~/.ferrix-blender/session.json`, validates the 64-char hex token, enforces the 512 KiB / 1 MiB newline-delimited JSON protocol, and exposes all `blender_*` tools directly through `ferrix mcp` (or `ferrix mcp --with-blender`).
-- [ ] Add automatic **Headless Batch Fallback** to the Rust bridge: when no live Blender GUI session is running (or when `--headless` is passed), execute the exact same `actions.call(name, args)` payload via `blender --background <file.blend> --factory-startup --python ...`.
-- [ ] Upgrade `crates/ferrix_cli/src/blender.rs` with cross-platform Blender 5.0 binary & extensions path auto-detection (macOS `/Applications/Blender.app/Contents/MacOS/Blender` & `~/Library/Application Support/Blender/5.0/`, Windows `%APPDATA%\Blender Foundation\Blender\5.0\`, Linux `~/.config/blender/5.0/`).
-- [ ] Add CLI subcommands:
-  - [ ] `ferrix blender doctor` (checks Blender 5.0+ executable, installed add-on version, and live MCP socket status)
-  - [ ] `ferrix blender install` (packages and installs `ferrix_blender` directly without GPUI Hub)
-  - [ ] `ferrix blender exec --blend <path> --tool <name> --args '<json>' [--save-blend]`
-  - [ ] `ferrix blender export --project <dir> [--changed]` (incremental hash-checked `.blend` -> `.glb` + `.ron` cook)
-- [ ] Add `tools/blender/ferrix_blender/blender_manifest.toml` conforming to Blender 5.0's Extensions specification (`permissions.network` and `permissions.files`).
-- [ ] Remove `tools/blender/server.mjs`, `tools/blender/smoke.mjs`, `tools/blender/package.json`, `tools/blender/package-lock.json`, and `tools/blender/prop.three.ts` (replacing `smoke.mjs` with pure-Python/Rust smoke tests).
+- [x] Implement a native Rust TCP session client inside `crates/ferrix_mcp` (`src/blender_bridge.rs`) that reads `~/.ferrix-blender/session.json`, validates the 64-char hex token, enforces the 512 KiB / 1 MiB newline-delimited JSON protocol, and exposes all `blender_*` tools directly through `ferrix mcp` (or `ferrix mcp --with-blender`).
+- [x] Add automatic **Headless Batch Fallback** to the Rust bridge: when no live Blender GUI session is running (or when `--headless` is passed), execute the exact same `actions.call(name, args)` payload via `blender --background <file.blend> --factory-startup --python ...`.
+- [x] Upgrade `crates/ferrix_cli/src/blender.rs` with cross-platform Blender 5.0 binary & extensions path auto-detection (macOS `/Applications/Blender.app/Contents/MacOS/Blender` & `~/Library/Application Support/Blender/5.0/`, Windows `%APPDATA%\Blender Foundation\Blender\5.0\`, Linux `~/.config/blender/5.0/`).
+- [x] Add CLI subcommands:
+  - [x] `ferrix blender doctor` (checks Blender 5.0+ executable, installed add-on version, and live MCP socket status)
+  - [x] `ferrix blender install` (packages and installs `ferrix_blender` directly without GPUI Hub)
+  - [x] `ferrix blender exec --blend <path> --tool <name> --args '<json>' [--save-blend]`
+  - [x] `ferrix blender export --project <dir> [--changed]` (incremental hash-checked `.blend` -> `.glb` + `.ron` cook)
+- [x] Add `tools/blender/ferrix_blender/blender_manifest.toml` conforming to Blender 5.0's Extensions specification (`permissions.network` and `permissions.files`).
+- [x] Remove `tools/blender/server.mjs`, `tools/blender/smoke.mjs`, `tools/blender/package.json`, `tools/blender/package-lock.json`, and `tools/blender/prop.three.ts` (replacing `smoke.mjs` with pure-Python/Rust smoke tests).
 
 ## 4. Phase 2 Checklist — Multi-Object Collection Exporter & `.ron` Sidecar
 
-- [ ] Remove the single-mesh restriction (`len(meshes) != 1`) in `tools/export_glb.py` and remove dummy armature injection on rigid static geometry.
-- [ ] Implement persistent `SceneId` assignment (`assign_missing_scene_ids()`): scan the `.blend` file for monotonic maximum `ferrix.scene_id`, assign unique positive `u64` IDs to untagged exportable objects, and sort all exported entities by `SceneId`.
-- [ ] Enable full PBR & character fidelity in glTF 2.0 export:
-  - [ ] `export_format="GLB"`, `export_yup=True`, `export_apply=True` (for static meshes without shape keys/armatures)
-  - [ ] `export_materials="EXPORT"`, `export_tangents=True`, `export_texcoords=True`, `export_normals=True`
-  - [ ] `export_skins=True`, `export_morph=True`, `export_morph_normal=True` (preserving all 52+ ARKit/FACS blendshapes for `ferrix_render::character`)
-  - [ ] Shared-mesh instancing (`o.data` shared across placements exports once and instantiates multiple transforms in `scenes/<level>.ron`)
-- [ ] Split exported `.glb` files cleanly by `(Collection State, PackId, QualityTier)` into `assets/levels/<scene>/` using lowercase snake_case filenames and auto-register SHA-256 hashes with `ferrix_storage::AssetLock`.
-- [ ] Export non-rendered gameplay markers (`MARK_Collision`, `MARK_Triggers`, `MARK_Audio`, `MARK_Spawns`, `MARK_Nav`) and Blender Lights (`light_class: ColdLight | FlameAsh`) into `scenes/<scene>.ron` with Blender-to-Ferrix axis conversion.
-- [ ] Protect engine-side tuning: never overwrite `scenes/<scene>.overrides.ron` during Blender export; emit a warning if an override references a deleted `SceneId`.
+- [x] Remove the single-mesh restriction (`len(meshes) != 1`) in `tools/export_glb.py` and remove dummy armature injection on rigid static geometry.
+- [x] Implement persistent `SceneId` assignment (`assign_missing_scene_ids()`): scan the `.blend` file for monotonic maximum `ferrix.scene_id`, assign unique positive `u64` IDs to untagged exportable objects, and sort all exported entities by `SceneId`.
+- [x] Enable full PBR & character fidelity in glTF 2.0 export:
+  - [x] `export_format="GLB"`, `export_yup=True`, `export_apply=True` (for static meshes without shape keys/armatures)
+  - [x] `export_materials="EXPORT"`, `export_tangents=True`, `export_texcoords=True`, `export_normals=True`
+  - [x] `export_skins=True`, `export_morph=True`, `export_morph_normal=True` (preserving all 52+ ARKit/FACS blendshapes for `ferrix_render::character`)
+  - [x] Shared-mesh instancing (`o.data` shared across placements exports once and instantiates multiple transforms in `scenes/<level>.ron`)
+- [x] Split exported `.glb` files cleanly by `(Collection State, PackId, QualityTier)` into `assets/levels/<scene>/` using lowercase snake_case filenames and auto-register SHA-256 hashes with `ferrix_storage::AssetLock`.
+- [x] Export non-rendered gameplay markers (`MARK_Collision`, `MARK_Triggers`, `MARK_Audio`, `MARK_Spawns`, `MARK_Nav`) and Blender Lights (`light_class: ColdLight | FlameAsh`) into `scenes/<scene>.ron` with Blender-to-Ferrix axis conversion.
+- [x] Protect engine-side tuning: never overwrite `scenes/<scene>.overrides.ron` during Blender export; emit a warning if an override references a deleted `SceneId`.
 
 ## 5. Phase 3 Checklist — Blender 5.0 N-Sidebar Authoring Panels
 

@@ -42,19 +42,14 @@ jobs:
           ! cargo tree -p horror_kit --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
   blender-tools:
     runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: tools/blender
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm ci --ignore-scripts
-      - run: python3 schema.py && git diff --exit-code -- ferrix_blender/tools.json
-      - run: python3 package.py && python3 -m compileall -q ferrix_blender
-      - run: node server.mjs </dev/null
-      - run: node prop.three.ts ring > /dev/null
+      - name: Install ALSA and udev development headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
+      - run: python3 tools/blender/schema.py && git diff --exit-code -- tools/blender/ferrix_blender/tools.json
+      - run: python3 tools/blender/package.py && python3 -m compileall -q tools/blender/ferrix_blender tools/export_glb.py
+      - run: python3 -B tools/test_export_glb.py
+      - run: cargo test -p ferrix_cli -p ferrix_mcp --locked
   address-sanitizer:
     runs-on: ubuntu-24.04
     steps:

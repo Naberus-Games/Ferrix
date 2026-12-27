@@ -1,6 +1,7 @@
 //! Native Ferrix MCP service. A single session serializes mutations and owns its world
 //! and optional headless 120 Hz gameplay session.
 mod authoring;
+pub mod blender_bridge;
 mod capture;
 mod state;
 mod tools_dcc;
@@ -154,6 +155,14 @@ pub fn tools() -> Vec<Tool> {
     ]
 }
 
+/// Machine-readable schemas for the CLI and MCP transport, including embedded `blender_*` tools.
+#[must_use]
+pub fn tools_with_blender() -> Vec<Tool> {
+    let mut all = tools();
+    all.extend(blender_bridge::blender_tools());
+    all
+}
+
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| e.to_string())
 }
@@ -164,7 +173,10 @@ struct ServerState {
 }
 
 #[derive(Clone)]
-pub struct Server(Arc<Mutex<ServerState>>);
+pub struct Server {
+    state: Arc<Mutex<ServerState>>,
+    blender: Option<Arc<blender_bridge::BlenderBridgeConfig>>,
+}
 
 /// Resolve the project's default entry scene (`scenes/main.ron` or `.ferrix/project.ron`'s
 /// `main_scene`, falling back to legacy `.ferrix/sandbox.ron`).
@@ -220,15 +232,35 @@ impl Server {
     /// # Errors
     /// Returns an error for an unreadable or invalid saved scene.
     pub fn open_scene(root: &Path, scene: Option<&Path>) -> Result<Self, String> {
+        Self::open_scene_with_blender(root, scene, None)
+    }
+
+    /// Open a specific scene file within `root` with an optional Blender 5.0+ bridge configuration.
+    /// # Errors
+    /// Returns an error for an unreadable or invalid saved scene.
+    pub fn open_scene_with_blender(
+        root: &Path,
+        scene: Option<&Path>,
+        cfg: Option<blender_bridge::BlenderBridgeConfig>,
+    ) -> Result<Self, String> {
         let scene_path = match scene {
             Some(p) if p.is_absolute() => p.to_path_buf(),
             Some(p) => root.join(p),
             None => resolve_default_scene(root),
         };
-        Ok(Self(Arc::new(Mutex::new(ServerState {
-            session: Session::open_scene(root.to_path_buf(), scene_path)?,
-            play: PlayHost::default(),
-        }))))
+        let blender = cfg.map(|mut c| {
+            if c.project_root.is_none() {
+                c.project_root = Some(root.to_path_buf());
+            }
+            Arc::new(c)
+        });
+        Ok(Self {
+            state: Arc::new(Mutex::new(ServerState {
+                session: Session::open_scene(root.to_path_buf(), scene_path)?,
+                play: PlayHost::default(),
+            })),
+            blender,
+        })
     }
 
     /// Execute a typed tool request in this session without a transport.
@@ -239,7 +271,14 @@ impl Server {
         if !args.is_object() {
             return Err("expected an argument object".into());
         }
-        let mut guard = self.0.lock().map_err(|_| "session unavailable")?;
+        if name.starts_with("blender_") {
+            if let Some(cfg) = &self.blender {
+                let value = blender_bridge::call(cfg, name, &args)?;
+                return Ok(CallToolResult::structured(value));
+            }
+            return Err("unknown tool".into());
+        }
+        let mut guard = self.state.lock().map_err(|_| "session unavailable")?;
         let result = match name {
             "ecs_query" => guard.session.query(&parse(args)?)?,
             "ecs_apply_tx" => guard.session.edit(parse(args)?)?,
@@ -357,7 +396,12 @@ impl ServerHandler for Server {
         _: Option<PaginatedRequestParam>,
         _: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> {
-        std::future::ready(Ok(ListToolsResult::with_all_items(tools())))
+        let list = if self.blender.is_some() {
+            tools_with_blender()
+        } else {
+            tools()
+        };
+        std::future::ready(Ok(ListToolsResult::with_all_items(list)))
     }
     async fn call_tool(
         &self,

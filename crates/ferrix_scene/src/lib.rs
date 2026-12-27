@@ -1,8 +1,13 @@
 //! Shared authoring schema. No window or graphics device is required.
 pub mod hud;
+pub mod markers;
 pub mod net;
 pub mod prefab;
 use ferrix_core::prelude::{SceneRegistry, Vec3};
+pub use markers::{
+    AudioMarker, ColliderShape, CollisionProxy, LightClass, NavMarker, NavMarkerKind, PackId,
+    QualityTier, SpawnPoint, TimelineState, TriggerVolume, is_non_visual_marker,
+};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -225,6 +230,7 @@ pub fn registry() -> Result<SceneRegistry, String> {
     ferrix_physics::register(&mut registry)?;
     ferrix_audio::register(&mut registry)?;
     ferrix_terrain::register(&mut registry)?;
+    markers::register(&mut registry)?;
     registry
         .register::<Velocity>("sandbox.velocity")
         .map_err(|e| e.to_string())?;

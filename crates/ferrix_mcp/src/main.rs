@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     error::Error,
-    io::Read,
+    io::{IsTerminal, Read},
     path::{Path, PathBuf},
 };
 
@@ -14,12 +14,16 @@ struct Request {
     arguments: Value,
 }
 
-fn batch(root: &Path, scene: Option<&Path>) -> Result<(), Box<dyn Error>> {
+fn batch(
+    root: &Path,
+    scene: Option<&Path>,
+    blender: Option<ferrix_mcp::blender_bridge::BlenderBridgeConfig>,
+) -> Result<(), Box<dyn Error>> {
     let requests: Vec<Request> = serde_json::from_reader(std::io::stdin().lock())?;
     if requests.is_empty() {
         return Err("expected a nonempty JSON array of requests".into());
     }
-    let server = ferrix_mcp::Server::open_scene(root, scene)?;
+    let server = ferrix_mcp::Server::open_scene_with_blender(root, scene, blender)?;
     let mut out = Vec::new();
     let count = requests.len();
     for (i, r) in requests.into_iter().enumerate() {
@@ -101,45 +105,79 @@ fn play_test(
         Some(p) => root.join(p),
         None => ferrix_mcp::resolve_default_scene(root),
     };
-    let mut raw = String::new();
-    std::io::stdin().read_to_string(&mut raw)?;
-    let script: ferrix_mcp::PlayTestScript = if raw.trim().is_empty() {
+    let stdin = std::io::stdin();
+    let script: ferrix_mcp::PlayTestScript = if stdin.is_terminal() {
         ferrix_mcp::PlayTestScript::default()
     } else {
-        serde_json::from_str(&raw)?
+        let mut raw = String::new();
+        stdin.lock().read_to_string(&mut raw)?;
+        if raw.trim().is_empty() {
+            ferrix_mcp::PlayTestScript::default()
+        } else {
+            serde_json::from_str(&raw)?
+        }
     };
     let report = ferrix_mcp::run_play_test(&scene_path, &script, pov_out)?;
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
 
+fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        args.remove(i);
+        true
+    } else {
+        false
+    }
+}
+
+fn take_value(args: &mut Vec<String>, flag: &str) -> Result<Option<String>, Box<dyn Error>> {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        args.remove(i);
+        if i >= args.len() {
+            return Err(format!("missing value for {flag}").into());
+        }
+        Ok(Some(args.remove(i)))
+    } else {
+        Ok(None)
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let root = if args.is_empty() {
-        std::env::current_dir()?
-    } else {
+    let root = if args.first().is_some_and(|a| !a.starts_with("--")) {
         PathBuf::from(args.remove(0))
-    };
-
-    // Extract optional `--scene <path>` anywhere in remaining args.
-    let scene: Option<PathBuf> = if let Some(i) = args.iter().position(|a| a == "--scene") {
-        args.remove(i);
-        if i >= args.len() {
-            return Err("missing value for --scene".into());
-        }
-        Some(PathBuf::from(args.remove(i)))
     } else {
-        None
+        std::env::current_dir()?
     };
 
-    // Extract optional `--pov <path>` for `--play-test`.
-    let pov: Option<PathBuf> = if let Some(i) = args.iter().position(|a| a == "--pov") {
-        args.remove(i);
-        if i >= args.len() {
-            return Err("missing value for --pov".into());
-        }
-        Some(PathBuf::from(args.remove(i)))
+    let scene = take_value(&mut args, "--scene")?.map(PathBuf::from);
+    let pov = take_value(&mut args, "--pov")?.map(PathBuf::from);
+    let with_blender = take_flag(&mut args, "--with-blender");
+    let blender_headless = take_flag(&mut args, "--blender-headless");
+    let blender_save = take_flag(&mut args, "--blender-save");
+    let blender_blend = take_value(&mut args, "--blender-blend")?.map(PathBuf::from);
+
+    let blender_cfg = if with_blender || blender_headless || blender_save || blender_blend.is_some()
+    {
+        let blend_path = match blender_blend {
+            Some(p) if p.is_absolute() => Some(p),
+            Some(p) if p.exists() && !root.join(&p).exists() => {
+                Some(std::env::current_dir()?.join(p))
+            }
+            Some(p) => Some(root.join(p)),
+            None => None,
+        };
+        Some(ferrix_mcp::blender_bridge::BlenderBridgeConfig {
+            session_path: None,
+            blend_path,
+            headless: blender_headless,
+            save_blend: blender_save,
+            blender_bin: None,
+            addon_parent_dir: None,
+            project_root: Some(root.clone()),
+        })
     } else {
         None
     };
@@ -167,16 +205,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some("--validate") => {
             return validate(&root, scene.as_deref());
         }
-        Some("--batch") => return batch(&root, scene.as_deref()),
+        Some("--batch") => return batch(&root, scene.as_deref(), blender_cfg),
         Some("--play-test") => return play_test(&root, scene.as_deref(), pov.as_deref()),
         Some("--tools") => {
-            println!("{}", serde_json::to_string(&ferrix_mcp::tools())?);
+            let list = if blender_cfg.is_some() {
+                ferrix_mcp::tools_with_blender()
+            } else {
+                ferrix_mcp::tools()
+            };
+            println!("{}", serde_json::to_string(&list)?);
             return Ok(());
         }
         Some(_) => return Err("unknown mode".into()),
         None => {}
     }
-    ferrix_mcp::Server::open_scene(&root, scene.as_deref())?
+    ferrix_mcp::Server::open_scene_with_blender(&root, scene.as_deref(), blender_cfg)?
         .serve(rmcp::transport::stdio())
         .await?
         .waiting()

@@ -1,0 +1,19 @@
+schema_version = "1.0.0"
+
+id = "ferrix_blender"
+version = "0.1.0"
+name = "Ferrix MCP"
+tagline = "Localhost MCP bridge and scene exporter for Ferrix Engine"
+maintainer = "Naberus Games"
+type = "add-on"
+
+blender_version_min = "5.0.0"
+
+license = [
+  "SPDX:MIT",
+  "SPDX:Apache-2.0",
+]
+
+[permissions]
+network = "Listens on loopback 127.0.0.1 for authenticated local Ferrix MCP tool calls"
+files = "Reads and writes ~/.ferrix-blender/session.json and exports GLB and RON scene files into project folders"

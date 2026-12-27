@@ -110,20 +110,30 @@ ferrix play-test --project MyGame --script play.json --pov pov.png
 
 ### Blender 5.0 Spatial Authoring (`tools/blender`)
 
-Use Blender 5.0 as the primary 3D modeling, rigging, and level-layout tool:
+Use Blender 5.0+ as the primary 3D modeling, rigging, and multi-collection level-layout tool (pure Rust + Python — zero Node.js required):
 
 ```sh
-# Check Blender add-on installation status
-ferrix blender status
+# Check Blender 5.0+ executable, manifest version, add-on install, and live MCP socket
+ferrix blender doctor --json
 
-# Package the Blender 5.0 MCP add-on into target/ferrix_blender.zip
+# Auto-detect Blender 5.0+ add-ons directory and install ferrix_blender
+ferrix blender install
+
+# Run a single Blender MCP tool (live TCP if active, or headless fallback)
+ferrix blender exec --blend assets/levels/barn.blend --tool blender_scene --args '{}'
+
+# Incremental multi-collection .blend -> assets/levels/<scene>/*.glb + scenes/<scene>.ron export
+# (registers SHA-256 hashes in assets.lock and preserves scenes/<scene>.overrides.ron)
+ferrix blender export --project MyGame --changed --json
+
+# Package the Blender 5.0 Extensions archive into target/ferrix_blender.zip
 python3 -B tools/blender/package.py
 
 # Live-cook and preview a .blend asset in the standalone renderer
 cargo run --release --locked -p cube --features blend -- --watch-blend assets/hero.blend
 ```
 
-See [blender-addon-spec.md](blender-addon-spec.md) and [verification.md](verification.md#m35-blender-mcp-add-on) for full Blender 5.0 MCP setup and live-reload workflows.
+See [blender-addon-spec.md](blender-addon-spec.md) and [verification.md](verification.md#m35-blender-mcp-add-on) for full Blender 5.0 MCP setup, multi-collection export routing, and live-reload workflows.
 
 ---
 
@@ -175,13 +185,16 @@ JSON
 
 ### Persistent MCP Server (for AI Agents)
 
-Start the stdio MCP server for any MCP-compatible client (inspect all 18 JSON schemas with `ferrix tools`):
+Start the stdio MCP server for any MCP-compatible client (inspect JSON schemas with `ferrix tools` or `ferrix tools --with-blender`):
 
 ```sh
 ferrix mcp --project MyGame
+ferrix mcp --project MyGame --with-blender
 ```
 
-Exposed MCP tools include: `ecs_query`, `ecs_apply_tx`, `scene_diff_sync`, `viewport_inspect`, `playtest_step`, `ui_apply_tx`, `hud_apply_tx`, `prefab_tool`, `mesh_create`, `game_play`, `anim_edit`, `material_create`, `plugin_run`, `terrain_create`, `sculpt_mesh`, `rig_mesh`, and `ik_animate`.
+Passing `--with-blender` exposes all `blender_*` tools alongside Ferrix's native ECS/scene/HUD tools via the pure-Rust bridge (connecting to an active Blender 5.0 TCP session or automatically falling back to headless `blender --background`; optional flags: `--blender-blend <path>`, `--blender-headless`, `--blender-save`).
+
+Exposed native MCP tools include: `ecs_query`, `ecs_apply_tx`, `scene_diff_sync`, `viewport_inspect`, `playtest_step`, `ui_apply_tx`, `hud_apply_tx`, `prefab_tool`, `mesh_create`, `game_play`, `anim_edit`, `material_create`, `plugin_run`, `terrain_create`, `sculpt_mesh`, `rig_mesh`, and `ik_animate`.
 
 ---
 

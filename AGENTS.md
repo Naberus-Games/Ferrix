@@ -64,7 +64,8 @@ run directly from the CLI and MCP server.
   the local translation and diff. Add `--save` to persist an intended edit.
   Query again to verify. Avoid overlapping writers.
 - Pipe a JSON request array into `ferrix scene batch --project DIR` for one
-  session or use `ferrix mcp --project DIR` for persistent stdio. Use
+  session or use `ferrix mcp --project DIR [--with-blender]` for persistent stdio
+  (with pure-Rust live Blender 5.0 TCP + automatic headless batch fallback). Use
   `ecs_apply_tx` with the queried revision. Put explicit `scene_diff_sync`
   save last. Each new process starts at revision zero. A dry run expires on
   exit. The visible preview reads disk and cannot see an unsaved MCP world.
@@ -74,7 +75,8 @@ run directly from the CLI and MCP server.
   legacy GPUI views `open editor|ui|code|assets|timeline` were retired in Phase 1).
   For static visual checks use `ferrix scene render --project DIR --out FILE.png [--focus ID]`;
   for headless 120 Hz gameplay assertions use `ferrix play-test --project DIR`;
-  and for interactive 3D spatial/level authoring use Blender 5.0 (`tools/blender`).
+  and for interactive 3D spatial/level authoring use Blender 5.0 (`tools/blender`)
+  together with `ferrix blender doctor|install|exec|export`.
 - Use `hud query --project DIR` for the runtime HUD, `hud edit --project DIR [--save]`
   for individual widget transactions (`add`/`update`/`remove`), or `hud apply --project DIR`
   for full-tree replacement (with `--save` syncing both RON and JSON).
@@ -112,7 +114,7 @@ run directly from the CLI and MCP server.
 | --- | --- | --- |
 | [Godot command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) | Standalone installable CLI (`ferrix install` / `ferrix doctor --targets`), reusable `.ferrix/export.ron` presets, deterministic release packaging (`ferrix package`/`release` generating Homebrew/winget/Debian manifests, dry-run signing plans, and cross-target matrix probes), project creation, multi-scene `--scene` entry points, scene/prefab/mesh/HUD transactions, script syntax and HUD checks, headless 120 Hz `play-test` assertions, host builds and windowed Play Mode | Signed live release distribution channels (Homebrew tap, winget PR, APT repo) and real cross-compiled target artifacts |
 | [Unreal BuildCookRun](https://dev.epicgames.com/documentation/en-us/unreal-engine/build-operations-cooking-packaging-deploying-and-running-projects-in-unreal-engine) | Asset locks, sparse sync, meshlet cooking, content-addressed incremental dependency cook cache (`ferrix_storage::cook_cache`, `ferrix cook` + integrated into `export_project`), host runtime compilation and deterministic package manifests | Target SDK builds, live signing/notarization, deployment and on-device test reports. Mobile bundle layouts alone do not verify mobile execution |
-| Automated authoring | Shared `ferrix_scene` CLI and MCP schema, full-scene PBR + GLB + HUD offscreen capture (`ferrix scene render`), headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, digital sculpting + dyntopo + Surface Nets voxel remesh (`sculpt_mesh`), skeletal rigging + heat-diffusion auto-weight + weight painting (`rig_mesh`), Two-Bone/FABRIK IK + Bézier sequencer + animated skinned `.glb` baking (`ik_animate`), keyframe animation curve editing (`anim_edit`), reusable Bézier easing presets (`ferrix_anim::curves`), multi-texture & tangent-space normal-map PBR material graphs (`ferrix_bmesh::material`, `SceneRenderer` TBN perturbation, `material_create`), multi-object `.ron` `ferrix.material` slot binding, sandboxed Wasm plugin execution (`plugin_run`), and Blender 5.0 MCP authoring (`tools/blender`) | Live multi-texture hot-reload from disk asset edits in `SceneRenderer`, feature-gated `ferrix_ui` `dev-overlay`, and expanded Blender 5.0 multi-timeline exporter |
+| Automated authoring | Shared `ferrix_scene` CLI and MCP schema (including `ferrix.timeline`/`pack`/`quality_tier`/`light_class`/marker codecs), pure-Rust `ferrix mcp --with-blender` (live TCP + headless Blender 5.0 batch fallback), `ferrix blender doctor\|install\|exec\|export` with incremental `.blend` -> multi-collection `.glb` + `.ron` cooking & `AssetLock` registration, full-scene PBR + GLB + HUD offscreen capture (`ferrix scene render`), headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, digital sculpting + dyntopo + Surface Nets voxel remesh (`sculpt_mesh`), skeletal rigging + heat-diffusion auto-weight + weight painting (`rig_mesh`), Two-Bone/FABRIK IK + Bézier sequencer + animated skinned `.glb` baking (`ik_animate`), keyframe animation curve editing (`anim_edit`), reusable Bézier easing presets (`ferrix_anim::curves`), multi-texture & tangent-space normal-map PBR material graphs (`ferrix_bmesh::material`, `SceneRenderer` TBN perturbation, `material_create`), multi-object `.ron` `ferrix.material` slot binding, and sandboxed Wasm plugin execution (`plugin_run`) | Live multi-texture hot-reload from disk asset edits in `SceneRenderer`, feature-gated `ferrix_ui` `dev-overlay`, and Blender 5.0 N-Sidebar panels + 25+ expanded authoring tools (Phases 3–4) |
 | Runtime coverage | PBR, shadows, physics, audio, navigation, animation, scripts, input, HUD with localization (`ferrix_ui::l10n`) & WCAG 2.1 accessibility/high-contrast/UI-scale/keyboard-focus (`ferrix_ui::a11y`), procedural heightfield terrain (`ferrix_terrain`) + streaming terrain GPU paging (`TerrainPager` + `TerrainGpuPager`), headless `ferrix_net` multiplayer replication (`ferrix.net` scene codec, delta snapshots, spatial interest, prediction/rollback, deterministic loopback), cross-platform upscaler adapter layer (`ferrix_render::upscale::backends`: MetalFX/DLSS/FSR/portable probing & fallback chains, Halton jitter, quality presets), opt-in macOS MetalFX spatial/temporal upscaling (`cube --features metalfx --metalfx`), and recorded Apple M5 Pro Metal release benchmark evidence (`docs/benchmarks.md`, `tools/bench_evidence.py`) | Real network socket/QUIC/relay transport, live Windows/Linux DLSS & FSR hardware runs and benchmarks, and cross-platform/mobile thermal performance evidence |
 
 Distinguish the sandbox's 60 Hz velocity step and cube-only PNG from the
@@ -198,19 +200,32 @@ and update this table when the implementation and tests land.
   controls independently, including unaffected pixels. Check portrait resize
   and five-pass profiling with `--refit --upscale` on supported devices.
 
-- M3.4 adds the opt-in cube `blend` feature. Keep file watching, Blender
-  export, validation, meshlet packing and replacement uploads off the frame
-  loop. Preserve the previous model and cache on failed or superseded saves.
+- M3.4 adds the opt-in cube `blend` feature and the multi-collection Blender
+  exporter (`tools/export_glb.py`). Keep file watching, Blender export,
+  validation, meshlet packing and replacement uploads off the frame loop.
+  Preserve the previous model and cache on failed or superseded saves.
+  `tools/export_glb.py` supports both legacy positional single-GLB export (for
+  `cube --features blend`) and multi-collection `--project` scene export
+  (invoked via `ferrix blender export --project DIR [--changed] [--save-ids]`),
+  preserving full PBR materials, tangents, skins, morphs, shared-mesh
+  instancing, persistent `SceneId`s, `assets.lock` SHA-256 registration, and
+  untouched `scenes/<scene>.overrides.ron` files with orphan-ID warnings.
   Run cube tests and Clippy with `--features blend`, plus
-  `python3 -B tools/test_bundle_assets.py`. On Blender hosts, test a live
-  save, failure recovery and resize. Keep raw Blender projects out of bundles.
+  `python3 -B tools/test_bundle_assets.py` and `python3 -B tools/test_export_glb.py`.
+  Keep raw Blender projects out of bundles.
 
-- M3.5 adds the optional Blender MCP add-on under `tools/blender`. Keep
-  the listener opt-in, loopback-only and session-authenticated. Run bpy on
-  the main thread. Regenerate `tools.json` with `schema.py` when changing
-  tools. Use `python3 -B tools/blender/smoke.py` and its `--window` variant
-  with Blender 5 and the Node dependencies installed. Keep the add-on and
-  Node packages out of runtime builds and asset bundles.
+- M3.5 adds the pure-Rust Blender 5.0 MCP bridge (`crates/ferrix_mcp/src/blender_bridge.rs`),
+  CLI toolchain commands (`ferrix blender doctor|install|exec|export`,
+  `ferrix mcp --project DIR --with-blender`), and the Blender 5.0 Extensions
+  add-on under `tools/blender/ferrix_blender` (with `blender_manifest.toml`,
+  zero Node.js dependencies). Keep the Blender listener opt-in, loopback-only
+  and session-authenticated (64-hex token, 512 KiB req / 1 MiB resp caps), with
+  automatic headless `blender --background` fallback when no GUI session is
+  active. Run bpy on the main thread. Regenerate `tools.json` with `schema.py`
+  when changing tools. Verify with `python3 -B tools/test_export_glb.py`,
+  `python3 -B tools/blender/package.py`, `cargo test -p ferrix_cli -p ferrix_mcp --locked`,
+  and `python3 -B tools/blender/smoke.py` (with Blender 5.0+ installed). Keep
+  the add-on out of runtime builds and asset bundles.
 
 - M4.1 adds the project-local `ferrix_mcp` stdio server. Reserve stdout for
   MCP, keep the bridge out of game dependencies and use stable scene IDs.
