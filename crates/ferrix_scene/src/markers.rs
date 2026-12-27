@@ -6,6 +6,7 @@
 //! navigation markers round-trip deterministically through `.ron` scenes.
 
 use ferrix_core::prelude::{Entity, SceneRegistry, World};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const TIMELINE_KEY: &str = "ferrix.timeline";
@@ -20,7 +21,18 @@ pub const NAV_MARKER_KEY: &str = "ferrix.nav_marker";
 
 /// Narrative timeline layer visibility (`"ferrix.timeline"`).
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 pub enum TimelineState {
     #[default]
@@ -31,9 +43,82 @@ pub enum TimelineState {
     DoubleExposure,
 }
 
+impl TimelineState {
+    /// All timeline layers in canonical display order.
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Past,
+        Self::Present,
+        Self::Ash,
+        Self::DoubleExposure,
+    ];
+
+    /// Parse a timeline layer name case-insensitively (`all`, `past`, `present`,
+    /// `ash`, `double_exposure`, `doubleexposure`, `double-exposure`, or `bleed`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "past" => Some(Self::Past),
+            "present" => Some(Self::Present),
+            "ash" => Some(Self::Ash),
+            "double_exposure" | "doubleexposure" | "double-exposure" | "double exposure"
+            | "bleed" => Some(Self::DoubleExposure),
+            _ => None,
+        }
+    }
+
+    /// Canonical display label for CLI, overlay, and HUD readouts.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Past => "Past",
+            Self::Present => "Present",
+            Self::Ash => "Ash",
+            Self::DoubleExposure => "DoubleExposure",
+        }
+    }
+
+    /// Returns `true` when an entity tagged with `self` should be visible/active
+    /// under the currently active `TimelineState`.
+    ///
+    /// - `All` entities are always visible.
+    /// - When `active` is `All`, every entity is visible.
+    /// - When `active` is `DoubleExposure`, `All`, `Past`, `Present`, and
+    ///   `DoubleExposure` entities are visible (excluding `Ash`).
+    /// - Otherwise, only exact matches (`self == active`) are visible.
+    #[must_use]
+    pub const fn is_visible_in(self, active: Self) -> bool {
+        matches!(
+            (self, active),
+            (Self::All, _)
+                | (_, Self::All)
+                | (
+                    Self::Past | Self::Present | Self::DoubleExposure,
+                    Self::DoubleExposure
+                )
+                | (Self::Past, Self::Past)
+                | (Self::Present, Self::Present)
+                | (Self::Ash, Self::Ash)
+        )
+    }
+}
+
 /// Episodic asset pack assignment (`"ferrix.pack"`).
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 pub enum PackId {
     #[default]
@@ -48,7 +133,18 @@ pub enum PackId {
 
 /// Rendering quality tier filter (`"ferrix.quality_tier"`).
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 pub enum QualityTier {
     #[default]
@@ -59,7 +155,18 @@ pub enum QualityTier {
 
 /// Gameplay light classification (`"ferrix.light_class"`).
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 pub enum LightClass {
     #[default]
@@ -68,7 +175,7 @@ pub enum LightClass {
 }
 
 /// Non-rendered gameplay/scare trigger volume (`"ferrix.trigger"`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct TriggerVolume {
     pub id: String,
@@ -91,7 +198,7 @@ impl Default for TriggerVolume {
 }
 
 /// Non-rendered spatial audio and voice-mimicry marker (`"ferrix.audio_marker"`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct AudioMarker {
     pub id: String,
@@ -102,6 +209,9 @@ pub struct AudioMarker {
     pub occlusion_weight: f32,
     pub timeline: TimelineState,
 }
+
+/// Alias matching the Phase 3 roadmap name for spatial audio markers.
+pub type AudioEmitter = AudioMarker;
 
 impl Default for AudioMarker {
     fn default() -> Self {
@@ -119,7 +229,18 @@ impl Default for AudioMarker {
 
 /// Collision proxy geometry shape (`"ferrix.collider"`).
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 pub enum ColliderShape {
     #[default]
@@ -130,14 +251,14 @@ pub enum ColliderShape {
 }
 
 /// Non-rendered collision proxy marker (`"ferrix.collider"`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct CollisionProxy {
     pub shape: ColliderShape,
 }
 
 /// Non-rendered player or NPC spawn marker (`"ferrix.spawn"`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct SpawnPoint {
     pub id: String,
@@ -157,7 +278,18 @@ impl Default for SpawnPoint {
 
 /// Navigation mesh marker classification (`"ferrix.nav_marker"`).
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 pub enum NavMarkerKind {
     #[default]
@@ -166,7 +298,7 @@ pub enum NavMarkerKind {
 }
 
 /// Non-rendered navigation surface/obstacle tag (`"ferrix.nav_marker"`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct NavMarker {
     pub kind: NavMarkerKind,
@@ -453,5 +585,84 @@ mod tests {
         );
         assert_eq!(world.get::<SpawnPoint>(e12), Some(&SpawnPoint::default()));
         assert_eq!(world.get::<NavMarker>(e12), Some(&NavMarker::default()));
+    }
+
+    #[test]
+    fn timeline_state_parse_label_and_visibility_matrix() {
+        assert_eq!(
+            TimelineState::ALL,
+            [
+                TimelineState::All,
+                TimelineState::Past,
+                TimelineState::Present,
+                TimelineState::Ash,
+                TimelineState::DoubleExposure,
+            ]
+        );
+        for state in TimelineState::ALL {
+            assert_eq!(TimelineState::parse(state.label()), Some(state));
+        }
+        assert_eq!(TimelineState::parse("  PAST "), Some(TimelineState::Past));
+        assert_eq!(
+            TimelineState::parse("double_exposure"),
+            Some(TimelineState::DoubleExposure)
+        );
+        assert_eq!(
+            TimelineState::parse("DoubleExposure"),
+            Some(TimelineState::DoubleExposure)
+        );
+        assert_eq!(
+            TimelineState::parse("BLEED"),
+            Some(TimelineState::DoubleExposure)
+        );
+        assert_eq!(TimelineState::parse("future"), None);
+
+        // Full 5x5 visibility truth table.
+        for entity_tl in TimelineState::ALL {
+            assert!(entity_tl.is_visible_in(TimelineState::All));
+            assert!(TimelineState::All.is_visible_in(entity_tl));
+        }
+        assert!(TimelineState::Past.is_visible_in(TimelineState::Past));
+        assert!(!TimelineState::Present.is_visible_in(TimelineState::Past));
+        assert!(!TimelineState::Ash.is_visible_in(TimelineState::Past));
+        assert!(!TimelineState::DoubleExposure.is_visible_in(TimelineState::Past));
+
+        assert!(!TimelineState::Past.is_visible_in(TimelineState::Present));
+        assert!(TimelineState::Present.is_visible_in(TimelineState::Present));
+        assert!(!TimelineState::Ash.is_visible_in(TimelineState::Present));
+        assert!(!TimelineState::DoubleExposure.is_visible_in(TimelineState::Present));
+
+        assert!(!TimelineState::Past.is_visible_in(TimelineState::Ash));
+        assert!(!TimelineState::Present.is_visible_in(TimelineState::Ash));
+        assert!(TimelineState::Ash.is_visible_in(TimelineState::Ash));
+        assert!(!TimelineState::DoubleExposure.is_visible_in(TimelineState::Ash));
+
+        assert!(TimelineState::All.is_visible_in(TimelineState::DoubleExposure));
+        assert!(TimelineState::Past.is_visible_in(TimelineState::DoubleExposure));
+        assert!(TimelineState::Present.is_visible_in(TimelineState::DoubleExposure));
+        assert!(TimelineState::DoubleExposure.is_visible_in(TimelineState::DoubleExposure));
+        assert!(!TimelineState::Ash.is_visible_in(TimelineState::DoubleExposure));
+    }
+
+    #[test]
+    fn marker_types_derive_json_schema_and_audio_emitter_alias() {
+        let emitter: AudioEmitter = AudioMarker::default();
+        assert_eq!(emitter, AudioMarker::default());
+
+        let assert_schema = |schema: schemars::Schema| {
+            let val = schema.to_value();
+            assert!(val.is_object(), "expected schema object: {val}");
+        };
+        assert_schema(schemars::schema_for!(TimelineState));
+        assert_schema(schemars::schema_for!(PackId));
+        assert_schema(schemars::schema_for!(QualityTier));
+        assert_schema(schemars::schema_for!(LightClass));
+        assert_schema(schemars::schema_for!(TriggerVolume));
+        assert_schema(schemars::schema_for!(AudioMarker));
+        assert_schema(schemars::schema_for!(ColliderShape));
+        assert_schema(schemars::schema_for!(CollisionProxy));
+        assert_schema(schemars::schema_for!(SpawnPoint));
+        assert_schema(schemars::schema_for!(NavMarkerKind));
+        assert_schema(schemars::schema_for!(NavMarker));
     }
 }

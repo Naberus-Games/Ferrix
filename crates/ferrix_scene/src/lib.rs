@@ -2,11 +2,22 @@
 pub mod hud;
 pub mod markers;
 pub mod net;
+pub mod overrides;
 pub mod prefab;
+pub mod schemas;
 use ferrix_core::prelude::{SceneRegistry, Vec3};
 pub use markers::{
-    AudioMarker, ColliderShape, CollisionProxy, LightClass, NavMarker, NavMarkerKind, PackId,
-    QualityTier, SpawnPoint, TimelineState, TriggerVolume, is_non_visual_marker,
+    AudioEmitter, AudioMarker, ColliderShape, CollisionProxy, LightClass, NavMarker, NavMarkerKind,
+    PackId, QualityTier, SpawnPoint, TimelineState, TriggerVolume, is_non_visual_marker,
+};
+pub use overrides::{
+    EntityOverride, EnvironmentOverrides, SceneOverrides, apply_overrides,
+    load_world_with_overrides, overrides_path_for_scene,
+};
+use schemars::JsonSchema;
+pub use schemas::{
+    SCHEMA_FILES, SaveFileSchema, TestFlags, generate_all_schemas, load_test_flags,
+    write_all_schemas,
 };
 use std::{
     collections::BTreeMap,
@@ -15,7 +26,9 @@ use std::{
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Velocity(pub Vec3);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
 pub enum MeshShape {
     #[default]
     Box,
@@ -48,7 +61,7 @@ impl MeshShape {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
 pub struct Visual {
     pub shape: MeshShape,
     pub color: [f32; 3],
@@ -67,7 +80,7 @@ impl Default for Visual {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
 pub struct PointLight {
     pub color: [f32; 3],
     pub intensity: f32,
@@ -84,7 +97,9 @@ impl Default for PointLight {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
 pub enum ScriptKind {
     #[default]
     Spin,
@@ -118,7 +133,7 @@ impl ScriptKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
 pub struct Script {
     pub kind: ScriptKind,
     pub speed: f32,
@@ -141,7 +156,9 @@ impl Default for Script {
 ///
 /// Slot `0` (`primary`) drives the entity's default surface shader, while optional
 /// indexed overrides in `slots` target multi-part meshes (`1`, `2`, …).
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
 pub struct MaterialSlots {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary: Option<String>,

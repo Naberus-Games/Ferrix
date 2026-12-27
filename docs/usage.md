@@ -61,17 +61,21 @@ ferrix new MyGame --template starter
 Project layout:
 - `.ferrix/project.ron` — project metadata, pinned engine version, and default entry scene (`scenes/main.ron`)
 - `scenes/main.ron` — deterministic RON scene document (legacy `.ferrix/sandbox.ron` is also supported)
+- `scenes/main.overrides.ron` — optional deterministic sidecar overrides keyed by stable `SceneId` (layers live engine lighting, fog, exposure, transform, and audio tuning on top of Blender-owned `.ron` scenes without mutating them)
 - `.ferrix/hud.ron` (+ `.ferrix/hud.json`) — declarative flexbox runtime HUD
 - `.ferrix/export.ron` — reusable export presets
 - `assets/` — `.glb` meshes, textures, `assets/materials/*.mat.ron` + `.wgsl` shaders
 - `prefabs/` — reusable entity hierarchy `.ron` prefabs
 - `scripts/` — Godot-style `.fx` Rhai scripts
 
-### Validate, Play & Headlessly Play-Test
+### Validate, Export Schemas, Play & Headlessly Play-Test
 
 ```sh
 # Validate scene, hierarchy, HUD RON/JSON, and .fx script syntax
 ferrix check --project MyGame
+
+# Emit JSON Schema 2020-12 files directly from Rust ferrix_scene types
+ferrix schema --out schemas/
 
 # Launch windowed 120 Hz Play Mode
 ferrix play --project MyGame --mute
@@ -88,13 +92,30 @@ Pass `--scene path/to/level.ron` to any scene/play command to target a non-defau
 
 Ferrix pairs direct 120 Hz runtime preview and headless verification with **Blender 5.0** spatial authoring:
 
-### Windowed Play Mode (`ferrix play` / `ferrix open scene`)
+### Windowed Play Mode & Feature-Gated `dev-overlay` (`ferrix play` / `ferrix open scene`)
 
 ```sh
-# Launch windowed 120 Hz Play Mode with live disk hot-reload for scenes, HUD, and .fx scripts
+# Launch windowed 120 Hz Play Mode with live disk hot-reload for scenes, overrides, assets, HUD, and .fx scripts
 ferrix play       --project MyGame --mute
 ferrix open scene --project MyGame --scene scenes/main.ron --upscale --mute
+
+# Launch a specific timeline state, spawn point, test flags RON file, and opt-in runtime debug overlay
+ferrix play --project MyGame \
+  --scene scenes/wilson_barn.ron \
+  --state past \
+  --spawn barn_door \
+  --flags data/saves/test_ep02.ron \
+  --dev-overlay
 ```
+
+Supported Play Mode options:
+- `--state <all|past|present|ash|double_exposure>` — start directly in a specific `TimelineState` (validated before launch).
+- `--spawn <spawn_id>` — teleport the player to a named `SpawnPoint` or matching entity name on boot.
+- `--flags <path.ron>` — load a test-flags RON file (resolved relative to the project root or current working directory) for rapid episode/state iteration.
+- `--dev-overlay` — enable the lightweight runtime debug overlay (`ferrix_ui::dev_overlay` + `horror_kit` `--features dev-overlay`), providing live hot-reload (`.glb`, `.mat.ron`/`.wgsl`, `.ron`/`.overrides.ron`, `.fx`, `.ogg`/`.opus`/`.wav`), freecam + **Drop Player Here**, spawn & timeline switcher, FPS/1% low/frame-time telemetry, toggleable 3D spatial wireframes (triggers, collision proxies, NavMesh, spatial audio spheres, and cyan `ColdLight` vs. amber `FlameAsh` light radius rings), and live environment/entity sliders with one-click atomic **Save to `.overrides.ron`** (preserving Blender-owned base `.ron` scenes). Toggle visibility in-window with `F1` or `` ` ``.
+- `--capture-out <file.png>` — save a post-HUD PNG frame (especially useful with `--smoke-test` for automated visual verification).
+
+> **Zero release bloat:** `ferrix_ui`'s `dev-overlay` is strictly feature-gated (`#[cfg(feature = "dev-overlay")]`) with zero `gpui` or `egui` dependencies and is completely stripped from default and `--no-default-features` release builds.
 
 `ferrix open scene` launches the same lightweight `horror_kit` Play Mode runtime (the legacy GPUI desktop editor views were retired in Phase 1).
 
@@ -140,6 +161,18 @@ See [blender-addon-spec.md](blender-addon-spec.md) and [verification.md](verific
 ## 4. CLI & AI-Native MCP Authoring
 
 Every scene, HUD, prefab, mesh, animation, material, terrain, sculpt, rig, IK, and plugin operation works headlessly with stable `SceneId`s, atomic validation, dry runs, and machine-readable JSON output.
+
+### JSON Schema 2020-12 Export & Sidecar Overrides (`ferrix schema`)
+
+Export Draft 2020-12 JSON Schemas directly from `ferrix_scene` Rust types so IDEs, validators, and agents can check `.ron`/JSON documents against the exact engine codecs:
+
+```sh
+# Writes scene.schema.json, overrides.schema.json, hud.schema.json,
+# material.schema.json, save.schema.json, and manifest.schema.json
+ferrix schema --out schemas/
+```
+
+Runtime tuning edits (fog color/density, exposure, spotlight cones, per-entity transform/material/light/audio/timeline overrides) live in a deterministic `scenes/<level>.overrides.ron` sidecar keyed by stable `SceneId`, layered automatically over `scenes/<level>.ron` without overwriting Blender exports.
 
 ### Quick Scene & HUD Commands
 

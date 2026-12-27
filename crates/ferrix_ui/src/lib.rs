@@ -6,6 +6,8 @@
 //! directly onto the native-resolution display target after spatial or temporal upscaling.
 
 pub mod a11y;
+#[cfg(feature = "dev-overlay")]
+pub mod dev_overlay;
 pub mod l10n;
 mod layout;
 mod render;
