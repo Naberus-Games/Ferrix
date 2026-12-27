@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     # Core & Scene
     "crates/ferrix_core",
+    "crates/ferrix_platform",
     "crates/ferrix_scene",
     "crates/ferrix_storage",
     # Rendering, Terrain & UI
@@ -47,6 +48,7 @@ ferrix_input = { path = "crates/ferrix_input" }
 ferrix_nav = { path = "crates/ferrix_nav" }
 ferrix_net = { path = "crates/ferrix_net" }
 ferrix_physics = { path = "crates/ferrix_physics" }
+ferrix_platform = { path = "crates/ferrix_platform" }
 ferrix_plugin = { path = "crates/ferrix_plugin" }
 ferrix_render = { path = "crates/ferrix_render" }
 ferrix_scene = { path = "crates/ferrix_scene" }

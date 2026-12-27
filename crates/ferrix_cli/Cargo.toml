@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 serde_json = "1"
 ferrix_bmesh.workspace = true
+ferrix_platform.workspace = true
 ferrix_plugin.workspace = true
 ferrix_scene.workspace = true
 ferrix_storage.workspace = true

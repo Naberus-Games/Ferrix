@@ -5,6 +5,7 @@ pub mod blender_bridge;
 mod capture;
 mod state;
 mod tools_dcc;
+mod tools_depot;
 mod tools_ext;
 use authoring::{
     GamePlayReq, HudTx, MeshCreateReq, PlayHost, PrefabReq, execute_hud_tx, execute_mesh_create,
@@ -34,6 +35,9 @@ use std::{
 use tools_dcc::{
     IkAnimateReq, RigMeshReq, SculptMeshReq, execute_ik_animate, execute_rig_mesh,
     execute_sculpt_mesh,
+};
+use tools_depot::{
+    OverridePatchReq, ValidateDepotReq, execute_override_patch, execute_validate_depot,
 };
 use tools_ext::{
     AnimEditReq, MaterialReq, PluginRunReq, TerrainReq, execute_anim_edit, execute_material,
@@ -151,6 +155,14 @@ pub fn tools() -> Vec<Tool> {
         spec::<IkAnimateReq>(
             "ik_animate",
             "Inverse kinematics & non-linear animation sequencer: solve Two-Bone IK or FABRIK chains, author Bézier bone keyframes, inspect/retime entity dope sheets, and bake animated skinned .glb files.",
+        ),
+        spec::<ValidateDepotReq>(
+            "validate_depot",
+            "Run Phase 5 strict depot release validation gates (spoiler-leak, reference integrity, and cross-platform portability) against the project and active/specified scene.",
+        ),
+        spec::<OverridePatchReq>(
+            "override_patch",
+            "Atomically merge environment and per-SceneId tuning overrides into scenes/<level>.overrides.ron without mutating the base scene .ron file. Supports dry-run (save=false), entity removal, and orphan SceneId reporting.",
         ),
     ]
 }
@@ -302,6 +314,8 @@ impl Server {
             "sculpt_mesh" => execute_sculpt_mesh(&mut guard.session, parse(args)?)?,
             "rig_mesh" => execute_rig_mesh(&mut guard.session, parse(args)?)?,
             "ik_animate" => execute_ik_animate(&mut guard.session, parse(args)?)?,
+            "validate_depot" => execute_validate_depot(&guard.session, &parse(args)?)?,
+            "override_patch" => execute_override_patch(&guard.session, &parse(args)?)?,
             "game_play" => {
                 let root = guard.session.project_root().to_path_buf();
                 let default_scene = guard.session.scene_path().to_path_buf();

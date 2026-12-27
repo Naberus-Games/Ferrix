@@ -1052,6 +1052,7 @@ name = "ferrix_cli"
 version = "0.1.0"
 dependencies = [
  "ferrix_bmesh",
+ "ferrix_platform",
  "ferrix_plugin",
  "ferrix_scene",
  "ferrix_storage",
@@ -1099,6 +1100,7 @@ dependencies = [
  "ferrix_render",
  "ferrix_scene",
  "ferrix_script",
+ "ferrix_storage",
  "ferrix_terrain",
  "ferrix_ui",
  "glam 0.34.3",
@@ -1142,6 +1144,17 @@ dependencies = [
  "ferrix_core",
  "rapier3d",
  "serde",
+]
+
+[[package]]
+name = "ferrix_platform"
+version = "0.1.0"
+dependencies = [
+ "ron",
+ "serde",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1663,6 +1676,7 @@ dependencies = [
  "ferrix_input",
  "ferrix_nav",
  "ferrix_physics",
+ "ferrix_platform",
  "ferrix_render",
  "ferrix_scene",
  "ferrix_script",

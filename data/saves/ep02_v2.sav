@@ -1,0 +1,19 @@
+(
+  version: 2,
+  slot: "ep02_slot01",
+  active_scene: "scenes/river_crossing.ron",
+  active_timeline: "past",
+  flags: {
+    "ch1_completed": true,
+    "ep02_started": true,
+  },
+  counters: {
+    "batteries_collected": 4,
+    "notes_found": 7,
+  },
+  strings: {
+    "active_objective": "cross_covered_bridge",
+  },
+  unlocked_chapters: [],
+  deferred_achievements: [],
+)

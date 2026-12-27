@@ -3,14 +3,21 @@
 //! sparse asset pulling via `ferrix_storage`, GitHub CLI auth detection, and
 //! Blender AI MCP Add-on installation.
 
+pub mod audio_sync;
 pub mod auth;
 pub mod blender;
+pub mod depot;
 pub mod export;
 pub mod packaging;
 pub mod plugins;
 pub mod project;
 pub mod updater;
 
+pub use audio_sync::{
+    AudioSyncOptions, AudioSyncReport, AudioSyncTableSummary, DIALOGUE_TABLE_VERSION, DialogueLine,
+    DialogueTable, ParsedDialogueLine, measure_audio_duration_secs, parse_dialogue_script,
+    sync_audio_dialogue,
+};
 pub use auth::{AuthStatus, detect_gh_auth};
 pub use blender::{
     BlenderAddonStatus, BlenderDoctorReport, BlenderExecOptions, BlenderExportOptions,
@@ -21,6 +28,10 @@ pub use blender::{
     export_blender_project, install_blender_addon, install_blender_addon_auto,
     parse_blender_manifest_version, parse_blender_version, probe_blender_live_session,
     probe_blender_version, register_exported_glbs,
+};
+pub use depot::{
+    DEPOT_MANIFEST_VERSION, DepotManifest, DepotPackOptions, DepotPackReport, FindingSeverity,
+    StrictCheckReport, ValidationFinding, ValidationGate, pack_depot, validate_project_strict,
 };
 pub use export::{
     CustomExport, ExportError, ExportFileEntry, ExportManifest, ExportOptions, ExportPreset,

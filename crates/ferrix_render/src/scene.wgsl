@@ -11,8 +11,14 @@ struct FrameUniforms {
     spot_pos_range: vec4f,
     spot_dir_inner: vec4f,
     spot_color_intensity: vec4f,
+    // x = outer_cos, y = exposure, z = volumetric_scattering, w = reserved
     spot_outer_pad: vec4f,
+    // x = point_light_count, y = render_mode (0=Forward, 1=RtOnly, 2=FallbackBaked),
+    // z = hw_ray_query (0|1), w = irradiance_enabled (0|1)
     light_count: vec4u,
+    // Baked irradiance probe hemisphere samples around the active camera (xyz = linear RGB, w = blend).
+    probe_sky: vec4f,
+    probe_ground: vec4f,
     lights: array<Light, 8>,
     shadows: array<mat4x4f, 50>,
 }
@@ -22,10 +28,12 @@ struct ObjectUniforms {
     normal_matrix: mat4x4f,
     color_roughness: vec4f,
     emissive_flags: vec4f,
+    // xyz = trilinear-sampled baked irradiance at object position, w = blend weight
+    probe_irradiance: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
-@group(1) @binding(0) var<uniform> obj: ObjectUniforms;
+@group(1) @binding(0) var<storage, read> obj: ObjectUniforms;
 
 struct VertexIn {
     @location(0) position: vec3f,
@@ -242,10 +250,27 @@ fn fs_main(v: Varyings) -> @location(0) vec4f {
         }
     }
 
-    // Ambient + optional studio key sun (0.0 in dark indoor horror scenes).
+    // Ambient + unified render-mode indirect bounce + optional studio key sun.
     let key_dir = normalize(vec3f(-0.4, 0.85, 0.55));
     let hemi = 0.5 + 0.5 * n.y;
-    var lit = ao * albedo * frame.ambient_color.xyz * mix(0.45, 1.1, hemi);
+    var ambient_irradiance = frame.ambient_color.xyz * mix(0.45, 1.1, hemi);
+    let render_mode = frame.light_count.y;
+    if render_mode == 2u {
+        // FallbackBaked: combine hemisphere probe bounce with per-object trilinear probe sample.
+        let hemi_probe = mix(frame.probe_ground.xyz, frame.probe_sky.xyz, hemi);
+        if obj.probe_irradiance.w > 0.001 {
+            let baked = mix(hemi_probe, obj.probe_irradiance.xyz, 0.7);
+            ambient_irradiance = mix(ambient_irradiance, baked, clamp(obj.probe_irradiance.w, 0.0, 1.0));
+        } else if frame.probe_sky.w > 0.001 {
+            ambient_irradiance = mix(ambient_irradiance, hemi_probe, clamp(frame.probe_sky.w, 0.0, 1.0));
+        }
+    } else if render_mode == 1u {
+        // RtOnly: hardware ray-query readiness tracked in light_count.z; analytic hemisphere GI fallback.
+        let gi_bounce = mix(frame.fog_color_density.xyz * 0.45, frame.ambient_color.xyz * 1.15, hemi);
+        let bounce_weight = select(0.18, 0.28, frame.light_count.z > 0u);
+        ambient_irradiance = ambient_irradiance + gi_bounce * bounce_weight;
+    }
+    var lit = ao * albedo * ambient_irradiance;
     if sun_strength > 0.001 {
         lit = lit + eval_ggx(n, view_dir, key_dir, albedo, roughness, metallic)
             * vec3f(1.1, 1.15, 1.25) * sun_strength * visibility(0u, v.world_pos);
@@ -306,18 +331,55 @@ fn fs_main(v: Varyings) -> @location(0) vec4f {
         lit = lit + vec3f(0.25, 0.58, 1.0) * rim * 0.75;
     }
 
-    // Volumetric distance fog + subtle flashlight dust haze in dark scenes.
+    // Volumetric distance fog + subtle flashlight cone / fog in-scattering.
     let dist_cam = length(frame.camera_pos.xyz - v.world_pos);
     let fog_density = frame.fog_color_density.w;
     let fog_factor = clamp(1.0 - exp(-fog_density * dist_cam), 0.0, 1.0);
     var fog_col = frame.fog_color_density.xyz;
+    let ray_dir = normalize(v.world_pos - frame.camera_pos.xyz);
     if frame.spot_color_intensity.w > 0.001 && sun_strength < 0.5 {
-        let ray_dir = normalize(v.world_pos - frame.camera_pos.xyz);
         let align = max(dot(ray_dir, normalize(frame.spot_dir_inner.xyz)), 0.0);
         let dust_haze = pow(align, 14.0) * min(dist_cam * 0.055, 0.22) * frame.spot_color_intensity.w * 0.028;
         fog_col = fog_col + frame.spot_color_intensity.xyz * dust_haze;
     }
-    let fogged = mix(lit, fog_col, fog_factor);
+    var fogged = mix(lit, fog_col, fog_factor);
+
+    let vol_scatter = frame.spot_outer_pad.z;
+    if vol_scatter > 0.001 {
+        var in_scatter = vec3f(0.0);
+        if frame.spot_color_intensity.w > 0.001 {
+            let spot_range = max(frame.spot_pos_range.w, 0.1);
+            let march_dist = min(dist_cam, spot_range);
+            let steps = 6u;
+            let step_len = march_dist / f32(steps);
+            let spot_fwd = normalize(frame.spot_dir_inner.xyz);
+            let outer_cos = frame.spot_outer_pad.x;
+            let inner_cos = frame.spot_dir_inner.w;
+            let phase = 0.25 + 0.75 * pow(max(dot(ray_dir, spot_fwd), 0.0), 4.0);
+            for (var s = 0u; s < steps; s = s + 1u) {
+                let t = (f32(s) + 0.5) * step_len;
+                let sample_pos = frame.camera_pos.xyz + ray_dir * t;
+                let from_spot = sample_pos - frame.spot_pos_range.xyz;
+                let s_dist = length(from_spot);
+                if s_dist < spot_range {
+                    let s_dir = from_spot / max(s_dist, 0.0001);
+                    let cone_cos = dot(s_dir, spot_fwd);
+                    if cone_cos > outer_cos {
+                        let cone = smoothstep(outer_cos, inner_cos, cone_cos);
+                        let r_norm = s_dist / spot_range;
+                        let r_fade = clamp(1.0 - r_norm * r_norm, 0.0, 1.0);
+                        let atten = (r_fade * r_fade) / (0.65 + 0.35 * s_dist * s_dist);
+                        let transmittance = exp(-max(fog_density, 0.015) * t);
+                        in_scatter = in_scatter + frame.spot_color_intensity.xyz
+                            * frame.spot_color_intensity.w * cone * phase * atten
+                            * step_len * transmittance;
+                    }
+                }
+            }
+        }
+        let fog_glow = frame.fog_color_density.xyz * (1.0 - exp(-max(fog_density, 0.01) * dist_cam)) * 0.15;
+        fogged = fogged + (in_scatter * 0.045 + fog_glow) * vol_scatter;
+    }
 
     // ACES filmic tone mapping for realistic highlight roll-off.
     let exposure = select(frame.spot_outer_pad.y, 1.0, frame.spot_outer_pad.y <= 0.0);

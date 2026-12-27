@@ -34,6 +34,7 @@ jobs:
       - run: cargo clippy -p cube --features blend --all-targets --locked -- -D warnings
       - run: cargo test -p cube --features blend --locked
       - run: python3 -B tools/test_bundle_assets.py
+      - run: cargo run --locked -p ferrix_cli --bin ferrix -- saves test --dir data/saves --json
       - name: Verify zero GPUI in workspace and strict runtime isolation
         run: |
           ! cargo tree --workspace --locked | grep -iE 'gpui|ferrix_editor'
@@ -41,6 +42,7 @@ jobs:
           ! cargo tree -p cube --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
           ! cargo tree -p ferrix_ui --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
           ! cargo tree -p ferrix_storage --locked | grep -iE 'gpui|wgpu|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
+          ! cargo tree -p ferrix_platform --locked | grep -iE 'gpui|wgpu|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
           ! cargo tree -p horror_kit --locked | grep -iE 'gpui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
           ! cargo tree -p horror_kit --features dev-overlay --locked | grep -iE 'gpui|egui|ferrix_editor|ferrix_cli|ferrix_mcp|rmcp'
   blender-tools:

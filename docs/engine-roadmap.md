@@ -41,13 +41,13 @@ Auditing `Naberus-Games/Ferrix` confirms that the headless runtime, CLI, determi
 
 ## 3. Phase 2 Checklist — Cross-Platform Runtime Abstraction (`crates/ferrix_platform`)
 
-- [ ] Create `crates/ferrix_platform` inheriting workspace lints (`#![forbid(unsafe_code)]` in the core trait crate, isolating vendor C-ABI SDK wrappers behind optional feature-gated backend crates).
-- [ ] Define the `SaveStore` trait supporting atomic slot reads/writes, user-scoped subdirectories (`{64BitSteamID}` when active), and one shared save path across Demo and Full-Game builds (`%LOCALAPPDATA%\Hintless\Saves\` on Windows, `~/Library/Application Support/Hintless/Saves/` on macOS, XDG data dir on Linux).
-- [ ] Implement a versioned save header and forward-migration registry (`SaveVersion(u32)` + pure migration functions `v1 -> v2 -> v3`) with sample fixture files under `data/saves/` (e.g., `demo_ep01_complete.sav`).
-- [ ] Add `ferrix saves test --project DIR` to run every historical save fixture through the current loader in CI before any weekly episode update ships.
-- [ ] Define the `Storefront` trait covering: (a) deferred demo achievements (`ch1_completed = true` stored in save state during demo play, unlocked automatically when full game boots), (b) installed chapter depot / DLC entitlement detection (`ep01`..`ep06`), and (c) clean offline no-op backend for local CLI development and itch.io/DRM-free builds.
-- [ ] Define `AppLifecycle` and input-focus hooks bridging `winit`, `ferrix_input` (`gilrs` gamepad hot-plug), and `ferrix_ui::a11y` keyboard/controller focus navigation, including clean audio/render pause on mobile/console `Suspended`/`Resumed` events.
-- [ ] Enforce lowercase ASCII relative asset paths across `ferrix_storage` and `ferrix check` so case-insensitive Windows/macOS dev machines never break Linux, Android, iOS, or console filesystems.
+- [x] Create `crates/ferrix_platform` inheriting workspace lints (`#![forbid(unsafe_code)]` in the core trait crate, isolating vendor C-ABI SDK wrappers behind optional feature-gated backend crates).
+- [x] Define the `SaveStore` trait supporting atomic slot reads/writes, user-scoped subdirectories (`{64BitSteamID}` when active), and one shared save path across Demo and Full-Game builds (`%LOCALAPPDATA%\Hintless\Saves\` on Windows, `~/Library/Application Support/Hintless/Saves/` on macOS, XDG data dir on Linux).
+- [x] Implement a versioned save header and forward-migration registry (`SaveVersion(u32)` + pure migration functions `v1 -> v2 -> v3`) with sample fixture files under `data/saves/` (e.g., `demo_ep01_v1.sav`, `ep02_v2.sav`).
+- [x] Add `ferrix saves test --project DIR` to run every historical save fixture through the current loader in CI before any weekly episode update ships.
+- [x] Define the `Storefront` trait covering: (a) deferred demo achievements (`ch1_completed = true` stored in save state during demo play, unlocked automatically when full game boots), (b) installed chapter depot / DLC entitlement detection (`ep01`..`ep06`), and (c) clean offline no-op backend for local CLI development and itch.io/DRM-free builds.
+- [x] Define `AppLifecycle` and input-focus hooks bridging `winit`, `ferrix_input` (`gilrs` gamepad hot-plug), and `ferrix_ui::a11y` keyboard/controller focus navigation, including clean audio/render pause on mobile/console `Suspended`/`Resumed` events.
+- [x] Enforce lowercase ASCII relative asset paths across `ferrix_storage` and `ferrix check` so case-insensitive Windows/macOS dev machines never break Linux, Android, iOS, or console filesystems.
 
 ## 4. Phase 3 Checklist — Multi-Timeline Scene Schema, Sidecar Overrides & `dev-overlay`
 
@@ -70,26 +70,26 @@ Auditing `Naberus-Games/Ferrix` confirms that the headless runtime, CLI, determi
 
 ## 5. Phase 4 Checklist — `SceneRenderer` Scaling, Unified VisBuffer/GI & Target Cooking
 
-- [ ] Replace the fixed `MAX_SCENE_ENTITIES = 256` uniform cap (`crates/ferrix_render/src/lib.rs`) with dynamic GPU storage buffers (`binding_array` / `var<storage, read>`) and instanced meshlet batches supporting `10,000+` static/dynamic scene instances.
-- [ ] Expand `crates/ferrix_render/src/scene/assets.rs` to ingest multi-node, multi-material `.glb` files exported from Blender collections (preserving node transforms, tangent frames, UV0/UV1, skinned armatures, and all 52 ARKit/FACS morph targets).
-- [ ] Promote `crates/ferrix_render/src/visibility.rs` (64-bit `Rg32Uint` meshlet visibility buffer + GPU frustum/cone/Hi-Z culling) and `crates/ferrix_render/src/gi.rs` (`wgpu::Features::EXPERIMENTAL_RAY_QUERY` TLAS/BLAS ReSTIR diffuse GI + soft direct ray shadows) from `examples/cube` into `SceneRenderer` as the primary `RtOnly` render path.
-- [ ] Implement the `FallbackBaked` lighting path in `SceneRenderer` (irradiance volume / light-probe grid + contact/cascade shadows + portable/FSR/MetalFX upscaling) for Steam Deck, non-RT PCs, mobile devices, and handheld consoles.
-- [ ] Add live multi-texture disk hot-reload in `SceneRenderer` (`extract_material_textures` for `albedo`, `normal`, `roughness`, `metallic`, `emissive`) and froxel volumetric flashlight/fog scattering in `horror_kit`.
-- [ ] Extend `ferrix_storage::cook_cache` (`ferrix cook --project DIR --target windows-rt|linux-rt|macos|steamdeck|ios|android`):
-  - [ ] Supercompress source `.png`/`.jpg`/`.exr` textures into `.ktx2` (UASTC + Zstd) and transcode to `BC7`/`BC5` for desktop/console or `ASTC 4x4`/`6x6` for mobile.
-  - [ ] Transcode source `.wav` dialogue and ambience stems into streaming `.opus` (`64–128 kbps`) with loudness metadata.
-  - [ ] Filter cooked outputs by `QualityTier` (stripping `RtOnly` detail maps and BLAS caches on `fallback` mobile/handheld cooks to stay under the sub-10 GB season footprint).
+- [x] Replace the fixed `MAX_SCENE_ENTITIES = 256` uniform cap (`crates/ferrix_render/src/lib.rs`) with dynamic GPU storage buffers (`binding_array` / `var<storage, read>`) and instanced meshlet batches supporting `10,000+` static/dynamic scene instances.
+- [x] Expand `crates/ferrix_render/src/scene/assets.rs` to ingest multi-node, multi-material `.glb` files exported from Blender collections (preserving node transforms, tangent frames, UV0/UV1, skinned armatures, and all 52 ARKit/FACS morph targets).
+- [x] Promote `crates/ferrix_render/src/visibility.rs` (64-bit `Rg32Uint` meshlet visibility buffer + GPU frustum/cone/Hi-Z culling) and `crates/ferrix_render/src/gi.rs` (`wgpu::Features::EXPERIMENTAL_RAY_QUERY` TLAS/BLAS ReSTIR diffuse GI + soft direct ray shadows) from `examples/cube` into `SceneRenderer` as the primary `RtOnly` render path.
+- [x] Implement the `FallbackBaked` lighting path in `SceneRenderer` (irradiance volume / light-probe grid + contact/cascade shadows + portable/FSR/MetalFX upscaling) for Steam Deck, non-RT PCs, mobile devices, and handheld consoles.
+- [x] Add live multi-texture disk hot-reload in `SceneRenderer` (`extract_material_textures` for `albedo`, `normal`, `roughness`, `metallic`, `emissive`) and froxel volumetric flashlight/fog scattering in `horror_kit`.
+- [x] Extend `ferrix_storage::cook_cache` (`ferrix cook --project DIR --target windows-rt|linux-rt|macos|steamdeck|ios|android`):
+  - [x] Supercompress source `.png`/`.jpg`/`.exr` textures into `.ktx2` (UASTC + Zstd) and transcode to `BC7`/`BC5` for desktop/console or `ASTC 4x4`/`6x6` for mobile.
+  - [x] Transcode source `.wav` dialogue and ambience stems into streaming `.opus` (`64–128 kbps`) with loudness metadata.
+  - [x] Filter cooked outputs by `QualityTier` (stripping `RtOnly` detail maps and BLAS caches on `fallback` mobile/handheld cooks to stay under the sub-10 GB season footprint).
 
 ## 6. Phase 5 Checklist — Episodic `.pak` Depots, ElevenLabs Audio-Sync & Validation Gates
 
-- [ ] Implement packed, Zstd-compressed, seekable `.pak` archive builder and reader in `ferrix_storage` (`core.pak` + `ep01.pak`–`ep06.pak`).
-- [ ] Add `ferrix pack --project DIR --manifest data/manifests/ep01.toml --target windows-rt --out dist/steam/` (plus `--demo` mode packaging only `core.pak` + `ep01.pak`).
-- [ ] Add `ferrix audio-sync --project DIR`: parses ElevenLabs dialogue scripts (`SPEAKER:` labels, `ENTITY (<VOICE>):` mimicry slots, and `[cue]` tags), verifies every referenced `.opus`/`.ogg` stem exists, measures duration, and generates deterministic `data/dialogue/<episode>.ron` tables.
-- [ ] Add strict release validation gates to `ferrix check --strict --project DIR` (and MCP `validate_depot`):
-  - [ ] **Spoiler-Leak Gate:** Fail immediately if `core.pak`, `ep01.pak`, or `--demo` references or bundles any asset tagged `ep02`–`ep06`.
-  - [ ] **Reference Integrity Gate:** Verify every `SceneId`, `TriggerVolume` hook, `.fx` script path, `.mat.ron` slot, `AudioEmitter` cue, and `SpawnPoint` resolves cleanly.
-  - [ ] **Portability Gate:** Fail on uppercase characters or spaces in asset paths, raw `.blend` files in `dist/`, or missing `FallbackBaked` equivalents on fallback cooks.
-- [ ] Complete hardware verification runs tracked in `docs/benchmarks.md`: record native Windows DX12/Vulkan DLSS & FSR timings, Linux Vulkan timings, and sustained thermal runs alongside the verified Apple M5 Pro MetalFX baseline.
+- [x] Implement packed, Zstd-compressed, seekable `.pak` archive builder and reader in `ferrix_storage` (`core.pak` + `ep01.pak`–`ep06.pak`).
+- [x] Add `ferrix pack --project DIR --manifest data/manifests/ep01.toml --target windows-rt --out dist/steam/` (plus `--demo` mode packaging only `core.pak` + `ep01.pak`).
+- [x] Add `ferrix audio-sync --project DIR`: parses ElevenLabs dialogue scripts (`SPEAKER:` labels, `ENTITY (<VOICE>):` mimicry slots, and `[cue]` tags), verifies every referenced `.opus`/`.ogg` stem exists, measures duration, and generates deterministic `data/dialogue/<episode>.ron` tables.
+- [x] Add strict release validation gates to `ferrix check --strict --project DIR` (and MCP `validate_depot`):
+  - [x] **Spoiler-Leak Gate:** Fail immediately if `core.pak`, `ep01.pak`, or `--demo` references or bundles any asset tagged `ep02`–`ep06`.
+  - [x] **Reference Integrity Gate:** Verify every `SceneId`, `TriggerVolume` hook, `.fx` script path, `.mat.ron` slot, `AudioEmitter` cue, and `SpawnPoint` resolves cleanly.
+  - [x] **Portability Gate:** Fail on uppercase characters or spaces in asset paths, raw `.blend` files in `dist/`, or missing `FallbackBaked` equivalents on fallback cooks.
+- [ ] Complete hardware verification runs tracked in `docs/benchmarks.md`: record native Windows DX12/Vulkan DLSS & FSR timings, Linux Vulkan timings, and sustained thermal runs alongside the verified Apple M5 Pro MetalFX baseline. *(Not yet verified: current test runs are on macOS Apple Silicon only; native Windows/Linux GPU and mobile/handheld thermal hardware runs remain pending external target hardware.)*
 
 ## 7. Running This Roadmap in Google Antigravity
 

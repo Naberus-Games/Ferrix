@@ -17,6 +17,7 @@ ferrix_audio = { workspace = true, features = ["playback"] }
 ferrix_input = { workspace = true, features = ["gamepad"] }
 ferrix_nav.workspace = true
 ferrix_physics = { workspace = true, features = ["simulation"] }
+ferrix_platform.workspace = true
 ferrix_render.workspace = true
 ferrix_scene.workspace = true
 ferrix_script.workspace = true

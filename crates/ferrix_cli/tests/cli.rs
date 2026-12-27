@@ -312,3 +312,175 @@ fn cli_play_and_open_scene_validate_phase3_flags() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_saves_cook_pack_audio_sync_and_strict_check_end_to_end() {
+    let root = temp_dir("phase5_e2e");
+    let proj = root.join("hintless_slice");
+    create_project(&proj, "HintlessSlice", ProjectTemplate::Starter, "0.2.0").unwrap();
+    let proj_arg = proj.to_string_lossy().into_owned();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    let run_ferrix = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ferrix"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // `--help` advertises all Phase 2/4/5 subcommands and flags.
+    let help = run_ferrix(&["--help"]);
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    for needle in [
+        "ferrix saves test",
+        "ferrix audio-sync",
+        "ferrix cook --project DIR [--target",
+        "ferrix pack --project DIR",
+        "ferrix check --project DIR [--scene PATH] [--strict] [--demo]",
+    ] {
+        assert!(
+            help_text.contains(needle),
+            "expected {needle:?} in --help:\n{help_text}"
+        );
+    }
+
+    // 1. `ferrix saves test --dir <repo>/data/saves --json` verifies repo v1 & v2 fixtures -> v3.
+    let saves_dir = repo_root.join("data/saves");
+    let saves_arg = saves_dir.to_string_lossy().into_owned();
+    let saves_out = run_ferrix(&["saves", "test", "--dir", &saves_arg, "--json"]);
+    assert!(
+        saves_out.status.success(),
+        "ferrix saves test failed: {}",
+        String::from_utf8_lossy(&saves_out.stderr)
+    );
+    let saves_json: serde_json::Value =
+        serde_json::from_slice(&saves_out.stdout).expect("valid saves JSON");
+    assert_eq!(saves_json["ok"], serde_json::json!(true));
+    assert!(saves_json["total"].as_u64().unwrap_or(0) >= 2);
+
+    // 2. `ferrix cook --project <proj> --target steamdeck --json` succeeds and records target.
+    fs::write(proj.join("assets/barn.glb"), b"glb-bytes").unwrap();
+    let cook_out = run_ferrix(&[
+        "cook",
+        "--project",
+        &proj_arg,
+        "--target",
+        "steamdeck",
+        "--json",
+    ]);
+    assert!(
+        cook_out.status.success(),
+        "ferrix cook --target failed: {}",
+        String::from_utf8_lossy(&cook_out.stderr)
+    );
+    let cook_json: serde_json::Value =
+        serde_json::from_slice(&cook_out.stdout).expect("valid cook JSON");
+    assert_eq!(cook_json["target"], serde_json::json!("steamdeck"));
+
+    // 3. `ferrix audio-sync --project <proj> --json` parses SPEAKER + ENTITY (MARY) + [cue].
+    fs::create_dir_all(proj.join("data/dialogue")).unwrap();
+    fs::create_dir_all(proj.join("assets/audio")).unwrap();
+    fs::write(
+        proj.join("data/dialogue/ep01.dialogue"),
+        "ELENA: Stay back. [ep01_elena_01]\nENTITY (MARY): Open the door. [ep01_mimic_01]\n",
+    )
+    .unwrap();
+    // Minimal 44-byte + 48000-byte (0.5s 48kHz mono 16-bit PCM) WAV.
+    let mut wav = Vec::with_capacity(44 + 48_000);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32 + 48_000).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.resize(44 + 48_000, 0);
+    fs::write(proj.join("assets/audio/ep01_elena_01.wav"), &wav).unwrap();
+    fs::write(
+        proj.join("assets/audio/ep01_mimic_01.opus"),
+        b"OggS\x00\x02OpusHead-stub",
+    )
+    .unwrap();
+
+    let sync_out = run_ferrix(&["audio-sync", "--project", &proj_arg, "--json"]);
+    assert!(
+        sync_out.status.success(),
+        "ferrix audio-sync failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let sync_json: serde_json::Value =
+        serde_json::from_slice(&sync_out.stdout).expect("valid audio-sync JSON");
+    assert_eq!(sync_json["total_lines"], serde_json::json!(2));
+    assert_eq!(sync_json["total_mimic_lines"], serde_json::json!(1));
+    assert!(proj.join("data/dialogue/ep01.ron").is_file());
+
+    // 4. `ferrix pack --project <proj> --demo --target windows-rt --out <dist> --json`.
+    let pak_out_dir = proj.join("dist/demo");
+    let pak_out_arg = pak_out_dir.to_string_lossy().into_owned();
+    let pack_out = run_ferrix(&[
+        "pack",
+        "--project",
+        &proj_arg,
+        "--demo",
+        "--target",
+        "windows-rt",
+        "--out",
+        &pak_out_arg,
+        "--json",
+    ]);
+    assert!(
+        pack_out.status.success(),
+        "ferrix pack --demo failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    assert!(pak_out_dir.join("core.pak").is_file());
+    assert!(pak_out_dir.join("ep01.pak").is_file());
+
+    // 5. `ferrix check --strict --demo --json` passes cleanly, then rejects an ep02 spoiler.
+    let check_ok = run_ferrix(&[
+        "check",
+        "--project",
+        &proj_arg,
+        "--strict",
+        "--demo",
+        "--json",
+    ]);
+    assert!(
+        check_ok.status.success(),
+        "expected clean strict demo check to pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_ok.stdout),
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&check_ok.stdout).expect("valid strict check JSON");
+    assert_eq!(ok_json["ok"], serde_json::json!(true));
+
+    fs::write(proj.join("assets/ep02_spoiler.glb"), b"secret").unwrap();
+    let check_fail = run_ferrix(&[
+        "check",
+        "--project",
+        &proj_arg,
+        "--strict",
+        "--demo",
+        "--json",
+    ]);
+    assert!(!check_fail.status.success());
+    let fail_json: serde_json::Value =
+        serde_json::from_slice(&check_fail.stdout).expect("valid failing strict check JSON");
+    assert_eq!(fail_json["ok"], serde_json::json!(false));
+    assert!(fail_json["error_count"].as_u64().unwrap_or(0) >= 1);
+
+    let _ = fs::remove_dir_all(&root);
+}

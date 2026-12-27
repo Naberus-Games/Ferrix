@@ -127,8 +127,11 @@ pub struct CubeRenderer {
 
 const CUBE_SOURCE: &str = concat!(include_str!("shade.wgsl"), include_str!("cube.wgsl"));
 
-/// Maximum number of distinct entity transforms rendered in a single scene pass.
-pub const MAX_SCENE_ENTITIES: usize = 256;
+/// Maximum number of distinct entity transforms rendered in a single [`scene::SceneRenderer`] pass.
+pub const MAX_SCENE_ENTITIES: usize = 16_384;
+
+/// Maximum number of entity transforms rendered in a single [`CubeRenderer`] uniform pass.
+const MAX_CUBE_ENTITIES: usize = 256;
 
 /// A validated, size-independent cube pipeline and its uniform ring.
 pub struct CubeProgram {
@@ -215,7 +218,7 @@ impl CubeProgram {
             multiview_mask: None,
             cache: None,
         });
-        let buf_size = u64::from(stride) * MAX_SCENE_ENTITIES as u64;
+        let buf_size = u64::from(stride) * MAX_CUBE_ENTITIES as u64;
         let matrices: [_; FRAME_SLOTS] = std::array::from_fn(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("View projection and model"),
@@ -322,7 +325,7 @@ impl CubeRenderer {
         pass.draw(0..42, 0..1);
     }
 
-    /// Encode a ground grid plus up to [`MAX_SCENE_ENTITIES`] transforms in one render pass.
+    /// Encode a ground grid plus up to `256` transforms in one render pass.
     pub fn encode_scene_with_camera(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -334,7 +337,7 @@ impl CubeRenderer {
         let slot = self.slot.get();
         self.slot.set((slot + 1) % FRAME_SLOTS);
         let stride = self.program.stride as usize;
-        let count = models.len().min(MAX_SCENE_ENTITIES);
+        let count = models.len().min(MAX_CUBE_ENTITIES);
         let vp_cols = view_projection.to_cols_array();
         if count == 0 {
             let data = [vp_cols, Mat4::ZERO.to_cols_array()];
