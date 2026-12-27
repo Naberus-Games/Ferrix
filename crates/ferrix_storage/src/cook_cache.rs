@@ -1064,16 +1064,38 @@ fn classify_node(
 pub struct CookedKtx2Info {
     pub width: u32,
     pub height: u32,
+    pub channels: u8,
+    pub mip_count: u32,
     pub codec: String,
     pub target: String,
     pub texture_format: String,
+    pub source_format: String,
     pub compressed_len: usize,
     pub uncompressed_len: usize,
 }
 
-/// Deterministically cook source texture bytes (`.png`, `.jpg`, `.exr`, etc.) into a
-/// pure-Rust KTX2 container (`KTX 20` magic + UASTC/Zstd supercompression + target
-/// `BC7`/`ASTC_4x4` transcode key-value metadata).
+/// Runtime-decoded texture metadata and recovered payload from a cooked KTX2 container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTexture {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u8,
+    pub mip_count: u32,
+    /// GPU format metadata (`"BC7"`, `"ASTC_4x4"`, or `"RGBA8"`).
+    pub format: String,
+    /// Source pixel/channel format label (`"RGBA8"`, `"RGB8"`, `"RG8"`, or `"R8"`).
+    pub source_format: String,
+    pub codec: String,
+    pub target: String,
+    /// Losslessly recovered level-0 texture payload bytes.
+    pub payload: Vec<u8>,
+    /// All decoded mip levels (`mip_levels[0] == payload`; length equals `mip_count`).
+    pub mip_levels: Vec<Vec<u8>>,
+}
+
+/// Deterministically cook source texture bytes (`.png`, `.jpg`, `.bmp`, `.dds`, `.ktx2`, etc.)
+/// into a pure-Rust KTX2 container (`KTX 20` magic + UASTC/Zstd supercompression + real pixel
+/// dimensions, channel/format metadata, mipcount, and target `BC7`/`ASTC_4x4` transcode tags).
 ///
 /// # Errors
 /// Returns [`StorageError::InvalidStream`] on empty input or Zstd compression failure.
@@ -1083,16 +1105,126 @@ pub fn cook_texture_ktx2(src_bytes: &[u8], target: CookTarget) -> Result<Vec<u8>
             "cannot cook empty texture input".to_owned(),
         ));
     }
-    let (width, height) = sniff_png_dimensions(src_bytes).unwrap_or((1, 1));
-    let compressed = zstd::bulk::compress(src_bytes, ZSTD_LEVEL)?;
+    let (width, height, channels, source_format) = sniff_image_metadata(src_bytes);
+    encode_ktx2_levels(
+        width,
+        height,
+        channels,
+        0, // VK_FORMAT_UNDEFINED (UASTC supercompressed)
+        "UASTC",
+        target.slug(),
+        target.texture_format(),
+        source_format,
+        &[src_bytes],
+    )
+}
+
+/// Cook raw `RGBA8` pixel buffers into a KTX2 container with optional box-filtered mip chain
+/// and `"RGBA8"` format metadata (or target `BC7`/`ASTC_4x4` transcode tag when `target` is set).
+///
+/// # Errors
+/// Returns [`StorageError::InvalidStream`] if dimensions are zero, buffer length does not match
+/// `width * height * 4`, or Zstd compression fails.
+pub fn cook_texture_ktx2_rgba8(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    generate_mips: bool,
+    target: Option<CookTarget>,
+) -> Result<Vec<u8>, StorageError> {
+    if width == 0 || height == 0 {
+        return Err(StorageError::InvalidStream(
+            "rgba8 texture dimensions must be positive".to_owned(),
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| StorageError::InvalidStream("rgba8 texture size overflow".into()))?;
+    if rgba.len() != expected {
+        return Err(StorageError::InvalidStream(format!(
+            "rgba8 buffer length {} != expected {expected} ({width}x{height}x4)",
+            rgba.len()
+        )));
+    }
+
+    let mut owned_levels = vec![rgba.to_vec()];
+    if generate_mips {
+        let mut cur_w = width;
+        let mut cur_h = height;
+        while cur_w > 1 || cur_h > 1 {
+            let next_w = (cur_w / 2).max(1);
+            let next_h = (cur_h / 2).max(1);
+            let prev = owned_levels
+                .last()
+                .ok_or_else(|| StorageError::InvalidStream("missing previous mip level".into()))?;
+            let next = downsample_rgba8_box(prev, cur_w, cur_h, next_w, next_h);
+            owned_levels.push(next);
+            cur_w = next_w;
+            cur_h = next_h;
+        }
+    }
+
+    let level_slices: Vec<&[u8]> = owned_levels.iter().map(Vec::as_slice).collect();
+    let (vk_format, codec, target_slug, transcode) = match target {
+        Some(t) => (0u32, "UASTC", t.slug(), t.texture_format()),
+        None => (37u32, "RAW", "portable", "RGBA8"), // VK_FORMAT_R8G8B8A8_UNORM
+    };
+    encode_ktx2_levels(
+        width,
+        height,
+        4,
+        vk_format,
+        codec,
+        target_slug,
+        transcode,
+        "RGBA8",
+        &level_slices,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_ktx2_levels(
+    width: u32,
+    height: u32,
+    channels: u8,
+    vk_format: u32,
+    codec: &str,
+    target_slug: &str,
+    transcode_format: &str,
+    source_format: &str,
+    levels: &[&[u8]],
+) -> Result<Vec<u8>, StorageError> {
+    if levels.is_empty() {
+        return Err(StorageError::InvalidStream(
+            "ktx2 requires at least one mip level".to_owned(),
+        ));
+    }
+    let level_count = u32::try_from(levels.len())
+        .map_err(|_| StorageError::InvalidStream("ktx2 mip level count overflow".into()))?;
+
+    let mut compressed_levels = Vec::with_capacity(levels.len());
+    let mut total_compressed = 0usize;
+    for level in levels {
+        let compressed = zstd::bulk::compress(level, ZSTD_LEVEL)?;
+        total_compressed = total_compressed
+            .checked_add(compressed.len())
+            .ok_or_else(|| StorageError::InvalidStream("ktx2 payload size overflow".into()))?;
+        compressed_levels.push((compressed, level.len()));
+    }
 
     // Build KTX2 Key-Value Data (KVD) section with 4-byte padded entries.
+    let channels_str = channels.to_string();
+    let mip_count_str = level_count.to_string();
     let mut kvd = Vec::new();
     for (k, v) in [
         ("KTXwriter", "ferrix_storage"),
-        ("ferrix.codec", "UASTC"),
-        ("ferrix.target", target.slug()),
-        ("ferrix.transcode", target.texture_format()),
+        ("ferrix.channels", channels_str.as_str()),
+        ("ferrix.codec", codec),
+        ("ferrix.mip_count", mip_count_str.as_str()),
+        ("ferrix.source_format", source_format),
+        ("ferrix.target", target_slug),
+        ("ferrix.transcode", transcode_format),
     ] {
         let entry_len = u32::try_from(k.len() + 1 + v.len() + 1)
             .map_err(|_| StorageError::InvalidStream("ktx2 kvd entry overflow".into()))?;
@@ -1106,24 +1238,27 @@ pub fn cook_texture_ktx2(src_bytes: &[u8], target: CookTarget) -> Result<Vec<u8>
         }
     }
 
-    let kvd_offset = u32::try_from(KTX2_HEADER_LEN + KTX2_LEVEL_INDEX_LEN)
+    let level_table_len = KTX2_LEVEL_INDEX_LEN
+        .checked_mul(levels.len())
+        .ok_or_else(|| StorageError::InvalidStream("ktx2 level index table overflow".into()))?;
+    let kvd_offset = u32::try_from(KTX2_HEADER_LEN + level_table_len)
         .map_err(|_| StorageError::InvalidStream("ktx2 header offset overflow".into()))?;
     let kvd_len = u32::try_from(kvd.len())
         .map_err(|_| StorageError::InvalidStream("ktx2 kvd length overflow".into()))?;
-    let level_offset = u64::from(kvd_offset) + u64::from(kvd_len);
+    let mut next_level_offset = u64::from(kvd_offset) + u64::from(kvd_len);
 
     let mut out =
-        Vec::with_capacity(KTX2_HEADER_LEN + KTX2_LEVEL_INDEX_LEN + kvd.len() + compressed.len());
+        Vec::with_capacity(KTX2_HEADER_LEN + level_table_len + kvd.len() + total_compressed);
     // 80-byte KTX2 header.
     out.extend_from_slice(KTX2_MAGIC);
-    out.extend_from_slice(&0u32.to_le_bytes()); // vkFormat = VK_FORMAT_UNDEFINED (UASTC)
+    out.extend_from_slice(&vk_format.to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes()); // typeSize = 1
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // pixelDepth
     out.extend_from_slice(&0u32.to_le_bytes()); // layerCount
     out.extend_from_slice(&1u32.to_le_bytes()); // faceCount
-    out.extend_from_slice(&1u32.to_le_bytes()); // levelCount
+    out.extend_from_slice(&level_count.to_le_bytes());
     out.extend_from_slice(&KTX2_SUPERCOMPRESSION_ZSTD.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // dfdByteOffset
     out.extend_from_slice(&0u32.to_le_bytes()); // dfdByteLength
@@ -1132,22 +1267,57 @@ pub fn cook_texture_ktx2(src_bytes: &[u8], target: CookTarget) -> Result<Vec<u8>
     out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteOffset
     out.extend_from_slice(&0u64.to_le_bytes()); // sgdByteLength
 
-    // 24-byte level 0 index.
-    out.extend_from_slice(&level_offset.to_le_bytes());
-    out.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
-    out.extend_from_slice(&(src_bytes.len() as u64).to_le_bytes());
+    // Per-level index table (24 bytes per mip level).
+    for (compressed, uncompressed_len) in &compressed_levels {
+        out.extend_from_slice(&next_level_offset.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(*uncompressed_len as u64).to_le_bytes());
+        next_level_offset = next_level_offset
+            .checked_add(compressed.len() as u64)
+            .ok_or_else(|| StorageError::InvalidStream("ktx2 level offset overflow".into()))?;
+    }
 
-    // Key-value metadata + Zstd payload.
+    // Key-value metadata + per-level Zstd payloads.
     out.extend_from_slice(&kvd);
-    out.extend_from_slice(&compressed);
+    for (compressed, _) in &compressed_levels {
+        out.extend_from_slice(compressed);
+    }
     Ok(out)
 }
 
-/// Inspect and decode a KTX2 container produced by [`cook_texture_ktx2`].
+fn downsample_rgba8_box(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for y in 0..dst_h {
+        let sy0 = (y * 2).min(src_h - 1);
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        for x in 0..dst_w {
+            let sx0 = (x * 2).min(src_w - 1);
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let coords = [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)];
+            let mut accum = [0u32; 4];
+            for (sx, sy) in coords {
+                let idx = ((sy as usize) * (src_w as usize) + (sx as usize)) * 4;
+                for c in 0..4 {
+                    accum[c] += u32::from(src[idx + c]);
+                }
+            }
+            let out_idx = ((y as usize) * (dst_w as usize) + (x as usize)) * 4;
+            for c in 0..4 {
+                #[allow(clippy::cast_possible_truncation)]
+                let avg = ((accum[c] + 2) / 4) as u8;
+                dst[out_idx + c] = avg;
+            }
+        }
+    }
+    dst
+}
+
+/// Decode a cooked KTX2 container produced by [`cook_texture_ktx2`] or
+/// [`cook_texture_ktx2_rgba8`] into runtime texture metadata and decompressed mip payloads.
 ///
 /// # Errors
-/// Returns [`StorageError::InvalidStream`] if headers, metadata, or Zstd payload are invalid.
-pub fn inspect_cooked_ktx2(bytes: &[u8]) -> Result<(CookedKtx2Info, Vec<u8>), StorageError> {
+/// Returns [`StorageError::InvalidStream`] if headers, metadata, or Zstd payloads are invalid.
+pub fn decode_cooked_ktx2(bytes: &[u8]) -> Result<DecodedTexture, StorageError> {
     if bytes.len() < KTX2_HEADER_LEN + KTX2_LEVEL_INDEX_LEN {
         return Err(StorageError::InvalidStream(
             "ktx2 container truncated before header/level index".to_owned(),
@@ -1158,8 +1328,15 @@ pub fn inspect_cooked_ktx2(bytes: &[u8]) -> Result<(CookedKtx2Info, Vec<u8>), St
             "invalid KTX2 magic identifier".to_owned(),
         ));
     }
+    let vk_format = read_u32_le(bytes, 12)?;
     let width = read_u32_le(bytes, 20)?;
     let height = read_u32_le(bytes, 24)?;
+    let level_count = read_u32_le(bytes, 40)?;
+    if level_count == 0 {
+        return Err(StorageError::InvalidStream(
+            "ktx2 levelCount must be >= 1".to_owned(),
+        ));
+    }
     let supercompression = read_u32_le(bytes, 44)?;
     if supercompression != KTX2_SUPERCOMPRESSION_ZSTD {
         return Err(StorageError::InvalidStream(format!(
@@ -1170,49 +1347,126 @@ pub fn inspect_cooked_ktx2(bytes: &[u8]) -> Result<(CookedKtx2Info, Vec<u8>), St
         .map_err(|_| StorageError::InvalidStream("ktx2 kvd offset overflow".into()))?;
     let kvd_len = usize::try_from(read_u32_le(bytes, 60)?)
         .map_err(|_| StorageError::InvalidStream("ktx2 kvd length overflow".into()))?;
-    let level_offset = usize::try_from(read_u64_le(bytes, 80)?)
-        .map_err(|_| StorageError::InvalidStream("ktx2 level offset overflow".into()))?;
-    let compressed_len = usize::try_from(read_u64_le(bytes, 88)?)
-        .map_err(|_| StorageError::InvalidStream("ktx2 compressed length overflow".into()))?;
-    let uncompressed_len = usize::try_from(read_u64_le(bytes, 96)?)
-        .map_err(|_| StorageError::InvalidStream("ktx2 uncompressed length overflow".into()))?;
-
-    if uncompressed_len > MAX_COOKED_UNCOMPRESSED_BYTES {
-        return Err(StorageError::InvalidStream(
-            "ktx2 uncompressed size exceeds limit".to_owned(),
-        ));
-    }
     let kvd_end = kvd_offset
         .checked_add(kvd_len)
         .ok_or_else(|| StorageError::InvalidStream("ktx2 kvd bounds overflow".into()))?;
-    let level_end = level_offset
-        .checked_add(compressed_len)
-        .ok_or_else(|| StorageError::InvalidStream("ktx2 level bounds overflow".into()))?;
-    if kvd_end > bytes.len() || level_end > bytes.len() {
+
+    let level_count_usize = usize::try_from(level_count)
+        .map_err(|_| StorageError::InvalidStream("ktx2 level count overflow".into()))?;
+    let level_table_end = KTX2_HEADER_LEN
+        .checked_add(
+            level_count_usize
+                .checked_mul(KTX2_LEVEL_INDEX_LEN)
+                .ok_or_else(|| StorageError::InvalidStream("ktx2 level table overflow".into()))?,
+        )
+        .ok_or_else(|| StorageError::InvalidStream("ktx2 level table overflow".into()))?;
+    if level_table_end > bytes.len() || kvd_end > bytes.len() {
         return Err(StorageError::InvalidStream(
             "ktx2 section exceeds buffer size".to_owned(),
         ));
     }
 
     let kvd_map = parse_ktx2_kvd(&bytes[kvd_offset..kvd_end])?;
-    let payload = zstd::bulk::decompress(&bytes[level_offset..level_end], uncompressed_len)?;
-    if payload.len() != uncompressed_len {
-        return Err(StorageError::InvalidStream(
-            "ktx2 decompressed size mismatch".to_owned(),
-        ));
+    let mip_levels = decode_ktx2_mip_levels(bytes, level_count_usize)?;
+
+    let channels = kvd_map
+        .get("ferrix.channels")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&c| (1..=4).contains(&c))
+        .unwrap_or(4);
+    let source_format = kvd_map
+        .get("ferrix.source_format")
+        .cloned()
+        .unwrap_or_else(|| default_source_format_for_channels(channels).to_owned());
+    let format = kvd_map
+        .get("ferrix.transcode")
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .unwrap_or_else(|| {
+            if matches!(vk_format, 37 | 43) {
+                "RGBA8".to_owned()
+            } else {
+                source_format.clone()
+            }
+        });
+    let payload = mip_levels
+        .first()
+        .cloned()
+        .ok_or_else(|| StorageError::InvalidStream("ktx2 missing level 0 payload".into()))?;
+
+    Ok(DecodedTexture {
+        width,
+        height,
+        channels,
+        mip_count: level_count,
+        format,
+        source_format,
+        codec: kvd_map.get("ferrix.codec").cloned().unwrap_or_default(),
+        target: kvd_map.get("ferrix.target").cloned().unwrap_or_default(),
+        payload,
+        mip_levels,
+    })
+}
+
+fn decode_ktx2_mip_levels(bytes: &[u8], level_count: usize) -> Result<Vec<Vec<u8>>, StorageError> {
+    let mut mip_levels = Vec::with_capacity(level_count);
+    for idx in 0..level_count {
+        let entry_off = KTX2_HEADER_LEN + idx * KTX2_LEVEL_INDEX_LEN;
+        let level_offset = usize::try_from(read_u64_le(bytes, entry_off)?)
+            .map_err(|_| StorageError::InvalidStream("ktx2 level offset overflow".into()))?;
+        let compressed_len = usize::try_from(read_u64_le(bytes, entry_off + 8)?)
+            .map_err(|_| StorageError::InvalidStream("ktx2 compressed length overflow".into()))?;
+        let uncompressed_len = usize::try_from(read_u64_le(bytes, entry_off + 16)?)
+            .map_err(|_| StorageError::InvalidStream("ktx2 uncompressed length overflow".into()))?;
+        if uncompressed_len > MAX_COOKED_UNCOMPRESSED_BYTES {
+            return Err(StorageError::InvalidStream(
+                "ktx2 uncompressed size exceeds limit".to_owned(),
+            ));
+        }
+        let level_end = level_offset
+            .checked_add(compressed_len)
+            .ok_or_else(|| StorageError::InvalidStream("ktx2 level bounds overflow".into()))?;
+        if level_end > bytes.len() {
+            return Err(StorageError::InvalidStream(
+                "ktx2 level payload exceeds buffer size".to_owned(),
+            ));
+        }
+        let decompressed =
+            zstd::bulk::decompress(&bytes[level_offset..level_end], uncompressed_len)?;
+        if decompressed.len() != uncompressed_len {
+            return Err(StorageError::InvalidStream(
+                "ktx2 decompressed size mismatch".to_owned(),
+            ));
+        }
+        mip_levels.push(decompressed);
     }
+    Ok(mip_levels)
+}
+
+/// Inspect and decode a KTX2 container produced by [`cook_texture_ktx2`].
+///
+/// # Errors
+/// Returns [`StorageError::InvalidStream`] if headers, metadata, or Zstd payload are invalid.
+pub fn inspect_cooked_ktx2(bytes: &[u8]) -> Result<(CookedKtx2Info, Vec<u8>), StorageError> {
+    let decoded = decode_cooked_ktx2(bytes)?;
+    let compressed_len = usize::try_from(read_u64_le(bytes, 88)?)
+        .map_err(|_| StorageError::InvalidStream("ktx2 compressed length overflow".into()))?;
+    let uncompressed_len = decoded.payload.len();
 
     Ok((
         CookedKtx2Info {
-            width,
-            height,
-            codec: kvd_map.get("ferrix.codec").cloned().unwrap_or_default(),
-            target: kvd_map.get("ferrix.target").cloned().unwrap_or_default(),
-            texture_format: kvd_map.get("ferrix.transcode").cloned().unwrap_or_default(),
+            width: decoded.width,
+            height: decoded.height,
+            channels: decoded.channels,
+            mip_count: decoded.mip_count,
+            codec: decoded.codec,
+            target: decoded.target,
+            texture_format: decoded.format,
+            source_format: decoded.source_format,
             compressed_len,
             uncompressed_len,
         },
-        payload,
+        decoded.payload,
     ))
 }
 
@@ -1225,6 +1479,18 @@ pub struct CookedOpusInfo {
     pub loudness_dbfs_tenths: i32,
     pub compressed_len: usize,
     pub uncompressed_len: usize,
+}
+
+/// Runtime-decoded audio metadata and recovered payload from a cooked Ogg/Opus container.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedAudio {
+    pub channels: u8,
+    pub sample_rate: u32,
+    pub bitrate_kbps: u32,
+    pub loudness_dbfs_tenths: i32,
+    pub loudness_dbfs: f32,
+    /// Losslessly recovered source audio bytes.
+    pub payload: Vec<u8>,
 }
 
 /// Deterministically cook source audio bytes (`.wav`, `.flac`, etc.) into a streaming
@@ -1378,6 +1644,31 @@ pub fn inspect_cooked_opus(bytes: &[u8]) -> Result<(CookedOpusInfo, Vec<u8>), St
     ))
 }
 
+/// Decode a cooked streaming Opus container produced by [`cook_audio_opus`] into runtime
+/// audio metadata (`channels`, `sample_rate`, `bitrate_kbps`, RMS `loudness_dbfs`) and
+/// the recovered audio payload bytes.
+///
+/// # Errors
+/// Returns [`StorageError::InvalidStream`] if the Ogg/Opus headers or Zstd stream are corrupt.
+pub fn decode_cooked_opus(bytes: &[u8]) -> Result<DecodedAudio, StorageError> {
+    let (info, payload) = inspect_cooked_opus(bytes)?;
+    if info.channels == 0 || info.sample_rate == 0 {
+        return Err(StorageError::InvalidStream(
+            "opus header must specify positive channels and sample rate".to_owned(),
+        ));
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let loudness_dbfs = (info.loudness_dbfs_tenths as f32) * 0.1;
+    Ok(DecodedAudio {
+        channels: info.channels,
+        sample_rate: info.sample_rate,
+        bitrate_kbps: info.bitrate_kbps,
+        loudness_dbfs_tenths: info.loudness_dbfs_tenths,
+        loudness_dbfs,
+        payload,
+    })
+}
+
 fn cook_single_node(
     project_dir: &Path,
     node: &CookNode,
@@ -1448,9 +1739,34 @@ fn encode_generic_cook_envelope(
     Ok(cooked_bytes)
 }
 
-fn sniff_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+fn default_source_format_for_channels(channels: u8) -> &'static str {
+    match channels {
+        1 => "R8",
+        2 => "RG8",
+        3 => "RGB8",
+        _ => "RGBA8",
+    }
+}
+
+fn sniff_image_metadata(bytes: &[u8]) -> (u32, u32, u8, &'static str) {
+    if let Some(meta) = sniff_png_metadata(bytes) {
+        return meta;
+    }
+    if let Some(meta) = sniff_jpeg_metadata(bytes) {
+        return meta;
+    }
+    if let Some(meta) = sniff_bmp_metadata(bytes) {
+        return meta;
+    }
+    if let Some(meta) = sniff_dds_or_ktx2_metadata(bytes) {
+        return meta;
+    }
+    (1, 1, 4, "RGBA8")
+}
+
+fn sniff_png_metadata(bytes: &[u8]) -> Option<(u32, u32, u8, &'static str)> {
     const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1A\n";
-    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+    if bytes.len() < 26 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
         return None;
     }
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
@@ -1458,7 +1774,97 @@ fn sniff_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if width == 0 || height == 0 {
         return None;
     }
-    Some((width, height))
+    let (channels, format) = match bytes[25] {
+        0 => (1, "R8"),
+        2 => (3, "RGB8"),
+        4 => (2, "RG8"),
+        _ => (4, "RGBA8"),
+    };
+    Some((width, height, channels, format))
+}
+
+fn sniff_jpeg_metadata(bytes: &[u8]) -> Option<(u32, u32, u8, &'static str)> {
+    if bytes.len() < 12 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        while pos < bytes.len() && bytes[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(marker, 0xC0..=0xC2) && seg_len >= 8 {
+            let height = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
+            let width = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
+            let comps = bytes[pos + 7].clamp(1, 4);
+            if width > 0 && height > 0 {
+                return Some((
+                    width,
+                    height,
+                    comps,
+                    default_source_format_for_channels(comps),
+                ));
+            }
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+fn sniff_bmp_metadata(bytes: &[u8]) -> Option<(u32, u32, u8, &'static str)> {
+    if bytes.len() < 30 || &bytes[0..2] != b"BM" {
+        return None;
+    }
+    let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+    let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
+    let (channels, format) = match bpp {
+        8 => (1, "R8"),
+        24 => (3, "RGB8"),
+        _ => (4, "RGBA8"),
+    };
+    Some((width, height, channels, format))
+}
+
+fn sniff_dds_or_ktx2_metadata(bytes: &[u8]) -> Option<(u32, u32, u8, &'static str)> {
+    if bytes.len() >= 20 && &bytes[0..4] == b"DDS " {
+        let height = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let width = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        if width > 0 && height > 0 {
+            return Some((width, height, 4, "RGBA8"));
+        }
+    }
+    if bytes.len() >= 28 && &bytes[0..12] == KTX2_MAGIC {
+        let width = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let height = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        if width > 0 && height > 0 {
+            return Some((width, height, 4, "RGBA8"));
+        }
+    }
+    None
 }
 
 fn parse_ktx2_kvd(kvd: &[u8]) -> Result<BTreeMap<String, String>, StorageError> {
@@ -1501,6 +1907,7 @@ fn analyze_wav_or_default(bytes: &[u8]) -> (u8, u32, i32) {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return (2, 48_000, -160);
     }
+    let mut audio_format = 1u16;
     let mut channels = 2u8;
     let mut sample_rate = 48_000u32;
     let mut bits_per_sample = 16u16;
@@ -1522,6 +1929,7 @@ fn analyze_wav_or_default(bytes: &[u8]) -> (u8, u32, i32) {
         }
         let chunk = &bytes[pos..pos + chunk_len];
         if id == b"fmt " && chunk.len() >= 16 {
+            audio_format = u16::from_le_bytes([chunk[0], chunk[1]]);
             let ch = u16::from_le_bytes([chunk[2], chunk[3]]);
             channels = u8::try_from(ch.clamp(1, 8)).unwrap_or(2);
             let sr = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
@@ -1535,33 +1943,77 @@ fn analyze_wav_or_default(bytes: &[u8]) -> (u8, u32, i32) {
         pos += chunk_len + (chunk_len % 2);
     }
 
-    let loudness_tenths = if let Some(pcm) = data_slice {
-        if bits_per_sample == 16 && pcm.len() >= 2 {
-            let mut sum_sq = 0.0f64;
-            let mut count = 0u64;
+    let loudness_tenths = data_slice
+        .and_then(|pcm| compute_wav_pcm_loudness_tenths(pcm, audio_format, bits_per_sample))
+        .unwrap_or(-160);
+
+    (channels, sample_rate, loudness_tenths)
+}
+
+fn compute_wav_pcm_loudness_tenths(
+    pcm: &[u8],
+    audio_format: u16,
+    bits_per_sample: u16,
+) -> Option<i32> {
+    let mut sum_sq = 0.0f64;
+    let mut count = 0u64;
+
+    match (audio_format, bits_per_sample) {
+        (1, 8) if !pcm.is_empty() => {
+            for &b in pcm {
+                let sample = (f64::from(b) - 128.0) / 128.0;
+                sum_sq += sample * sample;
+                count += 1;
+            }
+        }
+        (1, 16) if pcm.len() >= 2 => {
             for frame in pcm.chunks_exact(2) {
                 let sample = f64::from(i16::from_le_bytes([frame[0], frame[1]])) / 32_768.0;
                 sum_sq += sample * sample;
                 count += 1;
             }
-            if count > 0 && sum_sq > 0.0 {
-                #[allow(clippy::cast_precision_loss)]
-                let rms = (sum_sq / count as f64).sqrt();
-                let dbfs = 20.0 * rms.log10();
-                #[allow(clippy::cast_possible_truncation)]
-                let tenths = (dbfs * 10.0).round().clamp(-960.0, 0.0) as i32;
-                tenths
-            } else {
-                -960
-            }
-        } else {
-            -160
         }
-    } else {
-        -160
-    };
+        (1, 24) if pcm.len() >= 3 => {
+            for frame in pcm.chunks_exact(3) {
+                let sign_ext = if (frame[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                let raw = i32::from_le_bytes([frame[0], frame[1], frame[2], sign_ext]);
+                let sample = f64::from(raw) / 8_388_608.0;
+                sum_sq += sample * sample;
+                count += 1;
+            }
+        }
+        (1, 32) if pcm.len() >= 4 => {
+            for frame in pcm.chunks_exact(4) {
+                let raw = i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+                let sample = f64::from(raw) / 2_147_483_648.0;
+                sum_sq += sample * sample;
+                count += 1;
+            }
+        }
+        (3, 32) if pcm.len() >= 4 => {
+            for frame in pcm.chunks_exact(4) {
+                let raw = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+                if raw.is_finite() {
+                    let sample = f64::from(raw.clamp(-1.0, 1.0));
+                    sum_sq += sample * sample;
+                    count += 1;
+                }
+            }
+        }
+        _ => return None,
+    }
 
-    (channels, sample_rate, loudness_tenths)
+    if count == 0 {
+        return None;
+    }
+    if sum_sq <= 0.0 {
+        return Some(-960);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let rms = (sum_sq / count as f64).sqrt();
+    let dbfs = 20.0 * rms.log10();
+    #[allow(clippy::cast_possible_truncation)]
+    Some((dbfs * 10.0).round().clamp(-960.0, 0.0) as i32)
 }
 
 fn write_ogg_page(
@@ -2483,5 +2935,96 @@ mod tests {
         .unwrap();
         let (android_ktx, _) = inspect_cooked_ktx2(&android_tex).unwrap();
         assert_eq!(android_ktx.texture_format, "ASTC_4x4");
+    }
+
+    #[test]
+    fn runtime_decode_cooked_ktx2_and_opus_roundtrip_metadata_and_mips() {
+        // 1. RGB8 PNG (color_type=2) cooked for WindowsRt -> BC7 with channels=3 preserved.
+        let mut rgb_png = Vec::new();
+        rgb_png.extend_from_slice(b"\x89PNG\r\n\x1A\n");
+        rgb_png.extend_from_slice(&13u32.to_be_bytes());
+        rgb_png.extend_from_slice(b"IHDR");
+        rgb_png.extend_from_slice(&128u32.to_be_bytes());
+        rgb_png.extend_from_slice(&64u32.to_be_bytes());
+        rgb_png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+        let cooked_bc7 = cook_texture_ktx2(&rgb_png, CookTarget::WindowsRt).unwrap();
+        let decoded_bc7 = decode_cooked_ktx2(&cooked_bc7).unwrap();
+        assert_eq!(decoded_bc7.width, 128);
+        assert_eq!(decoded_bc7.height, 64);
+        assert_eq!(decoded_bc7.channels, 3);
+        assert_eq!(decoded_bc7.mip_count, 1);
+        assert_eq!(decoded_bc7.format, "BC7");
+        assert_eq!(decoded_bc7.source_format, "RGB8");
+        assert_eq!(decoded_bc7.payload, rgb_png);
+        assert_eq!(decoded_bc7.mip_levels.len(), 1);
+
+        // 2. Portable RGBA8 with full mip chain (4x4 -> 2x2 -> 1x1).
+        let rgba: Vec<u8> = (0..16)
+            .flat_map(|i| {
+                let v = u8::try_from(i * 16).unwrap();
+                [v, 255 - v, 128, 255]
+            })
+            .collect();
+        let cooked_rgba = cook_texture_ktx2_rgba8(4, 4, &rgba, true, None).unwrap();
+        let decoded_rgba = decode_cooked_ktx2(&cooked_rgba).unwrap();
+        assert_eq!(decoded_rgba.width, 4);
+        assert_eq!(decoded_rgba.height, 4);
+        assert_eq!(decoded_rgba.channels, 4);
+        assert_eq!(decoded_rgba.mip_count, 3);
+        assert_eq!(decoded_rgba.format, "RGBA8");
+        assert_eq!(decoded_rgba.payload, rgba);
+        assert_eq!(decoded_rgba.mip_levels[0].len(), 4 * 4 * 4);
+        assert_eq!(decoded_rgba.mip_levels[1].len(), 2 * 2 * 4);
+        assert_eq!(decoded_rgba.mip_levels[2].len(), 4);
+
+        // 3. Mobile ASTC_4x4 target preserves dimensions and exact payload.
+        let cooked_astc = cook_texture_ktx2(&rgb_png, CookTarget::Android).unwrap();
+        let decoded_astc = decode_cooked_ktx2(&cooked_astc).unwrap();
+        assert_eq!(decoded_astc.format, "ASTC_4x4");
+        assert_eq!(decoded_astc.target, "android");
+        assert_eq!(decoded_astc.payload, rgb_png);
+
+        // 4. Stereo 44.1 kHz 16-bit half-scale WAV -> ~ -6.0 dBFS + arbitrary test bytes fallback.
+        let half_scale: Vec<u8> = (0..441 * 2)
+            .flat_map(|i| {
+                let s: i16 = if i % 2 == 0 { 16_384 } else { -16_384 };
+                s.to_le_bytes()
+            })
+            .collect();
+        let mut stereo_wav = Vec::new();
+        let riff_size = u32::try_from(36 + half_scale.len()).unwrap();
+        stereo_wav.extend_from_slice(b"RIFF");
+        stereo_wav.extend_from_slice(&riff_size.to_le_bytes());
+        stereo_wav.extend_from_slice(b"WAVE");
+        stereo_wav.extend_from_slice(b"fmt ");
+        stereo_wav.extend_from_slice(&16u32.to_le_bytes());
+        stereo_wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        stereo_wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        stereo_wav.extend_from_slice(&44_100u32.to_le_bytes());
+        stereo_wav.extend_from_slice(&176_400u32.to_le_bytes());
+        stereo_wav.extend_from_slice(&4u16.to_le_bytes());
+        stereo_wav.extend_from_slice(&16u16.to_le_bytes());
+        stereo_wav.extend_from_slice(b"data");
+        stereo_wav.extend_from_slice(&u32::try_from(half_scale.len()).unwrap().to_le_bytes());
+        stereo_wav.extend_from_slice(&half_scale);
+
+        let cooked_opus = cook_audio_opus(&stereo_wav, 128).unwrap();
+        let decoded_audio = decode_cooked_opus(&cooked_opus).unwrap();
+        assert_eq!(decoded_audio.channels, 2);
+        assert_eq!(decoded_audio.sample_rate, 44_100);
+        assert_eq!(decoded_audio.bitrate_kbps, 128);
+        assert_eq!(decoded_audio.loudness_dbfs_tenths, -60);
+        assert!((decoded_audio.loudness_dbfs - (-6.0)).abs() < 1e-4);
+        assert_eq!(decoded_audio.payload, stereo_wav);
+
+        // Non-WAV arbitrary bytes fall back cleanly to 2ch 48kHz -16.0 dBFS and recover exact bytes.
+        let arbitrary = b"arbitrary-audio-test-payload";
+        let cooked_fallback = cook_audio_opus(arbitrary, DEFAULT_OPUS_BITRATE_KBPS).unwrap();
+        let decoded_fallback = decode_cooked_opus(&cooked_fallback).unwrap();
+        assert_eq!(decoded_fallback.channels, 2);
+        assert_eq!(decoded_fallback.sample_rate, 48_000);
+        assert_eq!(decoded_fallback.loudness_dbfs_tenths, -160);
+        assert_eq!(decoded_fallback.payload, arbitrary);
     }
 }

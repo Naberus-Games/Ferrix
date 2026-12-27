@@ -1661,11 +1661,8 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
     if action == "saves" {
         return saves_cmd(args);
     }
-    if action == "open" {
-        let mut preview = args.clone();
-        let _ = option(&mut preview, "--project");
-        let _ = option(&mut preview, "--scene");
-        validate_open_view(preview.first().map(String::as_str))?;
+    if matches!(action.as_str(), "open" | "play") {
+        return play_workflow(action == "open", args);
     }
     let root = PathBuf::from(option(&mut args, "--project")?.ok_or("missing --project")?)
         .canonicalize()?;
@@ -1740,16 +1737,52 @@ pub fn execute(mut args: Vec<String>) -> Result<()> {
                 run(&mut cmd)
             }
         }
-        "open" => {
-            let view = args.first().cloned();
-            validate_open_view(view.as_deref())?;
-            args.remove(0);
-            play_scene(&root, &scene_path, args)
-        }
-        "play" => play_scene(&root, &scene_path, args),
         "build" => build_project(&root, args),
         _ => Err("unknown workflow".into()),
     }
+}
+
+fn play_workflow(is_open: bool, mut args: Vec<String>) -> Result<()> {
+    let project_arg = option(&mut args, "--project")?;
+    let scene_arg = option(&mut args, "--scene")?;
+    let pak_args = options_all(&mut args, "--pak")?;
+    let pak_dir_arg = option(&mut args, "--pak-dir")?;
+
+    if is_open {
+        let view = args.first().cloned();
+        validate_open_view(view.as_deref())?;
+        args.remove(0);
+    }
+
+    let has_paks = !pak_args.is_empty() || pak_dir_arg.is_some();
+    let root = match project_arg {
+        Some(raw) => Some(PathBuf::from(raw).canonicalize()?),
+        None if has_paks => None,
+        None => return Err("missing --project".into()),
+    };
+
+    if has_paks {
+        return play_from_paks(
+            root.as_deref(),
+            scene_arg.as_deref(),
+            &pak_args,
+            pak_dir_arg.as_deref(),
+            args,
+        );
+    }
+
+    let root = root.ok_or("missing --project")?;
+    let scene_path = match &scene_arg {
+        Some(s) => {
+            let p = PathBuf::from(s);
+            if p.is_absolute() { p } else { root.join(p) }
+        }
+        None => ferrix_cli::resolve_main_scene(&root),
+    };
+    if !scene_path.is_file() {
+        return Err(format!("missing {}", scene_path.display()).into());
+    }
+    play_scene(&root, &scene_path, args)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1768,7 +1801,7 @@ const fn timeline_cli_value(state: TimelineState) -> &'static str {
     }
 }
 
-fn resolve_flags_path(root: &Path, raw: &str) -> Result<PathBuf> {
+fn resolve_flags_path(root: Option<&Path>, raw: &str) -> Result<PathBuf> {
     if raw.trim().is_empty() {
         return Err("empty value for --flags".into());
     }
@@ -1779,23 +1812,58 @@ fn resolve_flags_path(root: &Path, raw: &str) -> Result<PathBuf> {
         }
         return Err(format!("missing --flags file {}", candidate.display()).into());
     }
-    let in_project = root.join(&candidate);
-    if in_project.is_file() {
-        return Ok(in_project);
+    if let Some(proj) = root {
+        let in_project = proj.join(&candidate);
+        if in_project.is_file() {
+            return Ok(in_project);
+        }
     }
     let in_cwd = env::current_dir()?.join(&candidate);
     if in_cwd.is_file() {
         return Ok(in_cwd);
     }
+    if let Some(proj) = root {
+        return Err(format!(
+            "missing --flags file {raw:?} (checked {} and {})",
+            proj.join(&candidate).display(),
+            in_cwd.display()
+        )
+        .into());
+    }
     Err(format!(
-        "missing --flags file {raw:?} (checked {} and {})",
-        in_project.display(),
+        "missing --flags file {raw:?} (checked {})",
         in_cwd.display()
     )
     .into())
 }
 
-fn parse_play_args(root: &Path, mut args: Vec<String>) -> Result<PlayInvocation> {
+fn resolve_pak_path(root: Option<&Path>, raw: &str, expect_dir: bool) -> Result<PathBuf> {
+    let flag_name = if expect_dir { "--pak-dir" } else { "--pak" };
+    if raw.trim().is_empty() {
+        return Err(format!("empty value for {flag_name}").into());
+    }
+    let matches_kind = |p: &Path| if expect_dir { p.is_dir() } else { p.is_file() };
+    let candidate = PathBuf::from(raw);
+    if candidate.is_absolute() {
+        if matches_kind(&candidate) {
+            return Ok(candidate.canonicalize()?);
+        }
+        return Err(format!("missing {flag_name} path {}", candidate.display()).into());
+    }
+    let in_cwd = env::current_dir()?.join(&candidate);
+    if matches_kind(&in_cwd) {
+        return Ok(in_cwd.canonicalize()?);
+    }
+    if let Some(proj) = root {
+        let in_project = proj.join(&candidate);
+        if matches_kind(&in_project) {
+            return Ok(in_project.canonicalize()?);
+        }
+    }
+    Err(format!("missing {flag_name} path {raw:?}").into())
+}
+
+fn parse_play_args(root: Option<&Path>, mut args: Vec<String>) -> Result<PlayInvocation> {
     let state_arg = option(&mut args, "--state")?;
     let spawn_arg = option(&mut args, "--spawn")?;
     let flags_arg = option(&mut args, "--flags")?;
@@ -1856,6 +1924,39 @@ fn parse_play_args(root: &Path, mut args: Vec<String>) -> Result<PlayInvocation>
     })
 }
 
+fn build_pak_play_invocation(
+    root: Option<&Path>,
+    scene_arg: Option<&str>,
+    pak_args: &[String],
+    pak_dir_arg: Option<&str>,
+    args: Vec<String>,
+) -> Result<PlayInvocation> {
+    let mut forwarded = Vec::new();
+    if let Some(raw_dir) = pak_dir_arg {
+        let resolved_dir = resolve_pak_path(root, raw_dir, true)?;
+        forwarded.push("--pak-dir".into());
+        forwarded.push(resolved_dir.display().to_string());
+    }
+    for raw_pak in pak_args {
+        let resolved_pak = resolve_pak_path(root, raw_pak, false)?;
+        forwarded.push("--pak".into());
+        forwarded.push(resolved_pak.display().to_string());
+    }
+    if let Some(scene_rel) = scene_arg {
+        if scene_rel.trim().is_empty() {
+            return Err("empty value for --scene".into());
+        }
+        forwarded.push("--scene".into());
+        forwarded.push(scene_rel.to_owned());
+    }
+    let parsed = parse_play_args(root, args)?;
+    forwarded.extend(parsed.forwarded_args);
+    Ok(PlayInvocation {
+        dev_overlay: parsed.dev_overlay,
+        forwarded_args: forwarded,
+    })
+}
+
 fn play_tool_cmd(dev_overlay: bool) -> Result<Command> {
     if !dev_overlay {
         return tool_cmd("horror_kit", "horror_kit", &[]);
@@ -1881,11 +1982,24 @@ fn play_tool_cmd(dev_overlay: bool) -> Result<Command> {
 }
 
 fn play_scene(root: &Path, scene_path: &Path, args: Vec<String>) -> Result<()> {
-    let invocation = parse_play_args(root, args)?;
+    let invocation = parse_play_args(Some(root), args)?;
     let mut cmd = play_tool_cmd(invocation.dev_overlay)?;
     cmd.arg("--scene")
         .arg(scene_path)
         .args(&invocation.forwarded_args);
+    run(&mut cmd)
+}
+
+fn play_from_paks(
+    root: Option<&Path>,
+    scene_arg: Option<&str>,
+    pak_args: &[String],
+    pak_dir_arg: Option<&str>,
+    args: Vec<String>,
+) -> Result<()> {
+    let invocation = build_pak_play_invocation(root, scene_arg, pak_args, pak_dir_arg, args)?;
+    let mut cmd = play_tool_cmd(invocation.dev_overlay)?;
+    cmd.args(&invocation.forwarded_args);
     run(&mut cmd)
 }
 
@@ -2337,7 +2451,7 @@ mod tests {
 
         let capture_abs = tmp.path().join("overlay_capture.png");
         let parsed = parse_play_args(
-            &proj,
+            Some(&proj),
             vec![
                 "--state".into(),
                 "DoubleExposure".into(),
@@ -2381,7 +2495,7 @@ mod tests {
             ("double_exposure", "double_exposure"),
             ("bleed", "double_exposure"),
         ] {
-            let inv = parse_play_args(&proj, vec!["--state".into(), raw.into()]).unwrap();
+            let inv = parse_play_args(Some(&proj), vec!["--state".into(), raw.into()]).unwrap();
             assert!(!inv.dev_overlay);
             assert_eq!(
                 inv.forwarded_args,
@@ -2521,5 +2635,117 @@ mod tests {
             "--json".into(),
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn play_and_open_scene_forward_pak_and_pak_dir_without_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pak_dir = tmp.path().join("dist_demo");
+        fs::create_dir_all(&pak_dir).unwrap();
+        let core_pak = pak_dir.join("core.pak");
+        let ep01_pak = pak_dir.join("ep01.pak");
+        ferrix_storage::PakBuilder::new("core")
+            .write_to(&core_pak)
+            .unwrap();
+        ferrix_storage::PakBuilder::new("ep01")
+            .write_to(&ep01_pak)
+            .unwrap();
+
+        let canon_dir = pak_dir.canonicalize().unwrap();
+        let canon_core = core_pak.canonicalize().unwrap();
+        let canon_ep01 = ep01_pak.canonicalize().unwrap();
+
+        // Direct invocation builder supports `--pak-dir`, repeatable `--pak`, and VFS `--scene` with `root = None`.
+        let inv = build_pak_play_invocation(
+            None,
+            Some("scenes/main.ron"),
+            &[
+                core_pak.display().to_string(),
+                ep01_pak.display().to_string(),
+            ],
+            Some(&pak_dir.display().to_string()),
+            vec![
+                "--state".into(),
+                "past".into(),
+                "--mute".into(),
+                "--smoke-test".into(),
+            ],
+        )
+        .unwrap();
+        assert!(!inv.dev_overlay);
+        assert_eq!(
+            inv.forwarded_args,
+            vec![
+                "--pak-dir".to_owned(),
+                canon_dir.display().to_string(),
+                "--pak".to_owned(),
+                canon_core.display().to_string(),
+                "--pak".to_owned(),
+                canon_ep01.display().to_string(),
+                "--scene".to_owned(),
+                "scenes/main.ron".to_owned(),
+                "--state".to_owned(),
+                "past".to_owned(),
+                "--mute".to_owned(),
+                "--smoke-test".to_owned(),
+            ]
+        );
+
+        // `ferrix play --pak-dir <dir> --scene scenes/main.ron` works WITHOUT `--project`
+        // (reaching play option validation instead of failing on missing `--project`).
+        let play_err = execute(vec![
+            "play".into(),
+            "--pak-dir".into(),
+            pak_dir.display().to_string(),
+            "--scene".into(),
+            "scenes/main.ron".into(),
+            "--bogus-pak-test".into(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            play_err.contains("unknown play option: --bogus-pak-test"),
+            "expected play without --project to validate play options, got: {play_err}"
+        );
+
+        // `ferrix open scene --pak <file>` also works WITHOUT `--project`.
+        let open_err = execute(vec![
+            "open".into(),
+            "scene".into(),
+            "--pak".into(),
+            core_pak.display().to_string(),
+            "--bogus-open-pak".into(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            open_err.contains("unknown play option: --bogus-open-pak"),
+            "expected open scene --pak without --project to route to play, got: {open_err}"
+        );
+
+        // Missing `--pak-dir` or missing `--pak` file fails clearly, and bare `ferrix play` still requires `--project`.
+        let missing_dir = execute(vec![
+            "play".into(),
+            "--pak-dir".into(),
+            tmp.path().join("no_such_dir").display().to_string(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing_dir.contains("missing --pak-dir path"),
+            "{missing_dir}"
+        );
+
+        let missing_pak = execute(vec![
+            "play".into(),
+            "--pak".into(),
+            tmp.path().join("no_such.pak").display().to_string(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(missing_pak.contains("missing --pak path"), "{missing_pak}");
+
+        let bare_play = execute(vec!["play".into()]).unwrap_err().to_string();
+        assert!(bare_play.contains("missing --project"), "{bare_play}");
     }
 }

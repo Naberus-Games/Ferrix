@@ -4,6 +4,7 @@ members = [
     # Core & Scene
     "crates/ferrix_core",
     "crates/ferrix_platform",
+    "crates/ferrix_platform_steam",
     "crates/ferrix_scene",
     "crates/ferrix_storage",
     # Rendering, Terrain & UI

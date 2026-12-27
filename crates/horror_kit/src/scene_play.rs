@@ -336,6 +336,7 @@ pub struct LiveScene {
     path: PathBuf,
     overrides_path: PathBuf,
     project_root: PathBuf,
+    pak_mount: Option<crate::pak_mount::PakMountedProject>,
     horror_mood: bool,
     last_mtime: Option<SystemTime>,
     last_scene_len: Option<u64>,
@@ -446,6 +447,7 @@ impl LiveScene {
             path: path.to_path_buf(),
             overrides_path,
             project_root,
+            pak_mount: None,
             horror_mood,
             last_mtime,
             last_scene_len,
@@ -495,6 +497,94 @@ impl LiveScene {
         let _ = live.refresh_scripts();
         live.seed_asset_watch_stamps();
         Ok(live)
+    }
+
+    /// Mount one or more seekable `.pak` archives via [`crate::pak_mount::PakMountedProject`]
+    /// and load `scene_rel` directly from the mounted archives (zero loose project files required).
+    ///
+    /// # Errors
+    /// Returns an error if any `.pak` cannot be mounted, `scene_rel` is absent, or scene parsing
+    /// fails.
+    pub fn load_from_paks(
+        pak_paths: &[PathBuf],
+        scene_rel: &str,
+        horror_mood: bool,
+    ) -> Result<Self, String> {
+        let mount = crate::pak_mount::PakMountedProject::mount_paks(pak_paths)?;
+        Self::load_from_pak_mount(mount, scene_rel, horror_mood)
+    }
+
+    /// Mount all `.pak` archives inside `pak_dir` in canonical priority order (`core.pak`,
+    /// `ep01.pak`..`ep06.pak`, ...) and load `scene_rel`.
+    ///
+    /// # Errors
+    /// Returns an error if `pak_dir` cannot be mounted, `scene_rel` is absent, or parsing fails.
+    pub fn load_from_pak_dir(
+        pak_dir: &Path,
+        scene_rel: &str,
+        horror_mood: bool,
+    ) -> Result<Self, String> {
+        let mount = crate::pak_mount::PakMountedProject::mount_pak_dir(pak_dir)?;
+        Self::load_from_pak_mount(mount, scene_rel, horror_mood)
+    }
+
+    /// Mount `.pak` sources (optional `pak_dir` plus optional explicit override `pak_paths`) and
+    /// load `scene_rel` (or auto-resolve the default entry scene when `scene_rel` is `None`).
+    ///
+    /// # Errors
+    /// Returns an error if mounting fails, no scene entry can be resolved, or parsing fails.
+    pub fn load_from_pak_sources(
+        pak_paths: &[PathBuf],
+        pak_dir: Option<&Path>,
+        scene_rel: Option<&str>,
+        horror_mood: bool,
+    ) -> Result<Self, String> {
+        let mount = crate::pak_mount::PakMountedProject::mount_sources(pak_paths, pak_dir)?;
+        let resolved_rel = match scene_rel {
+            Some(rel) => rel.to_owned(),
+            None => mount.resolve_default_scene_rel()?,
+        };
+        Self::load_from_pak_mount(mount, &resolved_rel, horror_mood)
+    }
+
+    /// Load `scene_rel` from an already-mounted [`crate::pak_mount::PakMountedProject`],
+    /// taking ownership so the hydrated staging root remains alive for the lifetime of the scene.
+    ///
+    /// # Errors
+    /// Returns an error if `scene_rel` is missing from the `.pak` archives or fails to parse.
+    pub fn load_from_pak_mount(
+        mount: crate::pak_mount::PakMountedProject,
+        scene_rel: &str,
+        horror_mood: bool,
+    ) -> Result<Self, String> {
+        let staged_scene = mount.resolve_scene_path(scene_rel)?;
+        let mut live = Self::load(&staged_scene, horror_mood)?;
+        let root = mount.root_dir().to_path_buf();
+        // Ensure MeshAsset paths resolve relative to the mounted project root even for nested scenes.
+        for (_, asset) in live.world.query_mut::<ferrix_render::scene::MeshAsset>() {
+            if !asset.path.is_file()
+                && asset.file.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+            {
+                asset.path = std::sync::Arc::new(root.join(&asset.file));
+            }
+        }
+        live.project_root = root;
+        live.scripts = scripts(&live.world, &live.project_root);
+        let _ = live.refresh_scripts();
+        live.seed_asset_watch_stamps();
+        live.pak_mount = Some(mount);
+        Ok(live)
+    }
+
+    /// Borrow the active [`crate::pak_mount::PakMountedProject`] when loaded from `.pak` archives.
+    #[must_use]
+    pub const fn pak_mount(&self) -> Option<&crate::pak_mount::PakMountedProject> {
+        self.pak_mount.as_ref()
     }
 
     /// Project root directory resolved from the loaded scene path.
@@ -3276,5 +3366,324 @@ mod tests {
         assert!(horror.volumetric_scattering().abs() < f32::EPSILON);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn minimal_valid_glb_bytes() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for v in [
+            [0.0_f32, 0.0, 0.0],
+            [1.0_f32, 0.0, 0.0],
+            [0.0_f32, 1.0, 0.0],
+        ] {
+            for c in v {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for idx in [0u16, 1, 2] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":6}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total_len = u32::try_from(12 + 8 + json.len() + 8 + bin.len()).unwrap();
+        let mut glb = Vec::with_capacity(total_len as usize);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&total_len.to_le_bytes());
+        glb.extend_from_slice(&u32::try_from(json.len()).unwrap().to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&u32::try_from(bin.len()).unwrap().to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn live_scene_loads_and_simulates_60_ticks_from_paks_only_after_deleting_source_project() {
+        use ferrix_storage::PakBuilder;
+
+        let workspace = unique_tmp_dir("ferrix-pak-only-e2e");
+        let src_proj = workspace.join("src_project");
+        let pak_dir = workspace.join("dist_paks");
+        std::fs::create_dir_all(src_proj.join(".ferrix")).unwrap();
+        std::fs::create_dir_all(src_proj.join("scenes")).unwrap();
+        std::fs::create_dir_all(src_proj.join("scripts")).unwrap();
+        std::fs::create_dir_all(src_proj.join("assets/meshes")).unwrap();
+        std::fs::create_dir_all(src_proj.join("assets/materials")).unwrap();
+
+        let scene_ron = r#"(
+    version: 1,
+    kind: Scene,
+    entities: [
+        (
+            id: 1,
+            name: Some("Floor"),
+            transform: Some((
+                translation: (0.0, 0.0, 0.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (20.0, 0.2, 20.0),
+            )),
+            components: [
+                (key: "ferrix.visual", value: (shape: Plane, color: (0.25, 0.25, 0.28), roughness: 0.85, emissive: 0.0)),
+            ],
+        ),
+        (
+            id: 2,
+            name: Some("RelicCrate"),
+            transform: Some((
+                translation: (0.0, 1.0, -4.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+            components: [
+                (key: "ferrix.visual", value: (shape: Box, color: (0.4, 0.4, 0.4), roughness: 0.6, emissive: 0.0)),
+                (key: "ferrix.mesh", value: (file: "assets/meshes/crate.glb")),
+                (key: "ferrix.material", value: (primary: Some("assets/materials/rust.mat.ron"))),
+                (key: "ferrix.script", value: (kind: Custom, speed: 1.0, amplitude: 0.0, file: "scripts/pulse.fx")),
+            ],
+        ),
+        (
+            id: 3,
+            name: Some("Lantern"),
+            transform: Some((
+                translation: (1.5, 2.5, -3.5),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+            components: [
+                (key: "ferrix.light", value: (color: (0.8, 0.9, 1.0), intensity: 4.0, range: 10.0)),
+            ],
+        ),
+        (
+            id: 4,
+            name: Some("StartSpawn"),
+            transform: Some((
+                translation: (0.0, 0.0, 2.5),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+            components: [
+                (key: "ferrix.spawn", value: (id: "entry", timeline: All, yaw: 0.0)),
+            ],
+        ),
+    ],
+)"#;
+
+        let mut overrides = SceneOverrides::default();
+        overrides.environment.fog_density = Some(0.075);
+        overrides.environment.exposure = Some(1.45);
+        overrides.entities.insert(
+            2,
+            EntityOverride {
+                translation: Some([0.5, 1.25, -4.5]),
+                color: Some([0.85, 0.35, 0.2]),
+                ..EntityOverride::default()
+            },
+        );
+        let hud_ron = ferrix_ui::UiTree::new(ferrix_ui::UiNode::new("pak_hud"))
+            .to_ron()
+            .unwrap();
+        let script_src =
+            "fn _process(node, dt) { node.rot_y += dt * 2.5; node.emissive = 1.75; node }\n";
+        let glb_bytes = minimal_valid_glb_bytes();
+
+        std::fs::write(src_proj.join("scenes/main.ron"), scene_ron).unwrap();
+        overrides
+            .save_atomic(&src_proj.join("scenes/main.overrides.ron"))
+            .unwrap();
+        std::fs::write(src_proj.join(".ferrix/hud.ron"), &hud_ron).unwrap();
+        std::fs::write(src_proj.join("scripts/pulse.fx"), script_src).unwrap();
+        std::fs::write(
+            src_proj.join("assets/materials/rust.mat.ron"),
+            "(name: \"rust\")\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src_proj.join("assets/materials/rust.wgsl"),
+            "// staged material shader\n",
+        )
+        .unwrap();
+        std::fs::write(src_proj.join("assets/meshes/crate.glb"), &glb_bytes).unwrap();
+
+        // Pack core.pak (shared runtime assets) and ep01.pak (scene + overrides + overriding script).
+        let core_pak = pak_dir.join("core.pak");
+        let ep01_pak = pak_dir.join("ep01.pak");
+        let mut core_builder = PakBuilder::new("core").with_demo_guard(true);
+        core_builder
+            .add_file(
+                ".ferrix/hud.ron",
+                &src_proj.join(".ferrix/hud.ron"),
+                "core",
+                "all",
+            )
+            .unwrap()
+            .add_file(
+                "assets/meshes/crate.glb",
+                &src_proj.join("assets/meshes/crate.glb"),
+                "core",
+                "all",
+            )
+            .unwrap()
+            .add_file(
+                "assets/materials/rust.mat.ron",
+                &src_proj.join("assets/materials/rust.mat.ron"),
+                "core",
+                "all",
+            )
+            .unwrap()
+            .add_file(
+                "assets/materials/rust.wgsl",
+                &src_proj.join("assets/materials/rust.wgsl"),
+                "core",
+                "all",
+            )
+            .unwrap()
+            .add_bytes(
+                "scripts/pulse.fx",
+                "core",
+                "all",
+                b"fn _process(node, dt) { node.emissive = 0.1; node }\n",
+            )
+            .unwrap();
+        core_builder.write_to(&core_pak).unwrap();
+
+        let mut ep01_builder = PakBuilder::new("ep01").with_demo_guard(true);
+        ep01_builder
+            .add_file(
+                "scenes/main.ron",
+                &src_proj.join("scenes/main.ron"),
+                "ep01",
+                "all",
+            )
+            .unwrap()
+            .add_file(
+                "scenes/main.overrides.ron",
+                &src_proj.join("scenes/main.overrides.ron"),
+                "ep01",
+                "all",
+            )
+            .unwrap()
+            .add_file(
+                "scripts/pulse.fx",
+                &src_proj.join("scripts/pulse.fx"),
+                "ep01",
+                "all",
+            )
+            .unwrap();
+        ep01_builder.write_to(&ep01_pak).unwrap();
+
+        // Delete the entire source project directory so ZERO loose files remain!
+        std::fs::remove_dir_all(&src_proj).unwrap();
+        assert!(!src_proj.exists());
+
+        // Load LiveScene exclusively from the two .pak files.
+        let mut live = LiveScene::load_from_paks(
+            &[core_pak.clone(), ep01_pak.clone()],
+            "scenes/main.ron",
+            false,
+        )
+        .unwrap();
+
+        // Verify .overrides.ron from ep01.pak layered cleanly.
+        assert!((live.exposure() - 1.45).abs() < 1e-5);
+        assert!((live.environment().fog_density - 0.075).abs() < 1e-5);
+
+        let crate_entity = live
+            .world
+            .query::<SceneId>()
+            .find(|(_, sid)| sid.0 == 2)
+            .map(|(e, _)| e)
+            .unwrap();
+        assert_eq!(
+            live.world
+                .get::<Transform>(crate_entity)
+                .unwrap()
+                .translation,
+            Vec3::new(0.5, 1.25, -4.5)
+        );
+        assert_eq!(
+            live.world.get::<Visual>(crate_entity).unwrap().color,
+            [0.85, 0.35, 0.2]
+        );
+
+        // Verify MeshAsset resolves to the hydrated GLB (not the deleted source project).
+        let mesh_path = live
+            .world
+            .get::<ferrix_render::scene::MeshAsset>(crate_entity)
+            .unwrap()
+            .path
+            .as_ref()
+            .clone();
+        assert!(!mesh_path.starts_with(&src_proj));
+        assert!(mesh_path.is_file());
+        assert_eq!(std::fs::read(&mesh_path).unwrap(), glb_bytes);
+
+        // Verify .ferrix/hud.ron was hydrated from core.pak.
+        let staged_hud = live.project_root().join(".ferrix/hud.ron");
+        assert!(staged_hud.is_file());
+        let parsed_hud =
+            ferrix_ui::UiTree::from_ron(&std::fs::read_to_string(&staged_hud).unwrap()).unwrap();
+        assert_eq!(parsed_hud.root.id, "pak_hud");
+
+        // Run 60 ticks of 120 Hz simulation and confirm ep01.pak's overriding .fx script ran.
+        let initial_z = live.player_pos.z;
+        live.step_headless(
+            60,
+            PlayInput {
+                forward: 0.6,
+                ..PlayInput::default()
+            },
+        );
+        let snap = live.snapshot();
+        assert!((snap.elapsed - 60.0 * ferrix_physics::STEP).abs() < 1e-4);
+        assert!(
+            snap.player_pos[2] < initial_z - 0.2,
+            "player should move forward"
+        );
+        let crate_vis = live.world.get::<Visual>(crate_entity).unwrap();
+        assert!(
+            (crate_vis.emissive - 1.75).abs() < 1e-5,
+            "expected ep01.pak pulse.fx override to set emissive=1.75, got {}",
+            crate_vis.emissive
+        );
+        let (crate_yaw, _, _) = live
+            .world
+            .get::<Transform>(crate_entity)
+            .unwrap()
+            .rotation
+            .to_euler(glam::EulerRot::YXZ);
+        assert!(
+            crate_yaw.abs() > 0.5,
+            "expected pulse.fx to rotate crate over 60 ticks, got yaw={crate_yaw}"
+        );
+        let (objs, lights, _) = live.collect_drawables();
+        assert_eq!(objs.len(), 2);
+        assert_eq!(lights.len(), 1);
+
+        // Dropping LiveScene cleans up its private runtime staging directory.
+        let staged_root = live.project_root().to_path_buf();
+        assert!(staged_root.is_dir());
+        drop(live);
+        assert!(
+            !staged_root.exists(),
+            "staging directory must be deleted on drop"
+        );
+
+        // Directory mount auto-discovers core.pak -> ep01.pak and resolves scenes/main.ron.
+        let dir_live = LiveScene::load_from_pak_sources(&[], Some(&pak_dir), None, false).unwrap();
+        assert!((dir_live.exposure() - 1.45).abs() < 1e-5);
+        assert_eq!(dir_live.pak_mount().unwrap().mounted_paks().len(), 2);
+
+        let _ = std::fs::remove_dir_all(workspace);
     }
 }

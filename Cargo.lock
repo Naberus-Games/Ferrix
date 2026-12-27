@@ -1158,6 +1158,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrix_platform_steam"
+version = "0.1.0"
+dependencies = [
+ "ferrix_platform",
+ "ron",
+ "serde",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ferrix_plugin"
 version = "0.1.0"
 dependencies = [
@@ -1680,6 +1692,7 @@ dependencies = [
  "ferrix_render",
  "ferrix_scene",
  "ferrix_script",
+ "ferrix_storage",
  "ferrix_terrain",
  "ferrix_ui",
  "glam 0.34.3",

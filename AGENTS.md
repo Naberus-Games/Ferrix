@@ -12,7 +12,10 @@ description: Ferrix Rust game engine contributor and Google Antigravity agent gu
   `blender-addon-spec.md`, `antigravity-playbook.md`, `usage.md`,
   `benchmarks.md`, `verification.md`, `docs/archive/`, and `docs/images/`), `.agents/`
   (`rules/` and `skills/`), `assets/icons/`, and `tools/` (Blender 5.0 MCP add-on,
-  ANGLE staging, icon/font baking, and release benchmark sweep scripts).
+  ANGLE staging, icon/font baking, and release benchmark sweep scripts). Local
+  game projects (such as `games/hintless/`) live under `/games/`, which is
+  gitignored by Ferrix so game repositories can be version-controlled
+  independently (e.g., with Diversion `dv`).
 - **Single agent guide**: `AGENTS.md` is the canonical contributor/agent guide
   (do not recreate lowercase `agent.md` symlinks).
 - **Licensing & metadata**: Dual-licensed under `MIT OR Apache-2.0`
@@ -75,8 +78,10 @@ run directly from the CLI and MCP server.
   `ecs_apply_tx` with the queried revision. Put explicit `scene_diff_sync`
   save last. Each new process starts at revision zero. A dry run expires on
   exit. The visible preview reads disk and cannot see an unsaved MCP world.
-- To interactively preview or play a scene with live disk reload, run
-  `ferrix play --project DIR [--scene PATH] [--state all|past|present|ash|double_exposure] [--spawn ID] [--flags FILE.ron] [--dev-overlay] [--capture-out FILE.png] [--mute] [--upscale]`
+- To interactively preview or play a scene with live disk reload (or directly
+  from packed `.pak` archives via `ferrix_storage::vfs::AssetVfs`), run
+  `ferrix play --project DIR [--scene PATH] [--state all|past|present|ash|double_exposure] [--spawn ID] [--flags FILE.ron] [--dev-overlay] [--capture-out FILE.png] [--mute] [--upscale]`,
+  `ferrix play --pak FILE.pak|--pak-dir DIR [--scene PATH] [--mute]`,
   or `ferrix open scene --project DIR [--scene PATH]` (which launches Play Mode;
   legacy GPUI views `open editor|ui|code|assets|timeline` were retired in Phase 1).
   The runtime debug overlay (`ferrix_ui::dev_overlay` / `horror_kit` `--dev-overlay`)
@@ -131,9 +136,9 @@ run directly from the CLI and MCP server.
 | Workflow | Ferrix today | Next capability to verify |
 | --- | --- | --- |
 | [Godot command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) | Standalone installable CLI (`ferrix install` / `ferrix doctor --targets`), reusable `.ferrix/export.ron` presets, deterministic release packaging (`ferrix package`/`release` generating Homebrew/winget/Debian manifests, dry-run signing plans, and cross-target matrix probes), shared Demo/Full-Game save fixture testing (`ferrix saves test`), ElevenLabs dialogue stem sync (`ferrix audio-sync`), episodic `.pak` depot packing (`ferrix pack [--demo]`), strict 3-gate release validation (`ferrix check --strict [--demo]`), project creation, multi-scene `--scene` entry points, scene/prefab/mesh/HUD transactions, script syntax and HUD checks, headless 120 Hz `play-test` assertions, host builds and windowed Play Mode | Signed live release distribution channels (Homebrew tap, winget PR, APT repo) and real cross-compiled target artifacts |
-| [Unreal BuildCookRun](https://dev.epicgames.com/documentation/en-us/unreal-engine/build-operations-cooking-packaging-deploying-and-running-projects-in-unreal-engine) | Asset locks, lowercase portable path enforcement (`validate_portable_rel_path`), sparse sync, meshlet cooking, target-aware content-addressed incremental cook cache (`ferrix_storage::cook_cache`, `ferrix cook --target` with KTX2/Opus container cooking and `QualityTier` `RtOnly` stripping on fallback tiers), seekable Zstd `.pak` archives (`ferrix_storage::pak`, `ferrix pack [--demo]`), host runtime compilation and deterministic package manifests | Target SDK builds, live signing/notarization, deployment and on-device test reports. Mobile bundle layouts alone do not verify mobile execution |
+| [Unreal BuildCookRun](https://dev.epicgames.com/documentation/en-us/unreal-engine/build-operations-cooking-packaging-deploying-and-running-projects-in-unreal-engine) | Asset locks, lowercase portable path enforcement (`validate_portable_rel_path`), sparse sync, meshlet cooking, target-aware content-addressed incremental cook cache (`ferrix_storage::cook_cache`, `ferrix cook --target` with KTX2/Opus container cooking + pure-Rust runtime decoders and `QualityTier` `RtOnly` stripping on fallback tiers), seekable Zstd `.pak` archives (`ferrix_storage::pak`, `ferrix pack [--demo]`), runtime `.pak` mounting via `ferrix_storage::vfs::AssetVfs` (`--pak` / `--pak-dir` in `horror_kit` and `ferrix play`), host runtime compilation and deterministic package manifests | Target SDK builds, live signing/notarization, deployment and on-device test reports. Mobile bundle layouts alone do not verify mobile execution |
 | Automated authoring | Shared `ferrix_scene` CLI and MCP schema (20 native MCP tools including `validate_depot` and `override_patch`, 46 with `--with-blender`; `schemars::JsonSchema` `ferrix.timeline`/`pack`/`quality_tier`/`light_class`/marker codecs, deterministic `.overrides.ron` sidecar layering, and `ferrix schema --out schemas/` JSON Schema 2020-12 export), feature-gated `ferrix_ui` / `horror_kit` `dev-overlay` (`ferrix play --state\|--spawn\|--flags\|--dev-overlay`, stripped from release builds), pure-Rust `ferrix mcp --with-blender` (live TCP + headless Blender 5.0 batch fallback), modular Blender 5.0 Extensions add-on with 4 N-Sidebar authoring panels (`FERRIX_PT_connection`, `FERRIX_PT_collections`, `FERRIX_PT_entity`, `FERRIX_PT_validate`), 26 `blender_*` MCP/headless tools (including 52 standard ARKit/FACS channels, collection scaffolding, markers, collision proxies, PBR material/map baking, validation, and scene export), `ferrix blender doctor\|install\|exec\|export` with incremental `.blend` -> multi-collection `.glb` + `.ron` cooking & `AssetLock` registration, full-scene PBR + GLB + HUD offscreen capture (`ferrix scene render`), headless 120 Hz `game_play` with POV capture, individual HUD widget transactions, prefab save/instantiate, procedural B-Rep `.glb` mesh generation, digital sculpting + dyntopo + Surface Nets voxel remesh (`sculpt_mesh`), skeletal rigging + heat-diffusion auto-weight + weight painting (`rig_mesh`), Two-Bone/FABRIK IK + Bézier sequencer + animated skinned `.glb` baking (`ik_animate`), keyframe animation curve editing (`anim_edit`), reusable Bézier easing presets (`ferrix_anim::curves`), multi-texture & tangent-space normal-map PBR material graphs (`ferrix_bmesh::material`, `SceneRenderer` TBN perturbation + live multi-texture disk hot-reload, `material_create`), multi-object `.ron` `ferrix.material` slot binding, and sandboxed Wasm plugin execution (`plugin_run`) | Full automated Blender GUI visual regression runs on Windows and Linux |
-| Runtime coverage | `ferrix_platform` (`SaveStore` shared Demo/Full-Game saves + `v1->v2->v3` forward migrations, `Storefront` deferred demo achievements & depot entitlements, `AppLifecycle` suspend/resume & gamepad focus), `SceneRenderer` dynamic storage buffer scaling (`MAX_SCENE_ENTITIES = 16_384`), `SceneRenderMode` (`Forward`/`RtOnly`/`FallbackBaked` + `IrradianceProbeGrid`), volumetric flashlight scattering, multi-node `.glb` inspection (tangents/UV1/52 FACS morphs), live multi-texture hot-reload, PBR, shadows, physics, audio, navigation, animation, scripts, input, HUD with localization (`ferrix_ui::l10n`) & WCAG 2.1 accessibility/high-contrast/UI-scale/keyboard-focus (`ferrix_ui::a11y`), procedural heightfield terrain (`ferrix_terrain`) + streaming terrain GPU paging (`TerrainPager` + `TerrainGpuPager`), headless `ferrix_net` multiplayer replication (`ferrix.net` scene codec, delta snapshots, spatial interest, prediction/rollback, deterministic loopback), cross-platform upscaler adapter layer (`ferrix_render::upscale::backends`: MetalFX/DLSS/FSR/portable probing & fallback chains, Halton jitter, quality presets), opt-in macOS MetalFX spatial/temporal upscaling (`cube --features metalfx --metalfx`), and recorded Apple M5 Pro Metal release benchmark evidence (`docs/benchmarks.md`, `tools/bench_evidence.py`) | Real network socket/QUIC/relay transport, live Windows/Linux DLSS & FSR hardware runs and benchmarks, and cross-platform/mobile thermal performance evidence |
+| Runtime coverage | `ferrix_platform` (`SaveStore` shared Demo/Full-Game saves + `v1->v2->v3` forward migrations, `Storefront` deferred demo achievements & depot entitlements, `AppLifecycle` suspend/resume & gamepad focus), `ferrix_platform_steam` (`SteamCloudSaveStore`, `SteamStorefront`, Valve `.acf` depot parser, user-scoped `{64BitSteamID}` shared saves, deferred Demo->Full-Game achievements, optional `steam-sdk` gate), `ferrix_storage::vfs::AssetVfs` (`--pak` / `--pak-dir` `.pak`-only playback in `horror_kit` and `ferrix play`), `SceneRenderer` dynamic storage buffer scaling (`MAX_SCENE_ENTITIES = 16_384`), `SceneRenderMode` (`Forward`, multi-instance 64-bit `Rg32Uint` VisBuffer + temporal/spatial ReSTIR diffuse GI in `RtOnly` with analytic + `wgpu_ray_query` variants, and `FallbackBaked` + `IrradianceProbeGrid`), volumetric flashlight scattering, multi-node `.glb` inspection (tangents/UV1/52 FACS morphs), live multi-texture hot-reload, PBR, shadows, physics, audio, navigation, animation, scripts, input, HUD with localization (`ferrix_ui::l10n`) & WCAG 2.1 accessibility/high-contrast/UI-scale/keyboard-focus (`ferrix_ui::a11y`), procedural heightfield terrain (`ferrix_terrain`) + streaming terrain GPU paging (`TerrainPager` + `TerrainGpuPager`), headless `ferrix_net` multiplayer replication (`ferrix.net` scene codec, delta snapshots, spatial interest, prediction/rollback, deterministic loopback), cross-platform upscaler adapter layer (`ferrix_render::upscale::backends`: MetalFX/DLSS/FSR/portable probing & fallback chains, Halton jitter, quality presets), opt-in macOS MetalFX spatial/temporal upscaling (`cube --features metalfx --metalfx`), and recorded Apple M5 Pro Metal release benchmark evidence (`docs/benchmarks.md`, `tools/bench_evidence.py`) | Real network socket/QUIC/relay transport, live Windows/Linux DLSS & FSR hardware runs and benchmarks, and cross-platform/mobile thermal performance evidence |
 
 Distinguish the sandbox's 60 Hz velocity step and cube-only PNG from the
 120 Hz gameplay host and real scene preview. Track gaps as work to verify,
@@ -446,6 +451,32 @@ and update this table when the implementation and tests land.
     and `ferrix check --strict [--demo] [--target]` (3 release gates: Spoiler-Leak,
     Reference Integrity, Portability). `ferrix_mcp` adds `validate_depot` and
     `override_patch` (20 native tools total, 46 with `--with-blender`).
+- Runtime `.pak` VFS, Multi-Instance VisBuffer + ReSTIR GI & Steam Platform (`ferrix_platform_steam`):
+  - `crates/ferrix_platform_steam` (zero `gpui`/`wgpu`/`ferrix_cli`/`ferrix_mcp`/`rmcp`
+    deps, `#![forbid(unsafe_code)]`, Rust 1.87+, optional `steam-sdk` feature gate)
+    provides `SteamCloudSaveStore` (user-scoped `<shared_save_root>/<64BitSteamID>/`
+    shared across Demo & Full-Game builds, deterministic `steam_cloud_manifest.ron`,
+    offline cloud-mirror conflict resolution, and delegated `v1 -> v2 -> v3`
+    migrations) and `SteamStorefront` (pure-Rust Valve KeyValues `.acf` parser for
+    `ep01`..`ep06` DLC depot detection, offline fallback, and deferred Demo ->
+    Full-Game achievement unlocking).
+  - `ferrix_storage::vfs::AssetVfs` mounts seekable Zstd `.pak` archives
+    deterministically (`core.pak` followed by `ep01.pak`..`ep06.pak` with higher
+    episode override priority) alongside optional loose-directory fallback, paired
+    with pure-Rust KTX2 (`decode_cooked_ktx2`) and Opus (`decode_cooked_opus`)
+    runtime decoders. `horror_kit` and `ferrix play` / `ferrix open scene` accept
+    `--pak <file.pak>` and `--pak-dir <dir>` to boot and simulate full projects
+    directly from `.pak` files with zero loose project files on disk.
+  - `SceneRenderer` wires multi-instance 64-bit `Rg32Uint` visibility buffer
+    rasterization + 1-bounce temporal/spatial ReSTIR diffuse GI resolve
+    (`crates/ferrix_render/src/scene/visbuffer.rs` + `visbuffer.wgsl`) when
+    `SceneRenderMode::RtOnly` is active, supporting both analytic scene-instance
+    shadow traversal and an optional `enable wgpu_ray_query;` hardware shader
+    variant while keeping `Forward`, `FallbackBaked`, resize recovery, and
+    `dev-overlay` wireframes intact.
+  - Local game repositories (e.g., `games/hintless/`, version-controlled
+    independently with Diversion `dv`) live under `/games/`, which is ignored by
+    Ferrix's root `.gitignore`.
 
 Keep `ferrix_core` genre-independent and usable headlessly. Keep rendering,
 editor dependencies, platform UI and game logic outside the core. The active
