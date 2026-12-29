@@ -270,8 +270,8 @@ pub fn drawables_png(
         120.0,
     ) * view;
 
-    // First encode kicks off background GLB loads; wait briefly until they finish.
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // First encode kicks off background GLB loads; wait until they finish (supports 4K assets).
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         renderer.encode(

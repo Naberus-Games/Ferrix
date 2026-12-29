@@ -30,6 +30,7 @@ pub struct DevOverlayHost {
     frame_times_ms: VecDeque<f32>,
     last_telemetry_update: Instant,
     dirty_tree: bool,
+    wireframes_generation: u64,
     last_size: [u32; 2],
     last_scale_bits: u32,
 }
@@ -50,6 +51,7 @@ impl DevOverlayHost {
             frame_times_ms: VecDeque::with_capacity(TELEMETRY_WINDOW),
             last_telemetry_update: Instant::now(),
             dirty_tree: true,
+            wireframes_generation: 1,
             last_size: [0, 0],
             last_scale_bits: 0,
         };
@@ -61,6 +63,7 @@ impl DevOverlayHost {
     pub fn toggle_visible(&mut self) {
         self.state.visible = !self.state.visible;
         self.dirty_tree = true;
+        self.wireframes_generation = self.wireframes_generation.wrapping_add(1);
     }
 
     /// Returns `true` while the overlay UI is visible.
@@ -73,6 +76,12 @@ impl DevOverlayHost {
     #[must_use]
     pub const fn wireframes(&self) -> WireframeToggles {
         self.state.wireframes
+    }
+
+    /// Monotonic counter bumped whenever overlay actions or scene sync alter wireframe state.
+    #[must_use]
+    pub const fn wireframes_generation(&self) -> u64 {
+        self.wireframes_generation
     }
 
     /// Borrow the current [`DevOverlayState`] model.
@@ -121,6 +130,7 @@ impl DevOverlayHost {
             frame_ms: avg_ms,
         };
         self.dirty_tree = true;
+        self.wireframes_generation = self.wireframes_generation.wrapping_add(1);
     }
 
     /// Refresh overlay readouts from `live` (called on startup and after hot reloads).
@@ -174,6 +184,7 @@ impl DevOverlayHost {
         }
         if changed {
             self.dirty_tree = true;
+            self.wireframes_generation = self.wireframes_generation.wrapping_add(1);
         }
     }
 
@@ -272,6 +283,7 @@ impl DevOverlayHost {
             },
         }
         self.dirty_tree = true;
+        self.wireframes_generation = self.wireframes_generation.wrapping_add(1);
     }
 
     /// Re-solve layout only on state/viewport changes, then composite post-upscale on top of HUD.

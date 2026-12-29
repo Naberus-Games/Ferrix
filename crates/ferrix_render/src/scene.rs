@@ -7,6 +7,7 @@ use crate::{DEPTH, FRAME_SLOTS, MAX_SCENE_ENTITIES, SAMPLES};
 pub use assets::{GlbAssetSummary, GlbPartInfo, MeshAsset, inspect_glb_bytes};
 use bytemuck::{Pod, Zeroable};
 use ferrix_core::prelude::{Mat4, Vec3};
+pub use meshlet_cull::SceneCullStats;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -799,6 +800,7 @@ struct FrameUniforms {
     probe_ground: [f32; 4],
     lights: [GpuLight; MAX_SCENE_LIGHTS],
     shadows: [[f32; 16]; shadows::LAYERS],
+    inv_view_projection: [f32; 16],
 }
 
 #[repr(C)]
@@ -870,7 +872,7 @@ struct Targets {
 
 impl Targets {
     fn new(device: &Device, format: TextureFormat, width: u32, height: u32) -> Self {
-        let attachment = |label, format| {
+        let attachment = |label, format, usage| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -883,17 +885,32 @@ impl Targets {
                     sample_count: SAMPLES,
                     dimension: wgpu::TextureDimension::D2,
                     format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    usage,
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 })
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
         Self {
-            color: attachment("Scene MSAA color", format),
-            depth: attachment("Scene depth", DEPTH),
+            color: attachment(
+                "Scene MSAA color",
+                format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ),
+            depth: attachment(
+                "Scene depth",
+                DEPTH,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrawPass {
+    Shadow(usize),
+    MainPass1,
+    MainPass2,
 }
 
 struct CompiledMaterial {
@@ -916,12 +933,15 @@ pub struct SceneRenderer {
     shadows: shadows::Shadows,
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
     debug_line_pipeline: wgpu::RenderPipeline,
     visbuffer_debug_line_pipeline: wgpu::RenderPipeline,
     visbuffer: Option<visbuffer::SceneVisBuffer>,
     was_visbuffer_last_frame: bool,
     debug_line_buffers: [Option<wgpu::Buffer>; FRAME_SLOTS],
     debug_line_capacities: [usize; FRAME_SLOTS],
+    debug_line_slot_revisions: [u64; FRAME_SLOTS],
+    debug_lines_revision: u64,
     debug_line_vertices: Vec<DebugLineVertex>,
     exposure: f32,
     render_mode: SceneRenderMode,
@@ -1091,6 +1111,45 @@ impl SceneRenderer {
             cache: None,
         });
 
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Scene sky layout"),
+            bind_group_layouts: &[Some(&frame_layout)],
+            immediate_size: 0,
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Ferrix atmospheric sky"),
+            layout: Some(&sky_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sky"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sky"),
+                targets: &[Some(format.into())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: SAMPLES,
+                ..Default::default()
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+
         let debug_line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene_debug_lines.wgsl"),
             source: wgpu::ShaderSource::Wgsl(DEBUG_LINE_WGSL.into()),
@@ -1229,7 +1288,9 @@ impl SceneRenderer {
         });
         let hardware_ray_query = device_supports_hardware_ray_query(device);
 
-        let meshlet_cull = meshlet_cull::SceneMeshletCuller::new(device);
+        let targets = Targets::new(device, format, width, height);
+        let meshlet_cull =
+            meshlet_cull::SceneMeshletCuller::new(device, &targets.depth, width, height);
         let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Material graph sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1293,12 +1354,15 @@ impl SceneRenderer {
             shadows,
             pipeline_layout,
             pipeline,
+            sky_pipeline,
             debug_line_pipeline,
             visbuffer_debug_line_pipeline,
             visbuffer,
             was_visbuffer_last_frame: false,
             debug_line_buffers: [None, None, None],
             debug_line_capacities: [0; FRAME_SLOTS],
+            debug_line_slot_revisions: [0; FRAME_SLOTS],
+            debug_lines_revision: 1,
             debug_line_vertices: Vec::new(),
             exposure: DEFAULT_EXPOSURE,
             render_mode: SceneRenderMode::default(),
@@ -1322,9 +1386,9 @@ impl SceneRenderer {
             slot: 0,
             staging: Vec::new(),
             format,
-            targets: Targets::new(device, format, width, height),
+            targets,
             viewport_height: height.max(1),
-            meshlet_pixel_error: 1.0,
+            meshlet_pixel_error: 0.25,
             color_store: if device.adapter_info().name.starts_with("ANGLE (") {
                 wgpu::StoreOp::Store
             } else {
@@ -1456,6 +1520,7 @@ impl SceneRenderer {
                 color: line.color,
             });
         }
+        self.debug_lines_revision = self.debug_lines_revision.wrapping_add(1).max(1);
     }
 
     /// Invalidate a cached `.glb` mesh asset so it reloads asynchronously from disk on the next frame.
@@ -1474,6 +1539,23 @@ impl SceneRenderer {
         if pixel_error.is_finite() {
             self.meshlet_pixel_error = pixel_error.max(0.0);
         }
+    }
+
+    /// Enable or disable 2-pass conservative Hi-Z (HZB) GPU occlusion culling (enabled by default).
+    pub fn set_occlusion_culling(&mut self, enabled: bool) {
+        self.meshlet_cull.set_occlusion_enabled(enabled);
+    }
+
+    /// Returns `true` when 2-pass conservative Hi-Z GPU occlusion culling is active.
+    #[must_use]
+    pub const fn occlusion_culling_enabled(&self) -> bool {
+        self.meshlet_cull.occlusion_enabled()
+    }
+
+    /// Read back GPU meshlet culling counters from the last submitted frame (diagnostics / tests only).
+    #[must_use]
+    pub fn read_cull_stats(&self) -> SceneCullStats {
+        self.meshlet_cull.read_stats(&self.device, &self.queue)
     }
 
     /// Control whether the active custom material-graph shader applies only to selected
@@ -1866,10 +1948,25 @@ impl SceneRenderer {
         self.assets.pending != 0
     }
 
-    /// Resize MSAA color, depth, and VisBuffer/GI targets when the viewport dimensions change.
+    /// Enqueue all unique `.glb` meshes referenced by `objects` on the background worker pool
+    /// and poll any completed uploads, returning `(loaded, total)`.
+    pub fn preload_assets(&mut self, objects: &[SceneObject]) -> (usize, usize) {
+        let _ = self.assets.update(objects);
+        self.assets.progress()
+    }
+
+    /// Progress `(loaded, total)` across all tracked `.glb` assets in this renderer.
+    #[must_use]
+    pub fn asset_load_progress(&self) -> (usize, usize) {
+        self.assets.progress()
+    }
+
+    /// Resize MSAA color, depth, Hi-Z pyramid, and VisBuffer/GI targets when viewport dimensions change.
     pub fn resize(&mut self, device: &Device, width: u32, height: u32) {
         if width > 0 && height > 0 {
             self.targets = Targets::new(device, self.format, width, height);
+            self.meshlet_cull
+                .resize(device, &self.targets.depth, width, height);
             self.viewport_height = height;
             if let Some(vb) = &mut self.visbuffer {
                 vb.resize(device, width, height);
@@ -1898,6 +1995,7 @@ impl SceneRenderer {
 
         if self.render_mode == SceneRenderMode::RtOnly {
             if let Some(vb) = &mut self.visbuffer {
+                self.meshlet_cull.invalidate_hzb();
                 if !self.was_visbuffer_last_frame {
                     vb.reset_history();
                 }
@@ -1938,9 +2036,17 @@ impl SceneRenderer {
                                 mapped_at_creation: false,
                             }));
                         self.debug_line_capacities[slot] = cap;
+                        self.debug_line_slot_revisions[slot] = 0;
                     }
                     if let Some(buf) = &self.debug_line_buffers[slot] {
-                        queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.debug_line_vertices));
+                        if self.debug_line_slot_revisions[slot] != self.debug_lines_revision {
+                            queue.write_buffer(
+                                buf,
+                                0,
+                                bytemuck::cast_slice(&self.debug_line_vertices),
+                            );
+                            self.debug_line_slot_revisions[slot] = self.debug_lines_revision;
+                        }
                         let mut debug_pass =
                             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                 label: Some("Scene VisBuffer debug lines"),
@@ -1980,15 +2086,32 @@ impl SceneRenderer {
         }
         self.was_visbuffer_last_frame = false;
 
-        let changed = assets_changed
-            || self.shadows.casters.len() != objects.len()
-            || self.shadows.casters.iter().zip(objects).any(|(old, new)| {
-                old.model != new.model
-                    || old.shape != new.shape
+        let mut structural_changed = assets_changed || self.shadows.casters.len() != objects.len();
+        let mut moved_casters: Vec<(Vec3, Vec3, f32, bool)> = Vec::new();
+        if !structural_changed {
+            for (old, new) in self.shadows.casters.iter().zip(objects) {
+                if old.shape != new.shape
                     || old.mesh != new.mesh
                     || (old.emissive > 0.) != (new.emissive > 0.)
-            });
-        if changed {
+                {
+                    structural_changed = true;
+                    break;
+                }
+                if old.model != new.model {
+                    if new.mesh.is_some() {
+                        // Baked GLB meshes can span beyond unit scale; conservatively dirty all shadow maps.
+                        structural_changed = true;
+                        break;
+                    }
+                    let old_pos = old.model.w_axis.truncate();
+                    let new_pos = new.model.w_axis.truncate();
+                    let radius = primitive_bounding_radius(old.model)
+                        .max(primitive_bounding_radius(new.model));
+                    moved_casters.push((old_pos, new_pos, radius, new.emissive > 0.0));
+                }
+            }
+        }
+        if structural_changed || !moved_casters.is_empty() {
             self.shadows.casters.clear();
             self.shadows.casters.extend_from_slice(objects);
         }
@@ -2069,6 +2192,7 @@ impl SceneRenderer {
             probe_ground,
             lights: gpu_lights,
             shadows: matrices.map(|m| m.to_cols_array()),
+            inv_view_projection: view_projection.inverse().to_cols_array(),
         };
         queue.write_buffer(
             &self.frame_buffers[slot],
@@ -2094,7 +2218,14 @@ impl SceneRenderer {
         }
 
         for (i, matrix) in matrices.iter().enumerate() {
-            if *matrix == Mat4::ZERO || (!changed && *matrix == self.shadows.previous[i]) {
+            if *matrix == Mat4::ZERO {
+                continue;
+            }
+            let matrix_changed = *matrix != self.shadows.previous[i];
+            let layer_dirty = structural_changed
+                || matrix_changed
+                || shadow_layer_dirty(i, env, lights, &moved_casters);
+            if !layer_dirty {
                 continue;
             }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2119,15 +2250,15 @@ impl SceneRenderer {
                 objects,
                 slot,
                 usize::from(env.show_grid),
-                Some(i),
+                DrawPass::Shadow(i),
             );
         }
         self.shadows.previous = matrices;
 
-        // GPU-driven meshlet DAG LOD + frustum culling for multi-meshlet GLB / terrain parts.
+        // Pass 1 GPU-driven meshlet DAG LOD, 6-plane frustum, and prev-frame Hi-Z occlusion culling.
         #[allow(clippy::cast_precision_loss)]
         let proj_scale = self.viewport_height as f32 / (2.0 * (30.0_f32.to_radians()).tan());
-        self.meshlet_cull.encode(
+        let (has_meshlets, run_pass2) = self.meshlet_cull.encode_pass1(
             &self.device,
             queue,
             encoder,
@@ -2138,6 +2269,7 @@ impl SceneRenderer {
             proj_scale,
             self.meshlet_pixel_error,
         );
+        let build_hzb_this_frame = has_meshlets && self.meshlet_cull.occlusion_enabled();
 
         let clear = wgpu::Color {
             r: f64::from(env.fog_color[0]),
@@ -2159,54 +2291,130 @@ impl SceneRenderer {
                         mapped_at_creation: false,
                     }));
                 self.debug_line_capacities[slot] = cap;
+                self.debug_line_slot_revisions[slot] = 0;
             }
             if let Some(buf) = &self.debug_line_buffers[slot] {
-                queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.debug_line_vertices));
+                if self.debug_line_slot_revisions[slot] != self.debug_lines_revision {
+                    queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.debug_line_vertices));
+                    self.debug_line_slot_revisions[slot] = self.debug_lines_revision;
+                }
             }
         }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Ferrix lit scene"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.targets.color,
-                depth_slice: None,
-                resolve_target: Some(target),
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
-                    store: self.color_store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.targets.depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
+
+        let draw_idx = usize::from(env.show_grid);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if run_pass2 {
+                    "Ferrix lit scene (Pass 1)"
+                } else {
+                    "Ferrix lit scene"
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.color,
+                    depth_slice: None,
+                    resolve_target: if run_pass2 { None } else { Some(target) },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: if run_pass2 {
+                            wgpu::StoreOp::Store
+                        } else {
+                            self.color_store
+                        },
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.targets.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: if build_hzb_this_frame {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
 
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.frame_groups[slot], &[]);
-        pass.set_bind_group(2, &self.assets.default, &[]);
-        pass.set_bind_group(3, &self.shadows.group, &[]);
-        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.frame_groups[slot], &[]);
+            pass.set_bind_group(2, &self.assets.default, &[]);
+            pass.set_bind_group(3, &self.shadows.group, &[]);
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
 
-        let mut draw_idx = 0usize;
-        if env.show_grid {
-            let range = self.meshes[4];
-            pass.set_bind_group(1, &self.object_groups[slot], &[0]);
-            pass.draw_indexed(
-                range.index_start..range.index_start + range.index_count,
-                0,
-                0..1,
-            );
-            draw_idx += 1;
+            if env.show_grid {
+                let range = self.meshes[4];
+                pass.set_bind_group(1, &self.object_groups[slot], &[0]);
+                pass.draw_indexed(
+                    range.index_start..range.index_start + range.index_count,
+                    0,
+                    0..1,
+                );
+            }
+            self.draw(&mut pass, objects, slot, draw_idx, DrawPass::MainPass1);
+            if !run_pass2 {
+                self.draw_sky_and_debug(&mut pass, slot, env.sun_intensity);
+            }
         }
-        self.draw(&mut pass, objects, slot, draw_idx, None);
+
+        if run_pass2 {
+            // Resolve Pass 1 MSAA depth -> current HZB, re-test occluded candidates, and draw any
+            // newly disoccluded meshlets on the exact same frame (zero pop-in).
+            self.meshlet_cull.build_hzb(encoder);
+            self.meshlet_cull.encode_pass2(encoder);
+            {
+                let mut pass2 = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Ferrix lit scene (Pass 2 disoccluded)"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.color,
+                        depth_slice: None,
+                        resolve_target: Some(target),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: self.color_store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.targets.depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass2.set_pipeline(&self.pipeline);
+                pass2.set_bind_group(0, &self.frame_groups[slot], &[]);
+                pass2.set_bind_group(2, &self.assets.default, &[]);
+                pass2.set_bind_group(3, &self.shadows.group, &[]);
+                self.draw(&mut pass2, objects, slot, draw_idx, DrawPass::MainPass2);
+                self.draw_sky_and_debug(&mut pass2, slot, env.sun_intensity);
+            }
+            // Pass 1's freshly resolved HZB already covers all Pass 1 occluders and is strictly
+            // conservative for any newly disoccluded Pass 2 clusters (which automatically promote
+            // back to Pass 1 on the next frame), avoiding a redundant MSAA depth store + HZB pass.
+            self.meshlet_cull.commit_frame(view_projection);
+        } else if build_hzb_this_frame {
+            self.meshlet_cull.build_hzb(encoder);
+            self.meshlet_cull.commit_frame(view_projection);
+        } else {
+            self.meshlet_cull.invalidate_hzb();
+        }
+    }
+
+    fn draw_sky_and_debug(&self, pass: &mut wgpu::RenderPass<'_>, slot: usize, sun_intensity: f32) {
+        if sun_intensity > 0.001 {
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(0, &self.frame_groups[slot], &[]);
+            pass.draw(0..3, 0..1);
+        }
         if !self.debug_line_vertices.is_empty() {
             if let Some(buf) = &self.debug_line_buffers[slot] {
                 pass.set_pipeline(&self.debug_line_pipeline);
@@ -2219,6 +2427,57 @@ impl SceneRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_mesh_parts(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        parts: &[assets::Part],
+        idx: usize,
+        shadow: Option<usize>,
+        is_pass2: bool,
+        instance: u32,
+        has_custom_mat: bool,
+        override_group: Option<&wgpu::BindGroup>,
+    ) {
+        for (part_idx, part) in parts.iter().enumerate() {
+            let indirect_arg = if shadow.is_none() {
+                self.meshlet_cull.indirect_slot(idx, part_idx)
+            } else {
+                None
+            };
+            if is_pass2 && indirect_arg.is_none() {
+                continue;
+            }
+            if shadow.is_none() {
+                let mat_group = if has_custom_mat {
+                    override_group.unwrap_or(&self.assets.default)
+                } else {
+                    &part.material
+                };
+                pass.set_bind_group(2, mat_group, &[]);
+            }
+            pass.set_vertex_buffer(0, part.vertices.slice(..));
+            if let Some(arg_offset) = indirect_arg {
+                let (vis_indices, draw_args) = if is_pass2 {
+                    (
+                        self.meshlet_cull.pass2_visible_indices_buffer(),
+                        self.meshlet_cull.pass2_draw_args_buffer(),
+                    )
+                } else {
+                    (
+                        self.meshlet_cull.pass1_visible_indices_buffer(),
+                        self.meshlet_cull.pass1_draw_args_buffer(),
+                    )
+                };
+                pass.set_index_buffer(vis_indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed_indirect(draw_args, arg_offset);
+            } else {
+                pass.set_index_buffer(part.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..part.count, 0, instance..instance + 1);
+            }
+        }
+    }
+
     #[allow(clippy::cast_possible_truncation)]
     fn draw(
         &self,
@@ -2226,12 +2485,27 @@ impl SceneRenderer {
         objects: &[SceneObject],
         slot: usize,
         start: usize,
-        shadow: Option<usize>,
+        pass_kind: DrawPass,
     ) {
+        let shadow = match pass_kind {
+            DrawPass::Shadow(i) => Some(i),
+            DrawPass::MainPass1 | DrawPass::MainPass2 => None,
+        };
+        let is_pass2 = pass_kind == DrawPass::MainPass2;
         let instance = shadow.unwrap_or(0) as u32;
         let mut primitive = false;
         let mut active_pipeline: *const wgpu::RenderPipeline = &raw const self.pipeline;
         for (idx, obj) in objects.iter().enumerate() {
+            let mesh_parts = obj.mesh.as_ref().and_then(|key| self.assets.get(key));
+            if is_pass2 {
+                let has_indirect = mesh_parts.is_some_and(|parts| {
+                    (0..parts.len())
+                        .any(|part_idx| self.meshlet_cull.indirect_slot(idx, part_idx).is_some())
+                });
+                if !has_indirect {
+                    continue;
+                }
+            }
             // A light's own visible bulb must not block all six faces.
             if shadow.is_some_and(|i| i >= 2)
                 && obj.emissive > 0.0
@@ -2265,37 +2539,22 @@ impl SceneRenderer {
                 &self.object_groups[slot],
                 &[(start + idx) as u32 * self.stride],
             );
-            if let Some(parts) = obj.mesh.as_ref().and_then(|key| self.assets.get(key)) {
+            if let Some(parts) = mesh_parts {
                 primitive = false;
-                for (part_idx, part) in parts.iter().enumerate() {
-                    if shadow.is_none() {
-                        let mat_group = if has_custom_mat {
-                            override_group.unwrap_or(&self.assets.default)
-                        } else {
-                            &part.material
-                        };
-                        pass.set_bind_group(2, mat_group, &[]);
-                    }
-                    pass.set_vertex_buffer(0, part.vertices.slice(..));
-                    let indirect_arg = if shadow.is_none() {
-                        self.meshlet_cull.indirect_slot(idx, part_idx)
-                    } else {
-                        None
-                    };
-                    if let Some(arg_offset) = indirect_arg {
-                        pass.set_index_buffer(
-                            self.meshlet_cull.visible_indices_buffer().slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed_indirect(
-                            self.meshlet_cull.draw_args_buffer(),
-                            arg_offset,
-                        );
-                    } else {
-                        pass.set_index_buffer(part.indices.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..part.count, 0, instance..instance + 1);
-                    }
-                }
+                self.draw_mesh_parts(
+                    pass,
+                    parts,
+                    idx,
+                    shadow,
+                    is_pass2,
+                    instance,
+                    has_custom_mat,
+                    override_group,
+                );
+                continue;
+            }
+            // Never draw a placeholder primitive box for a GLB mesh that is still streaming in.
+            if obj.mesh.is_some() {
                 continue;
             }
             if !primitive {
@@ -2320,6 +2579,77 @@ impl SceneRenderer {
             );
         }
     }
+}
+
+fn primitive_bounding_radius(model: Mat4) -> f32 {
+    let sx = model.x_axis.truncate().length();
+    let sy = model.y_axis.truncate().length();
+    let sz = model.z_axis.truncate().length();
+    0.5 * (sx * sx + sy * sy + sz * sz).sqrt()
+}
+
+fn point_face_contains_sphere(
+    light_pos: Vec3,
+    range: f32,
+    face: usize,
+    center: Vec3,
+    radius: f32,
+) -> bool {
+    let d = center - light_pos;
+    let max_dist = range.max(0.1) + radius;
+    if d.length_squared() > max_dist * max_dist {
+        return false;
+    }
+    let (main, u, v) = match face {
+        0 => (d.x, d.y.abs(), d.z.abs()),
+        1 => (-d.x, d.y.abs(), d.z.abs()),
+        2 => (d.y, d.x.abs(), d.z.abs()),
+        3 => (-d.y, d.x.abs(), d.z.abs()),
+        4 => (d.z, d.x.abs(), d.y.abs()),
+        _ => (-d.z, d.x.abs(), d.y.abs()),
+    };
+    let diag_pad = radius * std::f32::consts::SQRT_2;
+    main + radius >= 0.0 && main + diag_pad >= u && main + diag_pad >= v
+}
+
+fn shadow_layer_dirty(
+    layer: usize,
+    env: SceneEnvironment,
+    lights: &[SceneLight],
+    moved_casters: &[(Vec3, Vec3, f32, bool)],
+) -> bool {
+    if moved_casters.is_empty() {
+        return false;
+    }
+    if layer == 0 {
+        return true;
+    }
+    if layer == 1 {
+        let Some(sp) = env.spotlight else {
+            return false;
+        };
+        let pos = Vec3::from(sp.position);
+        let range = sp.range.max(0.1);
+        return moved_casters.iter().any(|&(old_p, new_p, r, _)| {
+            let max_d = range + r;
+            let max_d2 = max_d * max_d;
+            (old_p - pos).length_squared() <= max_d2 || (new_p - pos).length_squared() <= max_d2
+        });
+    }
+    let light_idx = (layer - 2) / 6;
+    let face = (layer - 2) % 6;
+    let Some(light) = lights.get(light_idx) else {
+        return false;
+    };
+    let light_pos = Vec3::from(light.position);
+    moved_casters.iter().any(|&(old_p, new_p, r, is_emissive)| {
+        // A light's own visible bulb is skipped during its own shadow pass.
+        if is_emissive && new_p == light_pos {
+            return false;
+        }
+        point_face_contains_sphere(light_pos, light.range, face, old_p, r)
+            || point_face_contains_sphere(light_pos, light.range, face, new_p, r)
+    })
 }
 
 fn push_quad(verts: &mut Vec<Vertex>, indices: &mut Vec<u16>, p: [[f32; 3]; 4], normal: [f32; 3]) {
@@ -3927,5 +4257,366 @@ fn eval_material(uv: vec2<f32>) -> MaterialSample {
             rec_lit > 2000 && rec_max > 80,
             "RtOnly resize recovery 128x128 produced insufficient lit pixels: count={rec_lit}, max={rec_max}"
         );
+    }
+
+    #[test]
+    fn shadow_layer_dirty_culls_unaffected_point_faces_and_distant_lights() {
+        let env = SceneEnvironment::default();
+        let lights = [
+            SceneLight {
+                position: [0.0, 3.0, 0.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 2.0,
+                range: 8.0,
+            },
+            SceneLight {
+                position: [0.0, 3.0, -25.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 2.0,
+                range: 8.0,
+            },
+        ];
+        // A small primitive moving along +X from light 0 at (3, 3, 0) -> (3.1, 3, 0)
+        let moved = [(
+            Vec3::new(3.0, 3.0, 0.0),
+            Vec3::new(3.1, 3.0, 0.0),
+            0.3,
+            false,
+        )];
+        // Light 0 face 0 (+X) must be dirty; opposite face 1 (-X) and vertical faces (2, 3) are clean.
+        assert!(shadow_layer_dirty(2, env, &lights, &moved));
+        assert!(!shadow_layer_dirty(3, env, &lights, &moved));
+        assert!(!shadow_layer_dirty(4, env, &lights, &moved));
+        assert!(!shadow_layer_dirty(5, env, &lights, &moved));
+        // Distant light 1 (at z=-25, range 8) has all 6 faces clean.
+        for face in 0..6 {
+            assert!(!shadow_layer_dirty(8 + face, env, &lights, &moved));
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn write_test_uv_sphere_glb(path: &Path, rings: usize, sectors: usize, radius: f32) {
+        let mut positions: Vec<[f32; 3]> = Vec::new();
+        let mut normals: Vec<[f32; 3]> = Vec::new();
+        for r in 0..=rings {
+            let v = r as f32 / rings as f32;
+            let phi = v * std::f32::consts::PI;
+            let (sp, cp) = phi.sin_cos();
+            for s in 0..=sectors {
+                let u = s as f32 / sectors as f32;
+                let theta = u * std::f32::consts::TAU;
+                let (st, ct) = theta.sin_cos();
+                let n = [sp * ct, cp, sp * st];
+                positions.push([n[0] * radius, n[1] * radius, n[2] * radius]);
+                normals.push(n);
+            }
+        }
+        let mut indices: Vec<u32> = Vec::new();
+        let row = (sectors + 1) as u32;
+        for r in 0..rings as u32 {
+            for s in 0..sectors as u32 {
+                let a = r * row + s;
+                let b = a + row;
+                indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
+            }
+        }
+
+        let pos_bytes = bytemuck::cast_slice(&positions);
+        let norm_bytes = bytemuck::cast_slice(&normals);
+        let idx_bytes = bytemuck::cast_slice(&indices);
+
+        let pos_off = 0usize;
+        let norm_off = pos_bytes.len();
+        let idx_off = norm_off + norm_bytes.len();
+        let mut bin = Vec::with_capacity(idx_off + idx_bytes.len() + 4);
+        bin.extend_from_slice(pos_bytes);
+        bin.extend_from_slice(norm_bytes);
+        bin.extend_from_slice(idx_bytes);
+        while (bin.len() & 3) != 0 {
+            bin.push(0);
+        }
+
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "TestSphere", "mesh": 0 }],
+            "materials": [{
+                "name": "RedSphere",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.95, 0.08, 0.08, 1.0],
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.4
+                }
+            }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1 },
+                    "indices": 2,
+                    "material": 0
+                }]
+            }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_bytes.len(), "target": 34962 },
+                { "buffer": 0, "byteOffset": norm_off, "byteLength": norm_bytes.len(), "target": 34962 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_bytes.len(), "target": 34963 }
+            ],
+            "accessors": [
+                {
+                    "bufferView": 0, "componentType": 5126, "count": positions.len(), "type": "VEC3",
+                    "min": [-radius, -radius, -radius], "max": [radius, radius, radius]
+                },
+                { "bufferView": 1, "componentType": 5126, "count": normals.len(), "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5125, "count": indices.len(), "type": "SCALAR" }
+            ]
+        })
+        .to_string();
+        let mut json_bytes = json.into_bytes();
+        while (json_bytes.len() & 3) != 0 {
+            json_bytes.push(b' ');
+        }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        std::fs::write(path, glb).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    #[ignore = "requires compute and a GPU adapter"]
+    fn scene_two_pass_hiz_occlusion_disocclusion_and_resize_gpu() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let (_, device, queue) =
+            pollster::block_on(crate::adapter::connect(&instance, None)).unwrap();
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = SceneRenderer::new(&device, &queue, format, 128, 128);
+        assert!(renderer.occlusion_culling_enabled());
+
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let glb_path = std::env::temp_dir().join(format!(
+            "ferrix_hiz_sphere_{}_{}.glb",
+            std::process::id(),
+            nanos
+        ));
+        write_test_uv_sphere_glb(&glb_path, 16, 24, 0.8);
+        let mesh_arc = std::sync::Arc::new(glb_path.clone());
+
+        let sphere_obj = SceneObject {
+            mesh: Some(mesh_arc),
+            material: None,
+            model: Mat4::from_translation(Vec3::new(0.0, 1.0, -3.0)),
+            color: [0.95, 0.08, 0.08],
+            roughness: 0.4,
+            emissive: 0.85,
+            shape: PrimitiveShape::Sphere,
+            selected: false,
+        };
+        let wall_obj = SceneObject {
+            mesh: None,
+            material: None,
+            model: Mat4::from_scale_rotation_translation(
+                Vec3::new(5.0, 5.0, 0.2),
+                glam::Quat::IDENTITY,
+                Vec3::new(0.0, 1.0, 1.0),
+            ),
+            color: [0.1, 0.25, 0.9],
+            roughness: 0.5,
+            emissive: 0.45,
+            shape: PrimitiveShape::Box,
+            selected: false,
+        };
+        let occluded_scene = [wall_obj.clone(), sphere_obj.clone()];
+        let open_scene = [sphere_obj];
+
+        let env = SceneEnvironment {
+            fog_color: [0.01, 0.01, 0.02],
+            fog_density: 0.0,
+            ambient_color: [0.25, 0.25, 0.25],
+            sun_intensity: 0.0,
+            show_grid: false,
+            spotlight: None,
+        };
+        let eye = Vec3::new(0.0, 1.0, 5.0);
+
+        let render_frame = |renderer: &mut SceneRenderer,
+                            objs: &[SceneObject],
+                            width: u32,
+                            height: u32|
+         -> ([u8; 4], SceneCullStats) {
+            let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hiz test target"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let aspect = width as f32 / height as f32;
+            let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0.0, 1.0, 0.0), Vec3::Y);
+            let proj = glam::camera::rh::proj::directx::perspective(
+                45.0_f32.to_radians(),
+                aspect,
+                0.5,
+                40.0,
+            );
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            renderer.encode(
+                &mut encoder,
+                &queue,
+                &target_view,
+                objs,
+                &[],
+                env,
+                eye,
+                proj * view,
+            );
+            let bytes_per_row = (width * 4).div_ceil(256) * 256;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("hiz test readback"),
+                size: u64::from(bytes_per_row) * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                target_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                target_tex.size(),
+            );
+            queue.submit([encoder.finish()]);
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let cx = (width / 2) as usize;
+            let cy = (height / 2) as usize;
+            let off = cy * bytes_per_row as usize + cx * 4;
+            let center = [
+                mapped[off],
+                mapped[off + 1],
+                mapped[off + 2],
+                mapped[off + 3],
+            ];
+            drop(mapped);
+            readback.unmap();
+            let stats = renderer.read_cull_stats();
+            (center, stats)
+        };
+
+        // Wait for background GLB decode & meshlet DAG cook to complete.
+        renderer.set_occlusion_culling(false);
+        for _ in 0..200 {
+            let _ = render_frame(&mut renderer, &occluded_scene, 128, 128);
+            if !renderer.assets_pending() && renderer.active_meshlet_draws() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            renderer.active_meshlet_draws(),
+            1,
+            "expected multi-meshlet sphere GLB to schedule 1 indirect meshlet draw"
+        );
+        renderer.set_occlusion_culling(true);
+
+        // Frame 0 (warmup): builds initial HZB from the opaque blue wall.
+        let (px0, stats0) = render_frame(&mut renderer, &occluded_scene, 128, 128);
+        assert!(
+            px0[2] > px0[0] + 40,
+            "Frame 0 center pixel should show blue occluder wall, got {px0:?}"
+        );
+        assert!(stats0.visible_pass1 > 0 && stats0.visible_pass2 == 0 && stats0.culled_hzb == 0);
+
+        // Frame 1 (occluded): sphere behind wall must be 100% Hi-Z culled across both passes.
+        let (px1, stats1) = render_frame(&mut renderer, &occluded_scene, 128, 128);
+        assert!(
+            px1[2] > px1[0] + 40,
+            "Frame 1 center pixel should remain blue occluder wall, got {px1:?}"
+        );
+        assert_eq!(
+            stats1.visible_pass1, 0,
+            "occluded sphere should emit 0 Pass 1 clusters, got {stats1:?}"
+        );
+        assert_eq!(
+            stats1.visible_pass2, 0,
+            "occluded sphere should emit 0 Pass 2 clusters, got {stats1:?}"
+        );
+        assert!(
+            stats1.culled_hzb > 0,
+            "occluded sphere should record culled_hzb > 0, got {stats1:?}"
+        );
+
+        // Frame 2 (instant 1-frame disocclusion): remove wall in one single frame!
+        // Pass 1 defers against Frame 1's HZB; Pass 2 re-tests against Frame 2's HZB and
+        // renders the bright red sphere ON THE EXACT SAME FRAME (zero pop-in).
+        let (px2, stats2) = render_frame(&mut renderer, &open_scene, 128, 128);
+        assert!(
+            stats2.visible_pass2 > 0,
+            "newly disoccluded sphere must be recovered in Pass 2 on the same frame, got {stats2:?}"
+        );
+        assert_eq!(
+            stats2.culled_hzb, 0,
+            "disoccluded sphere should have 0 culled_hzb, got {stats2:?}"
+        );
+        assert!(
+            px2[0] > 120 && px2[0] > px2[2] + 60,
+            "Frame 2 center pixel must immediately render the red sphere (zero 1-frame pop-in), got {px2:?}"
+        );
+
+        // Frame 3 (steady-state visible): post-Pass-2 HZB refresh brings clusters back to Pass 1.
+        let (px3, stats3) = render_frame(&mut renderer, &open_scene, 128, 128);
+        assert!(
+            stats3.visible_pass1 > 0 && stats3.visible_pass2 == 0 && stats3.culled_hzb == 0,
+            "Frame 3 steady-state visible sphere should pass cleanly in Pass 1, got {stats3:?}"
+        );
+        assert!(
+            px3[0] > 120 && px3[0] > px3[2] + 60,
+            "Frame 3 center pixel should stay red, got {px3:?}"
+        );
+
+        // Odd-dimension resize (127x73) must rebuild power-of-two HZB cleanly and preserve occlusion.
+        renderer.resize(&device, 127, 73);
+        let _ = render_frame(&mut renderer, &occluded_scene, 127, 73);
+        let (_, stats_odd) = render_frame(&mut renderer, &occluded_scene, 127, 73);
+        assert!(
+            stats_odd.culled_hzb > 0
+                && stats_odd.visible_pass1 == 0
+                && stats_odd.visible_pass2 == 0,
+            "odd-dimension 127x73 resize must preserve Hi-Z occlusion culling, got {stats_odd:?}"
+        );
+
+        let _ = std::fs::remove_file(&glb_path);
     }
 }

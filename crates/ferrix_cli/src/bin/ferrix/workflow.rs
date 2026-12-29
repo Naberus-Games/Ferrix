@@ -235,11 +235,39 @@ pub fn find_standalone_binary(bin_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn resolve_cargo_bin() -> PathBuf {
+    if let Some(cargo) = env::var_os("CARGO") {
+        let candidate = PathBuf::from(cargo);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let cargo_exe = exe_name("cargo");
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let candidate = dir.join(&cargo_exe);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        let candidate = PathBuf::from(home)
+            .join(".cargo")
+            .join("bin")
+            .join(&cargo_exe);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("cargo")
+}
+
 fn cargo_in_checkout(action: &str, package: &str) -> Result<Command> {
     let root = checkout_root().ok_or(
         "engine source checkout unavailable; install companion binaries with `ferrix install` or set FERRIX_BIN_DIR",
     )?;
-    let mut cmd = Command::new("cargo");
+    let mut cmd = Command::new(resolve_cargo_bin());
     cmd.current_dir(root)
         .args([action, "--quiet", "--locked", "-p", package]);
     Ok(cmd)
@@ -1969,7 +1997,7 @@ fn play_tool_cmd(dev_overlay: bool) -> Result<Command> {
     }
     if checkout_root().is_some() {
         let mut cmd = cargo_in_checkout("run", "horror_kit")?;
-        cmd.args(["--features", "dev-overlay", "--"]);
+        cmd.args(["--release", "--features", "dev-overlay", "--"]);
         return Ok(cmd);
     }
     if let Some(bin) = find_standalone_binary("horror_kit") {

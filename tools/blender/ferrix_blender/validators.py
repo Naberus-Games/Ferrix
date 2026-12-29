@@ -267,22 +267,57 @@ def validate_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return summarize_findings(findings)
 
 
+def gui_subprocess_env() -> dict[str, str]:
+    """Return an environment with common user toolchain bin dirs appended to ``PATH``.
+
+    macOS/Linux GUI apps (like ``Blender.app`` launched from Finder/Dock) do not inherit
+    shell ``PATH`` entries such as ``~/.local/bin``, ``~/.cargo/bin``, or ``/opt/homebrew/bin``.
+    """
+    env = os.environ.copy()
+    home = Path.home()
+    extra_dirs = [
+        home / ".local" / "bin",
+        home / ".cargo" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ]
+    current = env.get("PATH", "")
+    parts = [p for p in current.split(os.pathsep) if p]
+    for directory in extra_dirs:
+        s = str(directory)
+        if directory.is_dir() and s not in parts:
+            parts.append(s)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
 def find_ferrix_cli(project_dir: str | None = None) -> str | None:
-    """Locate the ``ferrix`` CLI binary from ``FERRIX_CLI_BIN``, ``PATH``, or checkout target dir."""
+    """Locate the ``ferrix`` CLI binary from ``FERRIX_CLI_BIN``, ``PATH``, standard install dirs, or checkout target dir."""
     env_bin = os.environ.get("FERRIX_CLI_BIN")
     if env_bin and Path(env_bin).is_file():
         return str(Path(env_bin).resolve())
-    found = shutil.which("ferrix")
+    env = gui_subprocess_env()
+    found = shutil.which("ferrix", path=env.get("PATH"))
     if found:
         return found
 
     exe_name = "ferrix.exe" if os.name == "nt" else "ferrix"
+    home = Path.home()
+    for standard in (
+        home / ".local" / "bin" / exe_name,
+        home / ".cargo" / "bin" / exe_name,
+        Path("/opt/homebrew/bin") / exe_name,
+        Path("/usr/local/bin") / exe_name,
+    ):
+        if standard.is_file():
+            return str(standard)
+
     roots: list[Path] = [Path(__file__).resolve().parent]
     if project_dir:
         roots.append(Path(project_dir).resolve())
     for start in roots:
         for anc in (start, *start.parents):
-            for profile in ("debug", "release"):
+            for profile in ("release", "debug"):
                 candidate = anc / "target" / profile / exe_name
                 if candidate.is_file():
                     return str(candidate)
@@ -333,6 +368,7 @@ def run_ferrix_check(
         proc = subprocess.run(
             cmd,
             cwd=str(proj),
+            env=gui_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=timeout,
