@@ -4,9 +4,87 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[cfg(feature = "playback")]
+mod footsteps;
+#[cfg(feature = "playback")]
 mod playback;
 #[cfg(feature = "playback")]
 pub use playback::SceneAudio;
+
+/// Ground material acoustics used to select realistic multi-variation footstep foley.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FootstepSurface {
+    Grass,
+    Dirt,
+    #[default]
+    Stone,
+    Wood,
+}
+
+impl FootstepSurface {
+    #[cfg(feature = "playback")]
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Grass => 0,
+            Self::Dirt => 1,
+            Self::Stone => 2,
+            Self::Wood => 3,
+        }
+    }
+
+    /// Infer a natural [`FootstepSurface`] from an entity, collider, terrain, or mesh label.
+    #[must_use]
+    pub fn infer_from_label(label: &str) -> Option<Self> {
+        let lower = label.to_ascii_lowercase();
+        if lower.contains("grass")
+            || lower.contains("meadow")
+            || lower.contains("lawn")
+            || lower.contains("fern")
+            || lower.contains("moss")
+            || lower.contains("forest")
+            || lower.contains("field")
+            || lower.contains("turf")
+        {
+            return Some(Self::Grass);
+        }
+        if lower.contains("dirt")
+            || lower.contains("trail")
+            || lower.contains("path")
+            || lower.contains("mud")
+            || lower.contains("soil")
+            || lower.contains("earth")
+            || lower.contains("gravel")
+            || lower.contains("sand")
+            || lower.contains("ash")
+        {
+            return Some(Self::Dirt);
+        }
+        if lower.contains("wood")
+            || lower.contains("plank")
+            || lower.contains("board")
+            || lower.contains("deck")
+            || lower.contains("cabin")
+            || lower.contains("porch")
+            || lower.contains("bridge")
+            || lower.contains("timber")
+            || lower.contains("log")
+        {
+            return Some(Self::Wood);
+        }
+        if lower.contains("stone")
+            || lower.contains("rock")
+            || lower.contains("boulder")
+            || lower.contains("concrete")
+            || lower.contains("corridor")
+            || lower.contains("tile")
+            || lower.contains("brick")
+            || lower.contains("asphalt")
+            || lower.contains("cobble")
+        {
+            return Some(Self::Stone);
+        }
+        None
+    }
+}
 
 /// One voice per entity. Files are relative to the project root.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -216,9 +216,8 @@ pub(super) struct CookedVisMesh {
 }
 
 impl CookedVisMesh {
-    /// Cook an indexed triangle list via [`crate::geometry::cook`] into full-detail meshlets
+    /// Cook an indexed triangle list via [`crate::geometry::full_detail`] into full-detail meshlets
     /// (`<= 64` vertices, `<= 124` triangles per cluster) while preserving normals and UVs.
-    #[allow(clippy::cast_possible_truncation)]
     pub(super) fn cook(
         vertices: &[Vertex],
         indices: &[u32],
@@ -227,7 +226,19 @@ impl CookedVisMesh {
         metallic: f32,
     ) -> Option<Self> {
         let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
-        let cooked = geometry::cook(&positions, indices).ok()?;
+        let cooked = geometry::full_detail(&positions, indices).ok()?;
+        Self::from_cooked(vertices, &cooked, base_color, roughness, metallic)
+    }
+
+    /// Build from an already-cooked [`geometry::CookedMesh`] (avoids duplicate meshlet cooking).
+    #[allow(clippy::cast_possible_truncation)]
+    pub(super) fn from_cooked(
+        vertices: &[Vertex],
+        cooked: &geometry::CookedMesh,
+        base_color: [f32; 3],
+        roughness: f32,
+        metallic: f32,
+    ) -> Option<Self> {
         let mut vis_verts = Vec::new();
         let mut vis_tris = Vec::new();
         let mut vis_clusters = Vec::new();
@@ -1261,6 +1272,9 @@ impl SceneVisBuffer {
                 if drew_glb {
                     continue;
                 }
+            }
+            if obj.mesh.is_some() {
+                continue;
             }
 
             let mesh_id = match obj.shape {

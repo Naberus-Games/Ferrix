@@ -126,9 +126,9 @@ pub(super) fn matrices(
     let mut maps = [Mat4::ZERO; LAYERS];
     if env.sun_intensity > 0.001 {
         let dir = Vec3::new(-0.4, 0.85, 0.55).normalize();
-        let center = (camera / 8.).round() * 8.;
-        maps[0] = glam::camera::rh::proj::directx::orthographic(-24., 24., -24., 24., 0.1, 100.)
-            * view(center + dir * 50., -dir);
+        let center = (camera / 2.).round() * 2.;
+        maps[0] = glam::camera::rh::proj::directx::orthographic(-22., 22., -22., 22., 0.1, 100.)
+            * view(center + dir * 48., -dir);
     }
     if let Some(s) = env.spotlight.filter(|s| s.intensity > 0.001) {
         let dir = Vec3::from(s.direction).normalize_or_zero();

@@ -33,6 +33,7 @@ use winit::{
 const BENCH_WARMUP: u64 = 120;
 const BENCH_FRAMES: u32 = 600;
 const CAPTURE_FRAME: u64 = 16;
+const REVEAL_FADE_SECS: f32 = 0.22;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,10 @@ struct SliceApp {
     hud: HorrorHud,
     #[cfg(feature = "dev-overlay")]
     dev_overlay: Option<DevOverlayHost>,
+    #[cfg(feature = "dev-overlay")]
+    wireframes_gen: u64,
+    #[cfg(feature = "dev-overlay")]
+    last_wireframes_sync: Instant,
     capture_out: Option<PathBuf>,
     sim: HorrorWorld,
     gamepad: ferrix_input::GamepadHost,
@@ -89,6 +94,9 @@ struct SliceApp {
     pending_interact: bool,
     last_frame: Instant,
     frames: u64,
+    loading_scene: bool,
+    load_progress: (usize, usize),
+    reveal_elapsed: f32,
     minimized: bool,
 }
 
@@ -156,7 +164,7 @@ impl SliceApp {
         };
         let [w, h] = scaler.as_ref().map_or(output, |s| s.config().input);
         let corridor = CorridorRenderer::new(&device, config.format, w, h);
-        let (scene_renderer, live_scene) = if has_pak_source {
+        let (mut scene_renderer, mut live_scene) = if has_pak_source {
             let mut live = LiveScene::load_from_pak_sources(
                 &launch.pak_paths,
                 launch.pak_dir.as_deref(),
@@ -190,6 +198,13 @@ impl SliceApp {
         } else {
             (None, None)
         };
+        let (loading_scene, load_progress) =
+            if let (Some(live), Some(sr)) = (&mut live_scene, &mut scene_renderer) {
+                let progress = live.preload_into(sr);
+                (sr.assets_pending(), progress)
+            } else {
+                (false, (0, 0))
+            };
         let hud_path = live_scene
             .as_ref()
             .map(|live| live.project_root().join(".ferrix/hud.ron"))
@@ -225,6 +240,10 @@ impl SliceApp {
             hud,
             #[cfg(feature = "dev-overlay")]
             dev_overlay,
+            #[cfg(feature = "dev-overlay")]
+            wireframes_gen: 0,
+            #[cfg(feature = "dev-overlay")]
+            last_wireframes_sync: Instant::now(),
             capture_out: launch.capture_out.clone(),
             sim: HorrorWorld::new(),
             gamepad: ferrix_input::GamepadHost::new(),
@@ -240,6 +259,9 @@ impl SliceApp {
             pending_interact: false,
             last_frame: Instant::now(),
             frames: 0,
+            loading_scene,
+            load_progress,
+            reveal_elapsed: if loading_scene { 0.0 } else { REVEAL_FADE_SECS },
             minimized: size.width == 0 || size.height == 0,
         })
     }
@@ -502,10 +524,19 @@ impl SliceApp {
         if let (Some(live), Some(sr)) = (&mut self.live_scene, &mut self.scene_renderer) {
             #[cfg(feature = "dev-overlay")]
             if let Some(dev) = &self.dev_overlay {
-                let lines = live.build_debug_wireframes(dev.wireframes());
-                sr.set_debug_lines(&lines);
-            } else {
+                let wf_gen = dev.wireframes_generation();
+                let toggles = dev.wireframes();
+                let refresh_due = toggles.lights
+                    && self.last_wireframes_sync.elapsed() >= Duration::from_millis(100);
+                if wf_gen != self.wireframes_gen || refresh_due {
+                    let lines = live.build_debug_wireframes(toggles);
+                    sr.set_debug_lines(&lines);
+                    self.wireframes_gen = wf_gen;
+                    self.last_wireframes_sync = Instant::now();
+                }
+            } else if self.wireframes_gen != 0 {
                 sr.set_debug_lines(&[]);
+                self.wireframes_gen = 0;
             }
             live.encode(sr, encoder, &self.queue, color, rw, rh);
         } else {
@@ -538,6 +569,18 @@ impl SliceApp {
                 target,
                 [self.config.width, self.config.height],
                 scale,
+            );
+        }
+        if self.reveal_elapsed < REVEAL_FADE_SECS {
+            let t = (self.reveal_elapsed / REVEAL_FADE_SECS).clamp(0.0, 1.0);
+            let alpha = (1.0 - t) * (1.0 - t);
+            self.hud.encode_fade(
+                (&self.device, &self.queue),
+                encoder,
+                target,
+                [self.config.width, self.config.height],
+                scale,
+                alpha,
             );
         }
         Ok(())
@@ -638,10 +681,69 @@ impl SliceApp {
         Ok(())
     }
 
+    fn draw_loading_frame(&mut self) -> Result<()> {
+        let (frame, suboptimal) = match self.surface.get_current_texture() {
+            Frame::Success(frame) => (frame, false),
+            Frame::Suboptimal(frame) => (frame, true),
+            Frame::Timeout | Frame::Occluded => return Ok(()),
+            Frame::Outdated | Frame::Lost => {
+                self.surface = self.instance.create_surface(self.window.clone())?;
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            Frame::Validation => return Err("surface validation failed".into()),
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let scale = self.window.scale_factor();
+        self.hud.encode_loading(
+            (&self.device, &self.queue),
+            &mut encoder,
+            &view,
+            [self.config.width, self.config.height],
+            scale,
+            self.load_progress,
+        );
+        self.queue.submit([encoder.finish()]);
+        self.window.pre_present_notify();
+        self.queue.present(frame);
+        if suboptimal {
+            self.surface.configure(&self.device, &self.config);
+        }
+        Ok(())
+    }
+
     fn redraw(&mut self, automated: bool, lifecycle: &mut PlayLifecycle) -> Result<()> {
+        if self.loading_scene {
+            if let (Some(live), Some(sr)) = (&mut self.live_scene, &mut self.scene_renderer) {
+                self.load_progress = live.preload_into(sr);
+                if !sr.assets_pending() {
+                    self.loading_scene = false;
+                    self.last_frame = Instant::now();
+                    self.reveal_elapsed = if automated || self.capture_out.is_some() {
+                        REVEAL_FADE_SECS
+                    } else {
+                        0.0
+                    };
+                }
+            } else {
+                self.loading_scene = false;
+            }
+        }
+        if self.loading_scene {
+            return self.draw_loading_frame();
+        }
+
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_frame);
         self.last_frame = now;
+        if self.reveal_elapsed < REVEAL_FADE_SECS {
+            self.reveal_elapsed = (self.reveal_elapsed + dt.as_secs_f32()).min(REVEAL_FADE_SECS);
+        }
         #[cfg(feature = "dev-overlay")]
         if let Some(dev) = &mut self.dev_overlay {
             dev.record_frame_ms(dt.as_secs_f32() * 1000.0);

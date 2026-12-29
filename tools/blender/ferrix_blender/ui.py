@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import subprocess
 from typing import Any
@@ -174,7 +175,13 @@ if bpy is not None:
     class FERRIX_OT_play_here(bpy.types.Operator):
         bl_idname = "ferrix.play_here"
         bl_label = "Play Here in Ferrix"
-        bl_description = "Launch ferrix play with the current scene, active viewport timeline, and --dev-overlay"
+        bl_description = "Launch ferrix play with the current scene and active viewport timeline"
+
+        dev_overlay: bpy.props.BoolProperty(
+            name="Dev Overlay",
+            description="Launch with the in-engine debug overlay and spatial wireframes (--dev-overlay)",
+            default=False,
+        )
 
         def execute(self, context: Any) -> set[str]:
             project_dir = _resolve_project_dir_for_scene(context.scene)
@@ -187,6 +194,18 @@ if bpy is not None:
                 return {"CANCELLED"}
             scene_snake = exporter.resolve_scene_name(context.scene)
             scene_rel = f"scenes/{scene_snake}.ron"
+            scene_abs = Path(project_dir) / scene_rel
+            if not scene_abs.is_file():
+                try:
+                    exporter.export_scene(
+                        context.scene,
+                        project_dir=project_dir,
+                        scene_name=scene_snake,
+                        save_ids=False,
+                    )
+                except Exception as exc:
+                    self.report({"ERROR"}, f"Scene '{scene_rel}' missing and auto-export failed: {exc}")
+                    return {"CANCELLED"}
             active_timeline = getattr(context.scene.ferrix, "viewport_timeline", "all")
             cmd = [
                 cli_bin,
@@ -197,14 +216,25 @@ if bpy is not None:
                 scene_rel,
                 "--state",
                 active_timeline,
-                "--dev-overlay",
             ]
+            if self.dev_overlay:
+                cmd.append("--dev-overlay")
             try:
-                subprocess.Popen(cmd, cwd=project_dir)
+                popen_kwargs: dict[str, Any] = {
+                    "cwd": project_dir,
+                    "env": validators.gui_subprocess_env(),
+                }
+                if hasattr(os, "setsid"):
+                    popen_kwargs["start_new_session"] = True
+                subprocess.Popen(cmd, **popen_kwargs)
             except OSError as exc:
                 self.report({"ERROR"}, f"Failed to launch Ferrix Play Mode: {exc}")
                 return {"CANCELLED"}
-            self.report({"INFO"}, f"Launched Ferrix Play Mode ({scene_rel}, state={active_timeline})")
+            mode_label = "dev-overlay" if self.dev_overlay else "clean"
+            self.report(
+                {"INFO"},
+                f"Launched Ferrix Play Mode ({scene_rel}, state={active_timeline}, {mode_label})",
+            )
             return {"FINISHED"}
 
     class FERRIX_OT_scaffold_collections(bpy.types.Operator):
@@ -385,7 +415,11 @@ if bpy is not None:
             proj_row.operator("ferrix.detect_project", text="", icon="FILE_REFRESH")
 
             layout.prop(sf, "auto_export_on_save")
-            layout.operator("ferrix.play_here", text="Play Here in Ferrix", icon="PLAY")
+            play_row = layout.row(align=True)
+            op_play = play_row.operator("ferrix.play_here", text="Play Here", icon="PLAY")
+            op_play.dev_overlay = False
+            op_dev = play_row.operator("ferrix.play_here", text="Play (Dev)", icon="PREFERENCES")
+            op_dev.dev_overlay = True
 
             if sf.last_export_summary:
                 layout.label(text=sf.last_export_summary, icon="INFO")

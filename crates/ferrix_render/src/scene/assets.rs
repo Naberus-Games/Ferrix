@@ -3,7 +3,7 @@ use ferrix_core::prelude::{Mat4, Vec3};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
 };
 use wgpu::{BindingResource, BindingType, Device, Queue, TextureFormat, util::DeviceExt};
 
@@ -278,6 +278,7 @@ pub(super) struct Assets {
     pub default: wgpu::BindGroup,
     pub pending: usize,
     models: HashMap<Key, Option<Vec<Part>>>,
+    in_flight: HashSet<Key>,
     requests: mpsc::Sender<Key>,
     results: mpsc::Receiver<Completed>,
 }
@@ -308,27 +309,49 @@ impl Assets {
                 address_mode_v: wgpu::AddressMode::Repeat,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: 8,
                 ..Default::default()
             }),
         };
         let default = loader.material(&mut HashMap::new(), &[], [None; 4], [0.; 8]);
         let (requests, rx) = mpsc::channel::<Key>();
         let (tx, results) = mpsc::channel();
-        std::thread::spawn(move || {
-            for path in rx {
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader.load(&path)))
-                        .unwrap_or_else(|_| Err("invalid GLB data".into()));
-                if tx.send((path, result)).is_err() {
-                    break;
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .clamp(2, 8);
+        for _ in 0..workers {
+            let worker_rx = Arc::clone(&shared_rx);
+            let worker_tx = tx.clone();
+            let worker_loader = loader.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let path = {
+                        let Ok(guard) = worker_rx.lock() else {
+                            break;
+                        };
+                        match guard.recv() {
+                            Ok(path) => path,
+                            Err(_) => break,
+                        }
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker_loader.load(&path)
+                    }))
+                    .unwrap_or_else(|_| Err("invalid GLB data".into()));
+                    if worker_tx.send((path, result)).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
         Self {
             layout,
             default,
             pending: 0,
             models: HashMap::new(),
+            in_flight: HashSet::new(),
             requests,
             results,
         }
@@ -336,6 +359,7 @@ impl Assets {
     pub fn update(&mut self, objects: &[super::SceneObject]) -> bool {
         let mut changed = false;
         for (path, result) in self.results.try_iter() {
+            self.in_flight.remove(&path);
             self.pending = self.pending.saturating_sub(1);
             match result {
                 Ok(parts) => {
@@ -348,7 +372,7 @@ impl Assets {
         for path in objects.iter().filter_map(|o| o.mesh.as_ref()) {
             if !self.models.contains_key(path) {
                 self.models.insert(path.clone(), None);
-                if self.requests.send(path.clone()).is_ok() {
+                if self.in_flight.insert(path.clone()) && self.requests.send(path.clone()).is_ok() {
                     self.pending += 1;
                 }
             }
@@ -356,22 +380,35 @@ impl Assets {
         changed
     }
     pub fn invalidate(&mut self, path: &Path) -> bool {
-        let mut removed = false;
-        self.models.retain(|key, _| {
-            if key.as_path() == path {
-                removed = true;
-                false
-            } else {
-                true
+        let matching: Vec<Key> = self
+            .models
+            .keys()
+            .filter(|key| key.as_path() == path)
+            .cloned()
+            .collect();
+        if matching.is_empty() {
+            return false;
+        }
+        // Keep the existing GPU parts visible until the background worker finishes reloading
+        // so live edits swap cleanly in a single frame with zero pop-out flash.
+        for key in matching {
+            if self.in_flight.insert(key.clone()) && self.requests.send(key).is_ok() {
+                self.pending += 1;
             }
-        });
-        removed
+        }
+        true
+    }
+    pub fn progress(&self) -> (usize, usize) {
+        let total = self.models.len();
+        let loaded = total.saturating_sub(self.pending);
+        (loaded, total)
     }
     pub fn get(&self, path: &Key) -> Option<&[Part]> {
         self.models.get(path)?.as_deref()
     }
 }
 
+#[derive(Clone)]
 struct Loader {
     device: Device,
     queue: Queue,
@@ -385,8 +422,93 @@ fn buffer(device: &Device, usage: wgpu::BufferUsages, contents: &[u8]) -> wgpu::
         contents,
     })
 }
+fn build_mip_chain_rgba8(image: &image::RgbaImage) -> (u32, Vec<u8>) {
+    let mut w = image.width().max(1) as usize;
+    let mut h = image.height().max(1) as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let mip_count = if w <= 1 && h <= 1 {
+        1u32
+    } else {
+        w.max(h).ilog2() + 1
+    };
+    let mut data = Vec::with_capacity((w * h * 16) / 3 + 16);
+    data.extend_from_slice(image.as_raw());
+    let mut prev_start = 0usize;
+    let mut prev_len = w * h * 4;
+    for _ in 1..mip_count {
+        let nw = (w / 2).max(1);
+        let nh = (h / 2).max(1);
+        let next_start = data.len();
+        data.resize(next_start + nw * nh * 4, 0);
+        let (prev_all, next_slice) = data.split_at_mut(next_start);
+        let cur = &prev_all[prev_start..prev_start + prev_len];
+        let row_bytes = w * 4;
+        for (y, dst_row) in next_slice.chunks_exact_mut(nw * 4).enumerate() {
+            let sy0 = (y * 2).min(h - 1);
+            let sy1 = (y * 2 + 1).min(h - 1);
+            let r0 = &cur[sy0 * row_bytes..(sy0 + 1) * row_bytes];
+            let r1 = &cur[sy1 * row_bytes..(sy1 + 1) * row_bytes];
+            if nw * 2 == w {
+                for (x, dst_px) in dst_row.chunks_exact_mut(4).enumerate() {
+                    let s0 = x * 8;
+                    let a0 = &r0[s0..s0 + 8];
+                    let a1 = &r1[s0..s0 + 8];
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        dst_px[0] = ((u16::from(a0[0])
+                            + u16::from(a0[4])
+                            + u16::from(a1[0])
+                            + u16::from(a1[4])
+                            + 2)
+                            >> 2) as u8;
+                        dst_px[1] = ((u16::from(a0[1])
+                            + u16::from(a0[5])
+                            + u16::from(a1[1])
+                            + u16::from(a1[5])
+                            + 2)
+                            >> 2) as u8;
+                        dst_px[2] = ((u16::from(a0[2])
+                            + u16::from(a0[6])
+                            + u16::from(a1[2])
+                            + u16::from(a1[6])
+                            + 2)
+                            >> 2) as u8;
+                        dst_px[3] = ((u16::from(a0[3])
+                            + u16::from(a0[7])
+                            + u16::from(a1[3])
+                            + u16::from(a1[7])
+                            + 2)
+                            >> 2) as u8;
+                    }
+                }
+            } else {
+                for (x, dst_px) in dst_row.chunks_exact_mut(4).enumerate() {
+                    let sx0 = (x * 2).min(w - 1) * 4;
+                    let sx1 = (x * 2 + 1).min(w - 1) * 4;
+                    for c in 0..4 {
+                        let sum = u16::from(r0[sx0 + c])
+                            + u16::from(r0[sx1 + c])
+                            + u16::from(r1[sx0 + c])
+                            + u16::from(r1[sx1 + c]);
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            dst_px[c] = ((sum + 2) >> 2) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        prev_start = next_start;
+        prev_len = nw * nh * 4;
+        w = nw;
+        h = nh;
+    }
+    (mip_count, data)
+}
+
 impl Loader {
     fn texture(&self, image: &image::RgbaImage, srgb: bool) -> wgpu::TextureView {
+        let (mip_level_count, mip_bytes) = build_mip_chain_rgba8(image);
         self.device
             .create_texture_with_data(
                 &self.queue,
@@ -397,7 +519,7 @@ impl Loader {
                         height: image.height(),
                         depth_or_array_layers: 1,
                     },
-                    mip_level_count: 1,
+                    mip_level_count,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: if srgb {
@@ -409,8 +531,8 @@ impl Loader {
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 },
-                wgpu::util::TextureDataOrder::default(),
-                image.as_raw(),
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &mip_bytes,
             )
             .create_view(&wgpu::TextureViewDescriptor::default())
     }
@@ -506,6 +628,11 @@ impl Loader {
                 let material = materials.entry(mat.index()).or_insert_with(|| {
                     let pbr = mat.pbr_metallic_roughness();
                     let [r, g, b, _] = pbr.base_color_factor();
+                    let enabled_w = if mat.alpha_mode() == gltf::material::AlphaMode::Mask {
+                        1.0 + mat.alpha_cutoff().unwrap_or(0.5).clamp(0.05, 0.98)
+                    } else {
+                        1.0
+                    };
                     self.material(
                         &mut textures,
                         &images,
@@ -522,7 +649,7 @@ impl Loader {
                             r,
                             g,
                             b,
-                            1.,
+                            enabled_w,
                             pbr.roughness_factor(),
                             pbr.metallic_factor(),
                             mat.normal_texture().map_or(0., |t| t.scale()),
@@ -532,20 +659,35 @@ impl Loader {
                 });
                 let pbr_vis = mat.pbr_metallic_roughness();
                 let [vis_r, vis_g, vis_b, _] = pbr_vis.base_color_factor();
-                let vis_mesh = super::visbuffer::CookedVisMesh::cook(
-                    &decoded.vertices,
-                    &decoded.indices,
-                    [vis_r, vis_g, vis_b],
-                    pbr_vis.roughness_factor(),
-                    pbr_vis.metallic_factor(),
-                );
                 let positions: Vec<[f32; 3]> =
                     decoded.vertices.iter().map(|v| v.position).collect();
-                let meshlets = super::meshlet_cull::MeshletPart::cook(
-                    &self.device,
-                    &positions,
-                    &decoded.indices,
-                );
+                // Disconnected thin foliage (double-sided grass blades & alpha-masked boughs/ferns)
+                // pops visually when simplified across LOD levels; skip METIS/DAG simplification
+                // completely with `full_detail` and share one cooked result across both render paths.
+                let allow_lod =
+                    !mat.double_sided() && mat.alpha_mode() != gltf::material::AlphaMode::Mask;
+                let cooked = if allow_lod && decoded.indices.len() >= 192 {
+                    crate::geometry::cook(&positions, &decoded.indices).ok()
+                } else {
+                    crate::geometry::full_detail(&positions, &decoded.indices).ok()
+                };
+                let vis_mesh = cooked.as_ref().and_then(|c| {
+                    super::visbuffer::CookedVisMesh::from_cooked(
+                        &decoded.vertices,
+                        c,
+                        [vis_r, vis_g, vis_b],
+                        pbr_vis.roughness_factor(),
+                        pbr_vis.metallic_factor(),
+                    )
+                });
+                let meshlets = cooked.as_ref().and_then(|c| {
+                    super::meshlet_cull::MeshletPart::from_cooked(
+                        &self.device,
+                        c,
+                        decoded.indices.len(),
+                        allow_lod,
+                    )
+                });
                 let count = u32::try_from(decoded.indices.len()).map_err(|e| e.to_string())?;
                 let morph_target_names = primitive_morph_names(&mesh, &p);
                 let info = GlbPartInfo {

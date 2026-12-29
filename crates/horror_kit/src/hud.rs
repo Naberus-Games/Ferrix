@@ -2,7 +2,7 @@
 use crate::sim::FrameSnapshot;
 use ferrix_ui::{
     Align, Dim, Direction, Edges, Justify, LayoutEngine, LayoutStyle, PaintStyle, Position, UiNode,
-    UiRenderer, UiTree,
+    UiRenderer, UiTree, Widget,
 };
 use std::{
     path::PathBuf,
@@ -136,6 +136,10 @@ pub struct HorrorHud {
     live_meters: bool,
     engine: LayoutEngine,
     renderer: UiRenderer,
+    overlay_engine: LayoutEngine,
+    overlay_renderer: UiRenderer,
+    last_loading_key: Option<(u32, u32, u32, usize, usize)>,
+    last_fade_key: Option<(u32, u32, u32, u8)>,
     custom_path: Option<PathBuf>,
     custom_mtime: Option<SystemTime>,
     custom_tree: Option<UiTree>,
@@ -164,6 +168,10 @@ impl HorrorHud {
             live_meters: true,
             engine: LayoutEngine::new(),
             renderer: UiRenderer::new(device, format),
+            overlay_engine: LayoutEngine::new(),
+            overlay_renderer: UiRenderer::new(device, format),
+            last_loading_key: None,
+            last_fade_key: None,
             custom_path,
             custom_mtime: None,
             custom_tree: None,
@@ -286,6 +294,188 @@ impl HorrorHud {
         }
         self.renderer.encode(encoder, target);
     }
+
+    /// Render a clean full-screen scene loading screen with progress bar while parallel GLB
+    /// workers finish decoding and uploading assets (prevents load-time pop-in).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    pub fn encode_loading(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        scale_factor: f64,
+        progress: (usize, usize),
+    ) {
+        let (loaded, total) = progress;
+        {
+            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Horror loading clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.012,
+                            g: 0.015,
+                            b: 0.022,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        let [width, height] = size;
+        let scale = scale_factor as f32;
+        let key = (width, height, scale.to_bits(), loaded, total);
+        if self.last_loading_key != Some(key) {
+            let pct = if total > 0 {
+                ((loaded.min(total) as f32 / total as f32) * 100.0).clamp(4.0, 100.0)
+            } else {
+                100.0
+            };
+            let tree = build_loading_tree(loaded, total, pct);
+            if self
+                .overlay_engine
+                .solve(&tree, width, height, scale)
+                .is_ok()
+            {
+                self.overlay_renderer.prepare(
+                    gpu.0,
+                    gpu.1,
+                    width,
+                    height,
+                    self.overlay_engine.instances(),
+                );
+            }
+            self.last_loading_key = Some(key);
+            self.last_fade_key = None;
+        }
+        self.overlay_renderer.encode(encoder, target);
+    }
+
+    /// Composite a smooth dark reveal fade (`alpha` in `0.0..=1.0`) right after loading finishes.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn encode_fade(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        scale_factor: f64,
+        alpha: f32,
+    ) {
+        let clamped = alpha.clamp(0.0, 1.0);
+        if clamped <= 0.004 {
+            return;
+        }
+        let [width, height] = size;
+        let scale = scale_factor as f32;
+        let q = (clamped * 255.0).round() as u8;
+        let key = (width, height, scale.to_bits(), q);
+        if self.last_fade_key != Some(key) {
+            let tree = UiTree::new(
+                UiNode::new("reveal_fade")
+                    .with_layout(LayoutStyle {
+                        width: Dim::Percent(100.0),
+                        height: Dim::Percent(100.0),
+                        ..LayoutStyle::default()
+                    })
+                    .with_style(PaintStyle {
+                        fill: Some([0.012, 0.015, 0.022, f32::from(q) / 255.0]),
+                        ..PaintStyle::default()
+                    }),
+            );
+            if self
+                .overlay_engine
+                .solve(&tree, width, height, scale)
+                .is_ok()
+            {
+                self.overlay_renderer.prepare(
+                    gpu.0,
+                    gpu.1,
+                    width,
+                    height,
+                    self.overlay_engine.instances(),
+                );
+            }
+            self.last_fade_key = Some(key);
+            self.last_loading_key = None;
+        }
+        self.overlay_renderer.encode(encoder, target);
+    }
+}
+
+fn build_loading_tree(loaded: usize, total: usize, pct: f32) -> UiTree {
+    let mut title = UiNode::new("loading_title")
+        .with_layout(LayoutStyle {
+            width: Dim::Percent(100.0),
+            height: Dim::Px(22.0),
+            ..LayoutStyle::default()
+        })
+        .with_widget(Widget::Label("LOADING SCENE".into()));
+    title.font_size = 14.0;
+
+    let mut subtitle = UiNode::new("loading_subtitle")
+        .with_layout(LayoutStyle {
+            width: Dim::Percent(100.0),
+            height: Dim::Px(18.0),
+            ..LayoutStyle::default()
+        })
+        .with_widget(Widget::Label(format!(
+            "Streaming assets ({loaded} / {})",
+            total.max(1)
+        )));
+    subtitle.font_size = 11.5;
+
+    UiTree::new(
+        UiNode::new("loading_root")
+            .with_layout(LayoutStyle {
+                direction: Direction::Column,
+                width: Dim::Percent(100.0),
+                height: Dim::Percent(100.0),
+                justify: Justify::Center,
+                align: Align::Center,
+                ..LayoutStyle::default()
+            })
+            .with_children(vec![
+                UiNode::new("loading_card")
+                    .with_layout(LayoutStyle {
+                        direction: Direction::Column,
+                        width: Dim::Px(320.0),
+                        padding: Edges::xy(20.0, 18.0),
+                        gap: [0.0, 10.0],
+                        ..LayoutStyle::default()
+                    })
+                    .with_style(PaintStyle {
+                        fill: Some([0.05, 0.06, 0.09, 0.94]),
+                        border_color: Some([0.24, 0.30, 0.40, 0.9]),
+                        border_width: 1.0,
+                        radius: 8.0,
+                        opacity: 1.0,
+                    })
+                    .with_children(vec![
+                        title,
+                        meter(
+                            "loading_track",
+                            "loading_fill",
+                            pct,
+                            [0.42, 0.87, 0.80, 1.0],
+                        ),
+                        subtitle,
+                    ]),
+            ]),
+    )
 }
 
 fn initial_sensitivity(node: &UiNode) -> Option<f32> {

@@ -330,6 +330,86 @@ impl PlayLifecycle {
     }
 }
 
+struct SurfaceZone {
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    top_y: f32,
+    area: f32,
+    surface: ferrix_audio::FootstepSurface,
+}
+
+fn collect_surface_zones(world: &World) -> Vec<SurfaceZone> {
+    let world_tfs = propagate_transforms(world);
+    let mut zones = Vec::new();
+    for (entity, _) in world.query::<SceneId>() {
+        let Some(tf) = world_tfs
+            .get(&entity)
+            .copied()
+            .or_else(|| world.get::<Transform>(entity).copied())
+        else {
+            continue;
+        };
+        let is_floor_like = world.get::<CollisionProxy>(entity).is_some()
+            || world.get::<NavMarker>(entity).is_some()
+            || world.get::<Body>(entity).is_some()
+            || world.get::<ferrix_terrain::Terrain>(entity).is_some();
+        if !is_floor_like {
+            continue;
+        }
+        let surface = world
+            .get::<Name>(entity)
+            .and_then(|n| ferrix_audio::FootstepSurface::infer_from_label(&n.0))
+            .or_else(|| {
+                world
+                    .get::<ferrix_render::scene::MeshAsset>(entity)
+                    .and_then(|m| {
+                        ferrix_audio::FootstepSurface::infer_from_label(&m.file.to_string_lossy())
+                    })
+            })
+            .or_else(|| {
+                world
+                    .get::<ferrix_terrain::Terrain>(entity)
+                    .map(|_| ferrix_audio::FootstepSurface::Grass)
+            });
+        let Some(surface) = surface else {
+            continue;
+        };
+        let hx = (tf.scale.x.abs() * 0.5).max(0.5);
+        let hy = (tf.scale.y.abs() * 0.5).max(0.05);
+        let hz = (tf.scale.z.abs() * 0.5).max(0.5);
+        zones.push(SurfaceZone {
+            min_x: tf.translation.x - hx,
+            max_x: tf.translation.x + hx,
+            min_z: tf.translation.z - hz,
+            max_z: tf.translation.z + hz,
+            top_y: tf.translation.y + hy,
+            area: (hx * 2.0) * (hz * 2.0),
+            surface,
+        });
+    }
+    // Prefer tighter/smaller surface patches (e.g. stone boulder or dirt path) over broad ground.
+    zones.sort_by(|a, b| a.area.total_cmp(&b.area));
+    zones
+}
+
+fn infer_default_surface(world: &World) -> ferrix_audio::FootstepSurface {
+    for (entity, _) in world.query::<SceneId>() {
+        if let Some(name) = world.get::<Name>(entity) {
+            if let Some(s) = ferrix_audio::FootstepSurface::infer_from_label(&name.0) {
+                if s == ferrix_audio::FootstepSurface::Grass {
+                    return s;
+                }
+            }
+        }
+    }
+    if world.query::<ferrix_terrain::Terrain>().next().is_some() {
+        return ferrix_audio::FootstepSurface::Grass;
+    }
+    ferrix_audio::FootstepSurface::Stone
+}
+
 /// Runtime player + live-reloaded ECS scene state.
 #[allow(clippy::struct_excessive_bools)]
 pub struct LiveScene {
@@ -350,6 +430,8 @@ pub struct LiveScene {
     selected_entity_id: Option<u64>,
     base_transforms: HashMap<u64, Transform>,
     terrains: Vec<(Vec3, ferrix_terrain::Heightfield)>,
+    surface_zones: Vec<SurfaceZone>,
+    default_surface: ferrix_audio::FootstepSurface,
     audio: Option<ferrix_audio::SceneAudio>,
     audio_enabled: bool,
     audio_paused: bool,
@@ -409,6 +491,8 @@ impl LiveScene {
         }
         start_autoplay_animations(&mut world);
         let terrains = build_terrains(&world);
+        let surface_zones = collect_surface_zones(&world);
+        let default_surface = infer_default_surface(&world);
         let scene_stamp = file_stamp(path);
         let last_mtime = scene_stamp.and_then(|s| s.modified);
         let last_scene_len = scene_stamp.map(|s| s.len);
@@ -461,6 +545,8 @@ impl LiveScene {
             selected_entity_id,
             base_transforms,
             terrains,
+            surface_zones,
+            default_surface,
             physics,
             navmesh,
             nav_surfaces,
@@ -833,6 +919,7 @@ impl LiveScene {
             }
         } else {
             SceneEnvironment {
+                show_grid: false,
                 spotlight,
                 ..SceneEnvironment::default()
             }
@@ -1572,6 +1659,8 @@ impl LiveScene {
                 Ok((world, overrides, orphans, physics)) => {
                     self.base_transforms = collect_base_transforms(&world);
                     self.terrains = build_terrains(&world);
+                    self.surface_zones = collect_surface_zones(&world);
+                    self.default_surface = infer_default_surface(&world);
                     let (navmesh, nav_surfaces, nav_config) = bake_navmesh(&world);
                     self.navmesh = navmesh;
                     self.nav_surfaces = nav_surfaces;
@@ -1867,8 +1956,9 @@ impl LiveScene {
         }
 
         let horiz_speed = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
+        let surface = self.footstep_surface_at(self.player_pos);
         if let Some(audio) = &mut self.audio {
-            audio.movement(self.player_pos, self.grounded, sprinting);
+            audio.movement_on_surface(self.player_pos, self.grounded, sprinting, surface);
         }
         if self.grounded && horiz_speed > 0.25 {
             self.bob_phase += dt * (if sprinting { 11.5 } else { 7.8 });
@@ -1880,6 +1970,20 @@ impl LiveScene {
                 self.flashlight_on = false;
             }
         }
+    }
+
+    fn footstep_surface_at(&self, pos: Vec3) -> ferrix_audio::FootstepSurface {
+        for z in &self.surface_zones {
+            if pos.x >= z.min_x
+                && pos.x <= z.max_x
+                && pos.z >= z.min_z
+                && pos.z <= z.max_z
+                && (pos.y - z.top_y).abs() <= 1.25
+            {
+                return z.surface;
+            }
+        }
+        self.default_surface
     }
 
     fn step_nav_agents(&mut self, dt: f32) {
@@ -2120,32 +2224,7 @@ impl LiveScene {
         }
     }
 
-    /// Encode the live scene into `renderer` via `ferrix_render::scene::SceneRenderer`.
-    #[allow(clippy::cast_precision_loss)]
-    pub fn encode(
-        &mut self,
-        renderer: &mut SceneRenderer,
-        encoder: &mut wgpu::CommandEncoder,
-        queue: &wgpu::Queue,
-        target: &wgpu::TextureView,
-        width: u32,
-        height: u32,
-    ) {
-        for invalidated_path in self.pending_mesh_invalidations.drain(..) {
-            renderer.invalidate_mesh(&invalidated_path);
-        }
-        renderer.set_exposure(self.exposure());
-        renderer.set_volumetric_scattering(self.volumetric_scattering());
-        self.fill_drawables();
-
-        let (eye, look_target, _) = self.pov_camera();
-        let view = glam::camera::rh::view::look_at_mat4(eye, look_target, Vec3::Y);
-        let aspect = (width as f32 / height.max(1) as f32).max(0.1);
-        let vp =
-            glam::camera::rh::proj::directx::perspective(68.0_f32.to_radians(), aspect, 0.05, 80.0)
-                * view;
-        let env = self.environment();
-
+    fn ensure_materials_loaded(&mut self, renderer: &mut SceneRenderer) {
         for obj in &self.objects_buf {
             let Some(key) = obj.material.as_deref() else {
                 continue;
@@ -2176,6 +2255,44 @@ impl LiveScene {
                 let _ = renderer.set_material_slot_with_textures(key, &wgsl, textures);
             }
         }
+    }
+
+    /// Pre-enqueue all scene `.glb` meshes and custom materials into `renderer` before the
+    /// first live frame so assets finish decoding in parallel without popping in on screen.
+    /// Returns `(loaded, total)` asset count.
+    pub fn preload_into(&mut self, renderer: &mut SceneRenderer) -> (usize, usize) {
+        self.fill_drawables();
+        self.ensure_materials_loaded(renderer);
+        renderer.preload_assets(&self.objects_buf)
+    }
+
+    /// Encode the live scene into `renderer` via `ferrix_render::scene::SceneRenderer`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn encode(
+        &mut self,
+        renderer: &mut SceneRenderer,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) {
+        for invalidated_path in self.pending_mesh_invalidations.drain(..) {
+            renderer.invalidate_mesh(&invalidated_path);
+        }
+        renderer.set_exposure(self.exposure());
+        renderer.set_volumetric_scattering(self.volumetric_scattering());
+        self.fill_drawables();
+
+        let (eye, look_target, _) = self.pov_camera();
+        let view = glam::camera::rh::view::look_at_mat4(eye, look_target, Vec3::Y);
+        let aspect = (width as f32 / height.max(1) as f32).max(0.1);
+        let vp =
+            glam::camera::rh::proj::directx::perspective(68.0_f32.to_radians(), aspect, 0.05, 80.0)
+                * view;
+        let env = self.environment();
+
+        self.ensure_materials_loaded(renderer);
 
         renderer.encode(
             encoder,
@@ -2260,6 +2377,19 @@ fn bake_navmesh(world: &World) -> (NavMesh, Vec<NavSurface>, NavMeshConfig) {
     let mut max_x = 12.0_f32;
     let mut min_z = -12.0_f32;
     let mut max_z = 12.0_f32;
+    let has_proxies = world.query::<CollisionProxy>().next().is_some()
+        || world.query::<NavMarker>().next().is_some();
+
+    let mut add_surface = |cx: f32, top_y: f32, cz: f32, hx: f32, hz: f32| {
+        min_x = min_x.min(cx - hx);
+        max_x = max_x.max(cx + hx);
+        min_z = min_z.min(cz - hz);
+        max_z = max_z.max(cz + hz);
+        surfaces.push(NavSurface {
+            center: [cx, top_y, cz],
+            half_extents: [hx, hz],
+        });
+    };
 
     for (entity, &tf) in &world_tfs {
         if world.get::<NavAgent>(*entity).is_some()
@@ -2270,23 +2400,54 @@ fn bake_navmesh(world: &World) -> (NavMesh, Vec<NavSurface>, NavMeshConfig) {
         {
             continue;
         }
+        let hx = (tf.scale.x.abs() * 0.5).max(0.25);
+        let hy = (tf.scale.y.abs() * 0.5).max(0.05);
+        let hz = (tf.scale.z.abs() * 0.5).max(0.25);
+        if let Some(nav) = world.get::<NavMarker>(*entity) {
+            match nav.kind {
+                NavMarkerKind::Walkable => {
+                    add_surface(tf.translation.x, tf.translation.y, tf.translation.z, hx, hz);
+                }
+                NavMarkerKind::Obstacle => obstacles.push(NavObstacle {
+                    center: tf.translation.to_array(),
+                    half_extents: [hx, hy, hz],
+                }),
+            }
+            continue;
+        }
+        if world.get::<CollisionProxy>(*entity).is_some() {
+            if tf.translation.y <= 0.1 && hy <= 0.25 && hx >= 2.0 {
+                add_surface(
+                    tf.translation.x,
+                    tf.translation.y + hy,
+                    tf.translation.z,
+                    hx,
+                    hz,
+                );
+            } else {
+                obstacles.push(NavObstacle {
+                    center: tf.translation.to_array(),
+                    half_extents: [hx, hy, hz],
+                });
+            }
+            continue;
+        }
+        if ferrix_scene::is_non_visual_marker(world, *entity)
+            || (has_proxies
+                && world.get::<Visual>(*entity).is_none()
+                && world
+                    .get::<ferrix_render::scene::MeshAsset>(*entity)
+                    .is_some())
+        {
+            continue;
+        }
         let shape = world
             .get::<Visual>(*entity)
             .map(|v| v.shape)
             .unwrap_or_default();
-        let hx = (tf.scale.x.abs() * 0.5).max(0.25);
-        let hy = (tf.scale.y.abs() * 0.5).max(0.05);
-        let hz = (tf.scale.z.abs() * 0.5).max(0.25);
         if shape == MeshShape::Plane || (tf.translation.y <= 0.1 && hy <= 0.25 && hx >= 2.0) {
             let top_y = tf.translation.y + if shape == MeshShape::Plane { 0.0 } else { hy };
-            min_x = min_x.min(tf.translation.x - hx);
-            max_x = max_x.max(tf.translation.x + hx);
-            min_z = min_z.min(tf.translation.z - hz);
-            max_z = max_z.max(tf.translation.z + hz);
-            surfaces.push(NavSurface {
-                center: [tf.translation.x, top_y, tf.translation.z],
-                half_extents: [hx, hz],
-            });
+            add_surface(tf.translation.x, top_y, tf.translation.z, hx, hz);
         } else if world.get::<Script>(*entity).is_none() {
             obstacles.push(NavObstacle {
                 center: tf.translation.to_array(),
@@ -2374,9 +2535,29 @@ fn collect_base_transforms(world: &World) -> HashMap<u64, Transform> {
 }
 
 fn build_physics(world: &World, feet: Vec3) -> Result<Simulation, String> {
+    let has_collision_proxies = world.query::<CollisionProxy>().next().is_some();
     Simulation::build(world, feet, |id| {
         world.get::<Transform>(id)?;
+        if let Some(proxy) = world.get::<CollisionProxy>(id) {
+            let shape = match proxy.shape {
+                ColliderShape::Capsule => Shape::Capsule,
+                ColliderShape::Box | ColliderShape::ConvexHull | ColliderShape::TriMesh => {
+                    Shape::Box
+                }
+            };
+            return Some(Body {
+                shape,
+                motion: Motion::Fixed,
+                ..Body::default()
+            });
+        }
         if ferrix_scene::is_non_visual_marker(world, id) {
+            return None;
+        }
+        if has_collision_proxies
+            && world.get::<Visual>(id).is_none()
+            && world.get::<ferrix_render::scene::MeshAsset>(id).is_some()
+        {
             return None;
         }
         let script = world.get::<Script>(id);
@@ -3685,5 +3866,76 @@ mod tests {
         assert_eq!(dir_live.pak_mount().unwrap().mounted_paks().len(), 2);
 
         let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn collision_proxy_blocks_player_without_phantom_mesh_box() {
+        let root = unique_tmp_dir("ferrix-collider-proxy");
+        let scene_dir = root.join("scenes");
+        std::fs::create_dir_all(&scene_dir).unwrap();
+        let scene_path = scene_dir.join("proxy_test.ron");
+        std::fs::write(
+            &scene_path,
+            r#"(
+    version: 1,
+    kind: Scene,
+    entities: [
+        (
+            id: 1,
+            name: Some("level_core_bucket"),
+            transform: Some((translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.mesh", value: (file: "assets/level_core.glb")),
+            ],
+        ),
+        (
+            id: 2,
+            name: Some("col_floor"),
+            transform: Some((translation: (0.0, -0.1, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (16.0, 0.2, 16.0))),
+            components: [
+                (key: "ferrix.collider", value: (shape: Box)),
+            ],
+        ),
+        (
+            id: 3,
+            name: Some("col_wall_north"),
+            transform: Some((translation: (0.0, 1.5, -2.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (8.0, 3.0, 0.4))),
+            components: [
+                (key: "ferrix.collider", value: (shape: Box)),
+            ],
+        ),
+        (
+            id: 4,
+            name: Some("spawn_start"),
+            transform: Some((translation: (0.0, 0.0, 1.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))),
+            components: [
+                (key: "ferrix.spawn", value: (id: "spawn_start", timeline: All, yaw: 0.0)),
+            ],
+        ),
+    ],
+)"#,
+        )
+        .unwrap();
+
+        let mut live = LiveScene::load(&scene_path, false).unwrap();
+        // Walk forward past the origin (where level_core_bucket has identity transform)
+        // and confirm the player passes freely through z = 0 but stops at the z = -2.5 wall proxy.
+        live.step_headless(
+            240,
+            PlayInput {
+                forward: 1.0,
+                ..PlayInput::default()
+            },
+        );
+        let z = live.snapshot().player_pos[2];
+        assert!(
+            z < -0.5,
+            "player must pass origin without phantom mesh box collider, got z={z}"
+        );
+        assert!(
+            z > -2.35,
+            "CollisionProxy wall at z=-2.5 must block player, got z={z}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

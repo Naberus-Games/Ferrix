@@ -11,7 +11,7 @@ pub mod upscale;
 pub mod visibility;
 pub mod vtex;
 
-pub use scene::DebugLine;
+pub use scene::{DebugLine, SceneCullStats};
 
 macro_rules! scene_shader {
     ($file:literal) => {

@@ -21,6 +21,7 @@ struct FrameUniforms {
     probe_ground: vec4f,
     lights: array<Light, 8>,
     shadows: array<mat4x4f, 50>,
+    inv_view_projection: mat4x4f,
 }
 
 struct ObjectUniforms {
@@ -72,7 +73,17 @@ fn visibility(layer: u32, world: vec3f) -> f32 {
     let p = clip.xyz / clip.w;
     if any(abs(p.xy) > vec2f(1.0)) || p.z < 0.0 || p.z > 1.0 { return 1.0; }
     let uv = p.xy * vec2f(0.5, -0.5) + 0.5;
-    return textureSampleCompareLevel(shadow_maps, shadow_sampler, uv, i32(layer), p.z - 0.00002);
+    let depth = p.z - 0.00018;
+    // 4-tap PCF soft filtering for sun & spotlight shadows; 1-tap for point cubemaps.
+    if layer <= 1u {
+        let texel = 1.0 / 512.0;
+        let s0 = textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2f(-texel, -texel), i32(layer), depth);
+        let s1 = textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2f(texel, -texel), i32(layer), depth);
+        let s2 = textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2f(-texel, texel), i32(layer), depth);
+        let s3 = textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2f(texel, texel), i32(layer), depth);
+        return (s0 + s1 + s2 + s3) * 0.25;
+    }
+    return textureSampleCompareLevel(shadow_maps, shadow_sampler, uv, i32(layer), depth);
 }
 
 // Match the +/- X, Y, Z projection order in shadows.rs.
@@ -159,6 +170,65 @@ fn aces_tonemap(x: vec3f) -> vec3f {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3f(0.0), vec3f(1.0));
 }
 
+fn eval_atmospheric_sky(dir: vec3f, sun_dir: vec3f, include_clouds: bool) -> vec3f {
+    let up = clamp(dir.y, -0.25, 1.0);
+    let h = pow(1.0 - max(up, 0.0), 3.2);
+    // Physical afternoon Rayleigh gradient anchored around fog_color horizon tint
+    let tint = max(frame.fog_color_density.xyz, vec3f(0.10, 0.14, 0.20));
+    let zenith = tint * vec3f(0.24, 0.46, 0.92);
+    let horizon = tint * vec3f(1.18, 1.10, 0.96) + vec3f(0.10, 0.08, 0.05);
+    let ground_bounce = tint * vec3f(0.22, 0.26, 0.18);
+    var sky = mix(zenith, horizon, h);
+    if up < 0.0 {
+        sky = mix(horizon * 0.85, ground_bounce, clamp(-up * 4.0, 0.0, 1.0));
+    }
+
+    // Mie forward scatter + warm solar corona
+    let sun_cos = max(dot(dir, sun_dir), 0.0);
+    let mie = pow(sun_cos, 6.0) * 0.34 + pow(sun_cos, 48.0) * 0.65;
+    let sun_disc = smoothstep(0.9985, 0.9996, sun_cos) * 4.5;
+    let sun_col = vec3f(1.0, 0.88, 0.68);
+    sky = sky + sun_col * (mie + sun_disc);
+
+    // High-altitude sunlit wispy clouds above the horizon
+    if include_clouds && dir.y > 0.03 {
+        let cloud_uv = dir.xz / (dir.y + 0.16);
+        let c1 = fbm3(vec3f(cloud_uv * 0.55 + vec2f(1.4, -0.8), 0.35));
+        let c2 = fbm3(vec3f(cloud_uv * 1.45 - vec2f(2.1, 1.3), 1.25));
+        let density = smoothstep(0.47, 0.78, c1 * 0.72 + c2 * 0.28) * smoothstep(0.03, 0.24, dir.y);
+        let cloud_lit = mix(horizon * 0.78, vec3f(1.18, 1.12, 1.02), clamp(0.45 + 0.55 * sun_cos, 0.0, 1.0));
+        sky = mix(sky, cloud_lit, density * 0.68);
+    }
+    return sky;
+}
+
+struct SkyVaryings {
+    @builtin(position) clip: vec4f,
+    @location(0) ndc: vec2f,
+}
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyVaryings {
+    var pos = array<vec2f, 3>(
+        vec2f(-1.0, -1.0),
+        vec2f(3.0, -1.0),
+        vec2f(-1.0, 3.0),
+    );
+    let p = pos[vid];
+    return SkyVaryings(vec4f(p, 1.0, 1.0), p);
+}
+
+@fragment
+fn fs_sky(v: SkyVaryings) -> @location(0) vec4f {
+    let far_clip = frame.inv_view_projection * vec4f(v.ndc, 1.0, 1.0);
+    let far_world = far_clip.xyz / max(abs(far_clip.w), 1e-5) * sign(far_clip.w);
+    let dir = normalize(far_world - frame.camera_pos.xyz);
+    let sun_dir = normalize(vec3f(-0.4, 0.85, 0.55));
+    let sky = eval_atmospheric_sky(dir, sun_dir, true);
+    let exposure = select(frame.spot_outer_pad.y, 1.0, frame.spot_outer_pad.y <= 0.0);
+    return vec4f(aces_tonemap(sky * 1.05 * exposure), 1.0);
+}
+
 @vertex
 fn vs_main(v: VertexIn) -> Varyings {
     let world = (obj.model * vec4f(v.position, 1.0)).xyz;
@@ -198,7 +268,11 @@ fn fs_main(v: Varyings) -> @location(0) vec4f {
     let sun_strength = frame.ambient_color.w;
     var ao = 1.0;
     if material.base_enabled.w > 0.5 {
-        albedo *= material.base_enabled.rgb * textureSample(base_map, linear_sampler, v.uv).rgb;
+        let base_sample = textureSample(base_map, linear_sampler, v.uv);
+        if material.base_enabled.w > 1.01 && base_sample.a < (material.base_enabled.w - 1.0) {
+            discard;
+        }
+        albedo *= material.base_enabled.rgb * base_sample.rgb;
         let mr = textureSample(mr_map, linear_sampler, v.uv).gb * material.factors.xy;
         roughness = clamp(mr.x * obj.color_roughness.w, 0.045, 1.0);
         metallic = mr.y;
@@ -271,9 +345,29 @@ fn fs_main(v: Varyings) -> @location(0) vec4f {
         ambient_irradiance = ambient_irradiance + gi_bounce * bounce_weight;
     }
     var lit = ao * albedo * ambient_irradiance;
+    // Analytical sky-hemisphere IBL specular & foliage backlit translucency in outdoor sunlight.
     if sun_strength > 0.001 {
-        lit = lit + eval_ggx(n, view_dir, key_dir, albedo, roughness, metallic)
-            * vec3f(1.1, 1.15, 1.25) * sun_strength * visibility(0u, v.world_pos);
+        let sun_vis = visibility(0u, v.world_pos);
+        let sun_col = vec3f(1.24, 1.12, 0.94) * sun_strength;
+        lit = lit + eval_ggx(n, view_dir, key_dir, albedo, roughness, metallic) * sun_col * sun_vis;
+
+        // Sky IBL reflection (gives grass blades, bark, wet dirt, and stone grazing sheen).
+        let refl_dir = reflect(-view_dir, n);
+        let sky_refl = eval_atmospheric_sky(refl_dir, key_dir, false);
+        let ndotv_ibl = max(dot(n, view_dir), 0.0);
+        let f0_ibl = mix(vec3f(0.04), albedo, metallic);
+        let fresnel_ibl = f0_ibl + (max(vec3f(1.0 - roughness), f0_ibl) - f0_ibl) * pow(1.0 - ndotv_ibl, 5.0);
+        let env_intensity = mix(0.28, 0.65, metallic) * (1.0 - roughness * 0.55);
+        lit = lit + sky_refl * fresnel_ibl * env_intensity * ao;
+
+        // Backlit subsurface translucency & wrap diffuse for organic sunlit foliage.
+        let is_foliage = material.base_enabled.w > 0.5 && metallic < 0.1 && albedo.g > albedo.r * 1.04;
+        if is_foliage {
+            let backlit = pow(max(dot(view_dir, -key_dir), 0.0), 3.0);
+            let wrap = clamp((dot(n, key_dir) + 0.55) / 1.55, 0.0, 1.0);
+            let sss_tint = albedo * vec3f(1.15, 1.35, 0.55);
+            lit = lit + sss_tint * sun_col * (backlit * 0.48 + wrap * 0.16) * (0.35 + 0.65 * sun_vis);
+        }
     }
 
     // Focused realistic flashlight spotlight (dual-ring lens + hotspot + inverse-square falloff).
@@ -331,12 +425,19 @@ fn fs_main(v: Varyings) -> @location(0) vec4f {
         lit = lit + vec3f(0.25, 0.58, 1.0) * rim * 0.75;
     }
 
-    // Volumetric distance fog + subtle flashlight cone / fog in-scattering.
+    // Volumetric distance fog / outdoor aerial perspective.
     let dist_cam = length(frame.camera_pos.xyz - v.world_pos);
     let fog_density = frame.fog_color_density.w;
-    let fog_factor = clamp(1.0 - exp(-fog_density * dist_cam), 0.0, 1.0);
-    var fog_col = frame.fog_color_density.xyz;
     let ray_dir = normalize(v.world_pos - frame.camera_pos.xyz);
+    var fog_factor = clamp(1.0 - exp(-fog_density * dist_cam), 0.0, 1.0);
+    var fog_col = frame.fog_color_density.xyz;
+    if sun_strength > 0.001 {
+        // Height-attenuated outdoor aerial perspective matched to the atmospheric sky horizon.
+        let aerial_dist = max(dist_cam - 4.0, 0.0);
+        let height_atten = exp(-max(v.world_pos.y, 0.0) * 0.08);
+        fog_factor = clamp(1.0 - exp(-fog_density * aerial_dist * height_atten), 0.0, 0.72);
+        fog_col = eval_atmospheric_sky(vec3f(ray_dir.x, max(ray_dir.y, 0.02), ray_dir.z), key_dir, false);
+    }
     if frame.spot_color_intensity.w > 0.001 && sun_strength < 0.5 {
         let align = max(dot(ray_dir, normalize(frame.spot_dir_inner.xyz)), 0.0);
         let dust_haze = pow(align, 14.0) * min(dist_cam * 0.055, 0.22) * frame.spot_color_intensity.w * 0.028;

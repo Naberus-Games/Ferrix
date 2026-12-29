@@ -1,4 +1,4 @@
-use super::{Emitter, ReverbZone};
+use super::{Emitter, FootstepSurface, ReverbZone, footsteps::FootstepBank};
 use ferrix_core::prelude::{Entity, Quat, SceneId, Transform, Vec3, World};
 use kira::{
     AudioManager, AudioManagerSettings, DefaultBackend, Mix, Tween,
@@ -10,7 +10,6 @@ use kira::{
 };
 use std::{
     collections::HashMap,
-    io::Cursor,
     path::{Path, PathBuf},
     sync::mpsc,
     time::Duration,
@@ -25,11 +24,18 @@ struct Source {
 }
 
 #[derive(Clone, Copy)]
+struct StepEvent {
+    sprinting: bool,
+    landing: bool,
+    surface: FootstepSurface,
+}
+
+#[derive(Clone, Copy)]
 struct Update {
     eye: Vec3,
     rotation: Quat,
     wet: f32,
-    step: Option<bool>,
+    step: Option<StepEvent>,
     sources: [Source; MAX],
 }
 impl Default for Update {
@@ -47,24 +53,38 @@ impl Default for Update {
 #[derive(Default)]
 struct Stride {
     previous: Option<Vec3>,
+    was_grounded: bool,
+    airborne_frames: u32,
     distance: f32,
 }
 impl Stride {
-    fn advance(&mut self, feet: Vec3, grounded: bool, sprinting: bool) -> bool {
+    fn advance(&mut self, feet: Vec3, grounded: bool, sprinting: bool) -> Option<bool> {
         let previous = self.previous.replace(feet).unwrap_or(feet);
+        let landed = grounded && !self.was_grounded && self.airborne_frames >= 8;
+        if grounded {
+            self.airborne_frames = 0;
+        } else {
+            self.airborne_frames = self.airborne_frames.saturating_add(1);
+        }
+        self.was_grounded = grounded;
+        if landed {
+            self.distance = 0.;
+            return Some(true);
+        }
         let delta = (feet - previous) * Vec3::new(1., 0., 1.);
         let moved = delta.length();
         if !grounded || moved > 1. {
             self.distance = 0.;
-            return false;
+            return None;
         }
-        let length = if sprinting { 1.55 } else { 1.25 };
+        // Natural human cadence at FPS movement speeds (~1.85 steps/s walk, ~2.8 steps/s sprint).
+        let length = if sprinting { 2.05 } else { 1.65 };
         self.distance += moved;
         if moved > 0. && self.distance >= length {
             self.distance -= length;
-            true
+            Some(false)
         } else {
-            false
+            None
         }
     }
 }
@@ -149,9 +169,26 @@ impl SceneAudio {
             self.update.sources[i].command = Some(play);
         }
     }
+    /// Advance stride cadence using the default [`FootstepSurface::Stone`] acoustics.
     pub fn movement(&mut self, feet: Vec3, grounded: bool, sprinting: bool) {
-        if self.stride.advance(feet, grounded, sprinting) {
-            self.update.step = Some(sprinting);
+        self.movement_on_surface(feet, grounded, sprinting, FootstepSurface::Stone);
+    }
+
+    /// Advance stride cadence and trigger organic multi-variation footsteps (plus jump landings)
+    /// matched to `surface`.
+    pub fn movement_on_surface(
+        &mut self,
+        feet: Vec3,
+        grounded: bool,
+        sprinting: bool,
+        surface: FootstepSurface,
+    ) {
+        if let Some(landing) = self.stride.advance(feet, grounded, sprinting) {
+            self.update.step = Some(StepEvent {
+                sprinting,
+                landing,
+                surface,
+            });
         }
     }
     pub fn sync(&mut self, world: &World, eye: Vec3, rotation: Quat, hidden: impl Fn(u64) -> bool) {
@@ -193,8 +230,7 @@ struct Mixer<B: Backend> {
     reverb: ReverbHandle,
     wet: f32,
     voices: Vec<Option<Voice>>,
-    foot: StaticSoundData,
-    left: bool,
+    footsteps: FootstepBank,
     initialized: bool,
 }
 
@@ -246,9 +282,8 @@ where
         let listener = manager
             .add_listener([0.; 3], [0., 0., 0., 1.])
             .map_err(|e| e.to_string())?;
-        let foot = StaticSoundData::from_cursor(Cursor::new(include_bytes!("step.wav").as_slice()))
-            .map_err(|e| e.to_string())?;
         let root = root.canonicalize().map_err(|e| e.to_string())?;
+        let footsteps = FootstepBank::new(&root)?;
         let mut cache = HashMap::new();
         let mut voices = Vec::with_capacity(clips.len());
         for clip in clips {
@@ -287,8 +322,7 @@ where
             reverb,
             wet: 0.,
             voices,
-            foot,
-            left: false,
+            footsteps,
             initialized: false,
         })
     }
@@ -330,13 +364,10 @@ where
                 }
             }
         }
-        if let Some(sprint) = update.step {
-            self.left = !self.left;
+        if let Some(step) = update.step {
             let sound = self
-                .foot
-                .volume(if sprint { -10. } else { -14. })
-                .playback_rate(if self.left { 0.95 } else { 1.04 })
-                .panning(if self.left { -0.12 } else { 0.12 });
+                .footsteps
+                .next_clip(step.surface, step.sprinting, step.landing);
             let _ = self.manager.play(sound);
         }
     }
@@ -421,7 +452,11 @@ mod tests {
             let mut m = mixer();
             m.apply(&Update {
                 wet,
-                step: Some(false),
+                step: Some(StepEvent {
+                    sprinting: false,
+                    landing: false,
+                    surface: FootstepSurface::Grass,
+                }),
                 ..Update::default()
             });
             assert!(energy(&mut m)[0] > 0.001);
@@ -446,13 +481,19 @@ mod tests {
         assert!(wetness(zone, t, Vec3::X * 2.) < 0.001);
         assert!(wetness(zone, t, Vec3::Z * 2.) > 0.59);
         let mut stride = Stride::default();
-        assert!(!stride.advance(Vec3::ZERO, true, false));
-        assert!(!stride.advance(Vec3::X, true, false));
-        assert!(stride.advance(Vec3::X * 1.3, true, false));
-        assert!(!stride.advance(Vec3::X * 2., false, false));
-        assert!(!stride.advance(Vec3::X * 3., true, true));
-        assert!(!stride.advance(Vec3::X * 3., true, true));
-        assert!(stride.advance(Vec3::X * 3.6, true, true));
+        assert!(stride.advance(Vec3::ZERO, true, false).is_none());
+        assert!(stride.advance(Vec3::X, true, false).is_none());
+        assert_eq!(stride.advance(Vec3::X * 1.7, true, false), Some(false));
+        assert!(stride.advance(Vec3::X * 2., false, false).is_none());
+        assert!(stride.advance(Vec3::X * 3., true, true).is_none());
+        assert!(stride.advance(Vec3::X * 3., true, true).is_none());
+        assert!(stride.advance(Vec3::X * 4., true, true).is_none());
+        assert_eq!(stride.advance(Vec3::X * 4.2, true, true), Some(false));
+        // Airborne for >= 8 ticks followed by touchdown triggers a soft landing thud.
+        for _ in 0..8 {
+            assert!(stride.advance(Vec3::X * 4.2, false, false).is_none());
+        }
+        assert_eq!(stride.advance(Vec3::X * 4.2, true, false), Some(true));
     }
 
     #[test]
